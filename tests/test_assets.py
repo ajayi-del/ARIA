@@ -91,6 +91,15 @@ class TestConfigAssets(unittest.TestCase):
         for a in CORE_ASSETS:
             self.assertIn(a, ASSET_CATEGORIES, f"{a} not in ASSET_CATEGORIES")
 
+    def test_asset_categories_covers_full_universe(self):
+        """Every config.assets symbol must be categorized — the 2026-11-20
+        KORU/ANT boot gap (FATAL_CONFIG_ERROR, regime engine dark on them)."""
+        from core.config import Settings
+        from intelligence.relative_strength import _SSI_SIGNAL_ASSETS
+        missing = [s for s in Settings().assets
+                   if s not in ASSET_CATEGORIES and s not in _SSI_SIGNAL_ASSETS]
+        self.assertEqual(missing, [])
+
     def test_commodity_subcategories_distinct(self):
         self.assertEqual(ASSET_CATEGORIES["XAUT-USD"],    "commodity_precious")
         self.assertEqual(ASSET_CATEGORIES["COPPER-USD"],  "commodity_industrial")

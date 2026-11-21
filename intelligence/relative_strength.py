@@ -108,6 +108,8 @@ ASSET_CATEGORIES: Dict[str, str] = {
     "NBIS-USD":      "index_tech",     # Nebius — AI datacenter
     "MRVL-USD":      "index_tech",     # Marvell — AI networking
     "ZHIPU-USD":     "index_tech",     # Zhipu AI — pre-IPO token
+    "KORU-USD":      "index_tech",     # KORU ETF (2026-11-20 Governor add)
+    "ANT-USD":       "index_tech",     # Anthropic — pre-IPO token (2026-11-20)
     # SSI signal tokens (spot price feeds — regime classification only, not tradeable)
     "MAG7SSI-USD":   "index_tech",     # MAG7 basket — institutional tech inflow signal
     "DEFISSI-USD":   "index_defi",     # DeFi basket — defi flow direction
