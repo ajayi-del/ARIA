@@ -103,6 +103,7 @@ _LEV_OVERRIDES: dict[str, int] = {
     # country ETFs / MAGS: venue class = equity (max 4). Theme family may
     # say "index" but 5 → 13304 live on turbo2 2026-11-08.
     "xyz:MAGS": 4, "xyz:EWJ": 4, "xyz:EWT": 4, "xyz:EWY": 4, "xyz:EWZ": 4,
+    "xyz:KORU": 4, "xyz:ANT": 4,  # 2026-11-20 fixpack, venue-probed
 }
 
 # Venue instrument class for /leverage-limits/effective defaults lookup.
@@ -114,6 +115,7 @@ _VENUE_CLASS: dict[str, str] = {
     "xyz:NIFTY": "index", "xyz:IBOV": "index",
     "xyz:MAGS": "equity", "xyz:EWJ": "equity", "xyz:EWT": "equity",
     "xyz:EWY": "equity", "xyz:EWZ": "equity",
+    "xyz:KORU": "equity", "xyz:ANT": "equity",
     "xyz:GOLD": "commodity", "xyz:SILVER": "commodity",
     "xyz:COPPER": "commodity", "xyz:PLATINUM": "commodity",
     "xyz:PALLADIUM": "commodity", "xyz:ALUMINIUM": "commodity",
@@ -518,6 +520,8 @@ def risk_for_signal(profile: str, coherence: Any, remaining: float,
                     equity: float | None = None,
                     tradfi_account_risk_enabled: bool = False,
                     tradfi_account_risk_frac: float = 0.005,
+                    min_viable_enabled: bool = True,
+                    min_viable_usd: float = 7.0,
                     ) -> float | None:
     """Eval-profile risk for one signal. None -> caller uses the legacy
     budget.risk_cap path (standard profile bit-for-bit).
@@ -532,7 +536,15 @@ def risk_for_signal(profile: str, coherence: Any, remaining: float,
 
     H4 ``day_latched``: force probe class only (SOL stack — no coh>7
     re-spend of remaining after a fast big-bet loss / spent latch).
-    Kill OFF at the caller → day_latched never True."""
+    Kill OFF at the caller → day_latched never True.
+
+    Min-viable deny (2026-11-24 crumb miner): a ``remaining``-clamped
+    final risk below min_viable_usd is dust — each crumb pays ~18% of
+    risk in RT fees and pollutes veto cohorts (archer2 $0.03–0.18
+    placements on a $0.04 day remainder). Deny → 0.0 (caller stands
+    down via the risk-cap-zero path). rho_box_clamp's own deny only
+    fires when the ρ-cap binds, so it never saw these. Kill:
+    min_viable_enabled=False → legacy bit-for-bit."""
     if profile != PROFILE_EVALUATION:
         return None
     probe = eval_probe_floor(
@@ -553,8 +565,128 @@ def risk_for_signal(profile: str, coherence: Any, remaining: float,
         if (eq is not None and eq > 0 and ar_frac is not None
                 and ar_frac > 0):
             risk = max(risk, eq * ar_frac * float(mult))
-    return max(0.0, min(risk, remaining,
-                        max(0.0, headroom - hard_zero), r_max_eval))
+    out = max(0.0, min(risk, remaining,
+                       max(0.0, headroom - hard_zero), r_max_eval))
+    mv = _f(min_viable_usd)
+    if (min_viable_enabled and mv is not None
+            and 0.0 < out < mv and out < risk):
+        return 0.0
+    return out
+
+
+# ── M8 rho-box clamp (2026-11-17, quant-confirmed on turbo2) ──────────
+# No single entry may commit more than rho × remaining headroom above the
+# kill floor — a 0.7×remaining big bet at thin headroom strands the
+# account below hard zero before the budget clamps bite. Sub-min-viable
+# clamps DENY outright rather than mint dust risk. rho<=0 or kill OFF →
+# verdict None (legacy chain bit-for-bit); headroom unknown → verdict
+# "unknown" + legacy risk (never blocks on a dark drawdown plane).
+
+RHO_BOX_DENY = "m8_rho_deny"
+RHO_BOX_RESIZE = "m8_rho_resize"
+
+
+def rho_box_clamp(risk: float,
+                  headroom: float | None,
+                  *,
+                  rho: float = 0.12,
+                  min_viable: float = 7.0,
+                  enabled: bool = True) -> tuple[float, str | None]:
+    """Clamp risk to rho × headroom. Returns (risk_out, verdict).
+
+    verdict ∈ {None (legacy/admitted), "resize", "deny", "unknown"}.
+    Fail-open shapes: kill OFF, rho<=0, headroom None (dark plane)."""
+    base = _f(risk)
+    if base is None or base <= 0:
+        return base if base is not None else 0.0, None
+    if not enabled:
+        return base, None
+    r = _f(rho)
+    if r is None or r <= 0:
+        return base, None
+    hr = _f(headroom) if headroom is not None else None
+    if hr is None:
+        return base, "unknown"
+    cap = r * max(0.0, hr)
+    if base <= cap:
+        return base, None
+    mv = _f(min_viable)
+    if mv is None or mv < 0:
+        mv = 7.0
+    if cap < mv:
+        return 0.0, "deny"
+    return cap, "resize"
+
+
+# ── Per-symbol fire floor (2026-11-17, quant mandate XAUT 4.0) ────────
+# K:V map over signal symbol / asset. Precedence at the consult site:
+# symbol-specific > class floor > 0. Keys match normalized asset (xyz:
+# stripped) OR the raw signal symbol (XAUT-USD) OR the -USD-stripped
+# base (XAUT). ""/"0" → empty map (legacy).
+
+SYMBOL_MIN_COH_FIRE_STANDDOWN = "symbol_min_coh_fire"
+
+
+def parse_symbol_min_coh_map(raw: Any) -> dict[str, float]:
+    """Parse "XAUT:4.0,GOLD:4.0" → {"XAUT": 4.0, "GOLD": 4.0}.
+
+    Blank / "0" / garbage entries are skipped (never raise)."""
+    out: dict[str, float] = {}
+    text = str(raw or "").strip()
+    if not text or text == "0":
+        return out
+    for part in text.split(","):
+        part = part.strip()
+        if not part or ":" not in part:
+            continue
+        key, _, val = part.partition(":")
+        key = key.strip().upper()
+        v = _f(val.strip())
+        if key and v is not None and v > 0:
+            out[key] = v
+    return out
+
+
+def _symbol_floor_keys(asset: Any, signal_symbol: Any) -> list[str]:
+    """Match order: normalized asset → raw signal symbol → -USD base."""
+    keys: list[str] = []
+    a = str(asset or "").strip()
+    if a.startswith("xyz:"):
+        a = a.split(":", 1)[1]
+    if a:
+        keys.append(a.upper())
+    s = str(signal_symbol or "").strip()
+    if s:
+        keys.append(s.upper())
+        if s.upper().endswith("-USD"):
+            keys.append(s[:-4].upper())
+    return keys
+
+
+def symbol_min_coh_fire_verdict(
+        coherence: Any, asset: Any, signal_symbol: Any, *,
+        floor_map: dict[str, float] | None = None) -> tuple[str | None, float | None]:
+    """Refuse entries below the symbol-specific floor.
+
+    Returns (reason_or_None, floor_used). Empty map → (None, None)
+    (legacy). Dark coh → allow (fail-open, H2 stamp still refuses
+    dishonest units)."""
+    if not floor_map:
+        return None, None
+    thr: float | None = None
+    for key in _symbol_floor_keys(asset, signal_symbol):
+        v = floor_map.get(key)
+        if v is not None and v > 0:
+            thr = float(v)
+            break
+    if thr is None:
+        return None, None
+    coh = _f(coherence)
+    if coh is None:
+        return None, thr
+    if coh < thr:
+        return SYMBOL_MIN_COH_FIRE_STANDDOWN, thr
+    return None, thr
 
 
 # ── ATS-103 crypto fire floor ─────────────────────────────────────────
@@ -674,6 +806,60 @@ def ratchet_mfe_peak_r(bracket: dict, mark: Any) -> float | None:
     if moved > prev:
         bracket["mfe_peak_r"] = float(moved)
     return _f(bracket.get("mfe_peak_r"))
+
+
+def ratchet_mae_trough_r(bracket: dict, mark: Any) -> float | None:
+    """Lower-only birth-R trough (MAE) — mirror of ratchet_mfe_peak_r.
+
+    WHY: the M3 shield-q measurement needs the adverse excursion at close,
+    not just the peak; the first mark seeds the trough so a one-tick life
+    still journals 0.0 rather than a missing key. None if mark unusable."""
+    moved = mark_moved_r(bracket, mark)
+    if moved is None:
+        return None
+    prev = _f(bracket.get("mae_trough_r"))
+    if prev is None or moved < prev:
+        bracket["mae_trough_r"] = float(moved)
+    return _f(bracket.get("mae_trough_r"))
+
+
+def seed_mfe_r(bracket: dict, mark: Any) -> float | None:
+    """C1 (2026-11-21): quantity-blind R move on the SEED geometry (birth
+    entry/stop, never rebased). Equals mfe_peak_r while adds haven't moved
+    birth geometry; kept distinct so a future seed-specific ruler never
+    forks the meaning of mfe_peak_r. None without a seed block."""
+    seed = bracket.get("seed")
+    if not isinstance(seed, dict):
+        return None
+    px, entry, stop = _f(mark), _f(seed.get("entry_ref")), _f(
+        seed.get("stop_price"))
+    if px is None or entry is None or stop is None:
+        return None
+    dist = abs(entry - stop)
+    if dist <= 0:
+        return None
+    moved = (entry - px) if bracket.get("side") == "sell" else (px - entry)
+    return moved / dist
+
+
+def ratchet_seed_mfe(bracket: dict, mark: Any) -> float | None:
+    """Raise-only seed-R peak + seed-TP1 first-touch setter. C3: the seed
+    tracker NEVER moves a stop — seed geometry judges PROOF, blended
+    geometry protects CAPITAL. Returns the peak, None when unusable."""
+    moved = seed_mfe_r(bracket, mark)
+    if moved is None:
+        return None
+    prev = _f(bracket.get("seed_mfe_r")) or 0.0
+    if moved > prev:
+        bracket["seed_mfe_r"] = float(moved)
+    seed = bracket.get("seed")
+    if isinstance(seed, dict) and not bracket.get("seed_tp1_reached"):
+        tp1, px = _f(seed.get("tp1_price")), _f(mark)
+        if tp1 is not None and px is not None:
+            hit = px <= tp1 if bracket.get("side") == "sell" else px >= tp1
+            if hit:
+                bracket["seed_tp1_reached"] = True
+    return _f(bracket.get("seed_mfe_r"))
 
 
 def residual_risk_usd(bracket: dict) -> float | None:
@@ -866,6 +1052,33 @@ LIVE_PEAK_LOCK_RUNGS: tuple[tuple[float, float], ...] = (
     (150.0, 0.80),   # ≥ $150           → lock 80%
 )
 LIVE_PEAK_LOCK_MIN_FLOOR_USD = 20.0
+# R-rungs (ATS-201): Mid tickets risk~$7-18 never hit $30 USD rung →
+def parse_rungs_r(raw: Any) -> tuple[tuple[float, float], ...] | None:
+    """"0.5:0.5,1.0:0.75" → ((0.5, 0.5), (1.0, 0.75)) sorted; None on
+    empty/malformed (all-or-nothing — a half-parsed rung ladder is worse
+    than none)."""
+    if not raw:
+        return None
+    out: list[tuple[float, float]] = []
+    for part in str(raw).split(","):
+        part = part.strip()
+        if not part:
+            continue
+        trig, sep, frac = part.partition(":")
+        t, fr = _f(trig), _f(frac)
+        if not sep or t is None or fr is None or t <= 0:
+            return None
+        if fr <= 0 or fr > 1:
+            return None
+        out.append((t, fr))
+    return tuple(sorted(out)) if out else None
+
+# live_peak stayed dark despite PROP_LIVE_PEAK_LOCK=1 + RUNGS_R in env.
+# Default matches prop.env PROP_LIVE_PEAK_LOCK_RUNGS_R=0.5:0.5,1.0:0.75.
+LIVE_PEAK_LOCK_RUNGS_R: tuple[tuple[float, float], ...] = (
+    (0.5, 0.50),
+    (1.0, 0.75),
+)
 
 
 def ratchet_mfe_peak_usd_live(bracket: dict, upnl: Any) -> float | None:
@@ -879,40 +1092,173 @@ def ratchet_mfe_peak_usd_live(bracket: dict, upnl: Any) -> float | None:
     return _f(bracket.get("mfe_peak_usd_live"))
 
 
+def _apply_min_floor(
+        peak_usd: float, frac: float, min_floor_usd: float, *,
+        residual_floor: bool,
+) -> float:
+    """Map peak×frac through the absolute min-floor policy.
+
+    Legacy: max(min_floor, peak×frac) — starves Mid/park tickets when
+    peak$ < min_floor (MFP $5 floor vs ~$5 peak → forever FTM / not_tighter
+    after BE). Residual-aware (right-tail seal): only enforce absolute
+    min_floor when the peak can afford it; otherwise lock peak×frac so
+    semis/megacap runners can ratchet past BE.
+    """
+    raw = float(peak_usd) * float(frac)
+    mf = max(0.0, float(min_floor_usd) or 0.0)
+    if not residual_floor or mf <= 0.0:
+        return max(mf, raw)
+    # Peak must clear min_floor/frac before absolute fee-cover binds.
+    if float(peak_usd) + 1e-12 >= (mf / max(float(frac), 1e-9)):
+        return max(mf, raw)
+    return raw
+
+
+def _live_peak_floor_usd(
+        bracket: dict, mark: Any, live_upnl: Any, *,
+        rungs_usd: tuple[tuple[float, float], ...],
+        rungs_r: tuple[tuple[float, float], ...] | None,
+        min_floor_usd: float,
+        residual_floor: bool = False,
+) -> tuple[float | None, dict[str, Any]]:
+    """Compute protective floor$. Prefer max(USD-rung, R-rung) peaks.
+
+    R-path uses mfe_peak_r × residual/birth risk (size-invariant Mid).
+    USD-path uses venue uPnL ratchet (LTC reload class). Either path may
+    arm alone; both empty → None. Detail dict is journal/measure fodder.
+    """
+    detail: dict[str, Any] = {
+        "path": None, "peak_usd_live": None, "peak_usd_r": None,
+        "lock_frac": None, "mfe_peak_r": None,
+        "residual_floor": bool(residual_floor),
+    }
+    floors: list[tuple[float, str, float]] = []  # (floor, path, frac)
+
+    # USD absolute rungs (legacy LTC class) — requires parseable uPnL.
+    peak_live = ratchet_mfe_peak_usd_live(bracket, live_upnl)
+    detail["peak_usd_live"] = peak_live
+    if peak_live is not None and peak_live > 0 and rungs_usd:
+        frac_usd = None
+        for trigger_usd, frac in rungs_usd:
+            if peak_live >= float(trigger_usd):
+                frac_usd = float(frac)
+        if frac_usd is not None:
+            floors.append((
+                _apply_min_floor(float(peak_live), frac_usd, min_floor_usd,
+                                 residual_floor=residual_floor),
+                "usd", frac_usd))
+
+    # R-rungs (ATS-201 awaken) — mark plane; works when uPnL dark/small.
+    if rungs_r:
+        peak_r = ratchet_mfe_peak_r(bracket, mark)
+        detail["mfe_peak_r"] = peak_r
+        risk = residual_risk_usd(bracket)
+        if risk is None:
+            risk = _f(bracket.get("risk_usd"))
+        if peak_r is not None and peak_r > 0 and risk is not None and risk > 0:
+            peak_r_usd = float(peak_r) * float(risk)
+            detail["peak_usd_r"] = peak_r_usd
+            frac_r = None
+            for trigger_r, frac in rungs_r:
+                if peak_r + 1e-12 >= float(trigger_r):
+                    frac_r = float(frac)
+            if frac_r is not None:
+                floors.append((
+                    _apply_min_floor(peak_r_usd, frac_r, min_floor_usd,
+                                     residual_floor=residual_floor),
+                    "r", frac_r))
+
+    if not floors:
+        return None, detail
+    # Most protective floor wins (largest locked USD).
+    floor_usd, path, frac = max(floors, key=lambda row: row[0])
+    detail["path"] = path
+    detail["lock_frac"] = frac
+    detail["floor_usd"] = floor_usd
+    return float(floor_usd), detail
+
+
 def live_peak_lock_verdict(
         profile: str, bracket: dict, mark: Any, venue_qty: Any,
         live_upnl: Any, *,
         enabled: bool = True,
         rungs: tuple[tuple[float, float], ...] = LIVE_PEAK_LOCK_RUNGS,
+        rungs_r: tuple[tuple[float, float], ...] | None = LIVE_PEAK_LOCK_RUNGS_R,
         min_floor_usd: float = LIVE_PEAK_LOCK_MIN_FLOOR_USD,
+        upnl_waiver_enabled: bool = True,
+        residual_floor: bool = False,
+        detail_out: dict | None = None,
 ) -> float | None:
-    """Tighten-only stop locking a rung-fraction of the LIVE USD peak.
+    """Tighten-only stop locking a rung-fraction of the LIVE / R peak.
 
-    Arms on the venue-uPnL ratchet (reload-grown quantity included) once
-    peak ≥ first rung trigger. floor = max(min_floor, frac × peak) converted
-    to price off the CURRENT venue quantity. Skips (None) when the floor
-    would sit through the mark (floor ≥ live uPnL — the last ratcheted
-    lock already protects), on bad geometry, standard profile, kill OFF.
+    Arms when either (a) venue-uPnL peak clears a USD rung (LTC reload
+    class) OR (b) mfe_peak_r clears an R-rung (Mid tickets — ATS-201).
+    floor = max(min_floor, frac × peak) off CURRENT venue qty. Skips when
+    floor ≥ live favorable $ (through the mark), bad geometry, kill OFF.
+    ATS-251 waiver (upnl_waiver_enabled): on the R path, when the
+    R-peak floor outruns the post-partial residual (floor ≥ upnl > 0),
+    lock frac × live uPnL instead of skipping — giveback shrinks to a
+    locked fraction of what is actually there. ``rungs_r=None`` or empty
+    → USD-only (pre-ATS-201 bit-for-bit when combined with legacy
+    rungs). Pass ``detail_out`` dict to receive path.
     """
     if not enabled or profile != PROFILE_EVALUATION:
         return None
-    peak = ratchet_mfe_peak_usd_live(bracket, live_upnl)
-    if peak is None or peak <= 0:
+    floor_usd, detail = _live_peak_floor_usd(
+        bracket, mark, live_upnl,
+        rungs_usd=rungs or (),
+        rungs_r=rungs_r,
+        min_floor_usd=min_floor_usd,
+        residual_floor=residual_floor)
+    if detail_out is not None:
+        detail_out.clear()
+        detail_out.update(detail)
+    if floor_usd is None:
         return None
-    lock_frac = None
-    for trigger_usd, frac in rungs:
-        if peak >= trigger_usd:
-            lock_frac = frac
-    if lock_frac is None:
-        return None
-    upnl_now = _f(live_upnl)
     entry = _f(bracket.get("entry_ref"))
     qty = _f(venue_qty)
-    if upnl_now is None or entry is None or qty is None or qty <= 0:
+    if entry is None or qty is None or qty <= 0:
         return None
-    floor_usd = max(float(min_floor_usd), float(peak) * float(lock_frac))
+    # Favorable $ now: prefer venue uPnL; fall back to mark-implied.
+    upnl_now = _f(live_upnl)
+    mark_f = _f(mark)
+    if upnl_now is None and mark_f is not None:
+        side = bracket.get("side")
+        if side == "buy":
+            upnl_now = (mark_f - entry) * float(qty)
+        elif side == "sell":
+            upnl_now = (entry - mark_f) * float(qty)
+    if upnl_now is None:
+        return None
     if floor_usd >= upnl_now:
-        return None  # lock through the mark — earlier ratchet protects
+        # ATS-251: Mid R-path after offense shrink — peak×risk floor is
+        # birth-sized while live favorable $ is residual-sized, so the
+        # skip fired forever and the giveback walked to zero. Lock
+        # frac × live uPnL instead (frac < 1 ⇒ target stays inside the
+        # mark). 2026-11-24 FOCUS 7h dig: extended to the USD path —
+        # post-partial residuals kept birth-sized USD floors (XYZ100
+        # $54.78-peak class) through the mark with live_upnl > 0 while
+        # the R-only waiver stood down. Kill: upnl_waiver_enabled=False
+        # → legacy skip.
+        frac = detail.get("lock_frac")
+        if (upnl_waiver_enabled and detail.get("path") in ("r", "usd")
+                and frac is not None and 0.0 < float(frac) < 1.0
+                and upnl_now > 0):
+            waived = float(frac) * float(upnl_now)
+            if waived > 0:
+                if detail_out is not None:
+                    detail_out["reason"] = "upnl_frac_waiver"
+                    detail_out["floor_orig_usd"] = floor_usd
+                    detail_out["floor_usd"] = waived
+                floor_usd = waived
+            else:
+                if detail_out is not None:
+                    detail_out["reason"] = "floor_through_mark"
+                return None
+        else:
+            if detail_out is not None:
+                detail_out["reason"] = "floor_through_mark"
+            return None  # lock through the mark — earlier ratchet protects
     side = bracket.get("side")
     if side == "sell":
         target = entry - floor_usd / float(qty)
@@ -920,12 +1266,31 @@ def live_peak_lock_verdict(
         target = entry + floor_usd / float(qty)
     else:
         return None
+    # Universal through-mark guard (2026-11-24): the waiver (and the base
+    # path) trust venue uPnL, which can disagree with the mark plane — a
+    # stop placed through the current mark is an instant stop-out. Refuse
+    # any target at/through the mark regardless of which $ source lied.
+    if mark_f is not None:
+        if side == "buy" and target >= mark_f:
+            if detail_out is not None:
+                detail_out["reason"] = "target_through_mark"
+            return None
+        if side == "sell" and target <= mark_f:
+            if detail_out is not None:
+                detail_out["reason"] = "target_through_mark"
+            return None
     current = _f(bracket.get("current_stop")) or _f(bracket.get("stop_price"))
     if current is None:
         return None
     if side == "sell" and target >= current:
+        if detail_out is not None:
+            detail_out["reason"] = ("waived_not_tighter" if detail_out.get(
+                "reason") == "upnl_frac_waiver" else "not_tighter")
         return None
     if side == "buy" and target <= current:
+        if detail_out is not None:
+            detail_out["reason"] = ("waived_not_tighter" if detail_out.get(
+                "reason") == "upnl_frac_waiver" else "not_tighter")
         return None
     return target
 
@@ -1160,6 +1525,63 @@ def should_arm_breakeven(profile: str, bracket: dict, unrealized_pnl: Any,
     return upnl >= arm_r * risk
 
 
+def slot_reserve_geometry(coherence: Any, open_count: int,
+                          max_positions: int, reserve: int,
+                          coh_big: float) -> dict:
+    """D3 reject enrichment: the geometry behind a slot-reserve standdown
+    so "slots free" is never again unenriched perception (2026-11-18
+    census: N=4/open=3 free=1<=reserve read as 'slots free' by ops)."""
+    try:
+        res_n = int(reserve)
+        max_n = int(max_positions)
+        open_n = int(open_count)
+    except (TypeError, ValueError):
+        res_n, max_n, open_n = 0, 0, 0
+    return {"open_n": open_n, "max_positions": max_n,
+            "free": max(0, max_n - max(0, open_n)), "reserve": res_n,
+            "coh_big": coh_big, "coherence": _f(coherence)}
+
+RUNGS = {"R0": 0.0, "R1": 0.70, "R2": 0.85, "R3": 1.00, "R4": 1.15,
+         "R5": 1.30}
+
+
+def rung_verdict(band: Any, headroom: Any, soft_box: Any,
+                 day_realized: Any, day_budget: Any,
+                 loss_latches_armed: Any,
+                 twin_hot: bool = False) -> dict:
+    """Progressive size ladder (2026-11-19 state window). TIGHTEN-ONLY:
+    the caller binds min(size_mult, 1.0) — R4/R5 surface as would_rung
+    stamps but never raise admitted risk without Governor GO. Fail-open
+    to base R3/1.00 on garbage inputs (never raises, never invents a
+    tighten from unreadable state)."""
+    hr = _f(headroom)
+    box = _f(soft_box)
+    h = (hr / box) if (hr is not None and box and box > 0) else None
+    pi_day = _f(day_realized)
+    budget = _f(day_budget)
+    band_s = str(band or "").upper()
+    try:
+        latches = int(loss_latches_armed)
+    except (TypeError, ValueError):
+        latches = 0
+    scrape = ((pi_day is not None and budget is not None and budget > 0
+               and pi_day <= -0.5 * budget)
+              or latches >= 2)
+    if band_s in ("LOCKED", "BREACHED") or (h is not None and h <= 0.20):
+        rung = "R0"
+    elif scrape:
+        rung = "R1"
+    elif band_s == "CAUTIOUS":
+        rung = "R2"
+    else:
+        rung = "R3"
+    would = None
+    if (h is not None and h > 0.90 and pi_day is not None and pi_day >= 0
+            and not twin_hot and not scrape):
+        would = "R5" if h > 0.95 else "R4"
+    return {"rung_id": rung, "size_mult": RUNGS[rung],
+            "would_rung": would, "scrape_day": scrape, "h": h}
+
 def better_price(side: str, fresh_entry: float, held_entry: float) -> bool:
     """Shorts: higher is better. Longs: lower is better."""
     return fresh_entry > held_entry if side == "sell" else fresh_entry < held_entry
@@ -1168,19 +1590,42 @@ def better_price(side: str, fresh_entry: float, held_entry: float) -> bool:
 def reload_verdict(profile: str, bracket: dict, coherence: Any,
                    fresh_entry: Any, coh_big: float = 7.0,
                    coh_max: float = 8.5,
-                   max_reloads: int = 1) -> dict[str, Any] | None:
+                   max_reloads: int = 1,
+                   min_mfe_r: float = 0.0,
+                   detail_out: dict | None = None) -> dict[str, Any] | None:
     """The re-entry graph edge: fresh same-direction signal on a held,
     PROVEN bracket. Returns {"frac": float, "better": bool} or None.
 
     Gates: proven (TP banked or breakeven armed), reload budget left,
     coherence bar (better price: >coh_big; worse price: >=coh_max and
-    half size). Averaging into unproven risk is martingale — refused."""
+    half size). Averaging into unproven risk is martingale — refused.
+
+    SF-1 (2026-11-22, Governor GO): with min_mfe_r > 0, proof means
+    mfe_peak_r ≥ min_mfe_r OR TRUE breakeven (be_armed AND the incumbent
+    stop locks entry — the fee-concession trail rung stamps be_armed
+    while sitting looser than entry). risk_released alone is NOT proof:
+    the birth sync-trim releases risk seconds after place (TRX specimen
+    2026-11-21: 13 sibling-SID adds before mfe 0.5, $7.33 stamped vs
+    ~$90 true). min_mfe_r ≤ 0 → legacy proven check bit-for-bit."""
     if profile != PROFILE_EVALUATION:
         return None
     if int(bracket.get("reloads", 0)) >= max_reloads:
         return None
-    proven = (bracket.get("be_armed")
-              or _f(bracket.get("risk_released")) not in (None, 0.0))
+    if min_mfe_r > 0:
+        mfe = _f(bracket.get("mfe_peak_r"))
+        true_be = bool(bracket.get("be_armed")) and stop_locks_entry(
+            bracket.get("side"),
+            bracket.get("current_stop") or bracket.get("stop_price"),
+            bracket.get("entry_ref"))
+        proven = (mfe is not None and mfe >= min_mfe_r) or true_be
+        if not proven and detail_out is not None:
+            detail_out["reason"] = "unproven"
+            detail_out["mfe_peak_r"] = mfe
+            detail_out["min_mfe_r"] = float(min_mfe_r)
+            detail_out["true_be"] = true_be
+    else:
+        proven = (bracket.get("be_armed")
+                  or _f(bracket.get("risk_released")) not in (None, 0.0))
     if not proven:
         return None
     coh = _f(coherence)
@@ -1273,14 +1718,20 @@ def mark_moved_r(bracket: dict, mark: Any) -> float | None:
 
 def rebase_entry_from_venue(
         bracket: dict, position: dict | None, *,
-        min_rel_diff: float = 1e-9) -> str | None:
+        min_rel_diff: float = 5e-4) -> str | None:
     """Stamp entry_ref from venue entryPrice when signal ≠ fill (BTC #2).
 
     Live wound: signal entry_ref 74507 vs Propr entryPrice 75190 → false
     +2.6R → BE/trail armed ~12s after birth; trail 74768 sat under the
     fill → −$4.21. Returns previous entry_ref when rebased, else None.
     Resets mfe_peak_r so phantom signal-R cannot survive. Birth
-    stop_price untouched (protective)."""
+    stop_price untouched (protective).
+
+    F0b idempotence (2026-11-18): one rebase per bracket (entry_rebased
+    latch — partial-close venue drift NEVER re-fires, the ft_crypto 4×
+    bug); sub-5bps drift ignored (default min_rel_diff); never after the
+    bank plane acted (realized_booked / risk_released / bank_protected);
+    signal_entry_ref preserves the birth signal entry."""
     if not isinstance(position, dict):
         return None
     venue = _f(position.get("entryPrice"))
@@ -1290,13 +1741,26 @@ def rebase_entry_from_venue(
     if prev is None:
         bracket["entry_ref"] = str(venue)
         return None
+    if bracket.get("entry_rebased"):
+        return None
+    if (_f(bracket.get("realized_booked")) or 0.0) > 0:
+        return None
+    if (_f(bracket.get("risk_released")) or 0.0) > 0:
+        return None
+    if bracket.get("bank_protected"):
+        return None
     # Relative epsilon — ignore pure float noise; catch real fill gaps.
     if abs(venue - prev) <= max(abs(prev), 1.0) * min_rel_diff:
         return None
     old = str(bracket.get("entry_ref"))
+    bracket["signal_entry_ref"] = old
     bracket["entry_ref"] = str(venue)
+    bracket["entry_rebased"] = True
     if "mfe_peak_r" in bracket:
         bracket["mfe_peak_r"] = 0.0
+    # WHY pop not set: knob-off keeps legacy rows bit-for-bit — the key
+    # never materializes on the bracket unless the MAE tracker is armed.
+    bracket.pop("mae_trough_r", None)
     return old
 
 

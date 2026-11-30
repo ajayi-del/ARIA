@@ -8,6 +8,7 @@ doctrine to the funded-phase (standard) register.
 
 from __future__ import annotations
 
+import json
 import time
 from pathlib import Path
 
@@ -90,11 +91,13 @@ class TestRiskForSignal:
             crypto_min_risk=7.0) == 5.0
 
     def test_tradfi_floor_still_clamped_by_day_budget(self):
-        # $40 day budget binds — a $7 floor cannot overspend remaining $3
+        # $40 day budget binds — a $7 floor cannot overspend remaining
+        # $3. 2026-11-24 crumb-miner deny: the $3 clamp residue is dust
+        # (sub-min-viable) → 0.0 standdown, never a $3 ticket.
         assert ep.risk_for_signal(
             EVAL, 6.0, 3.0, 200.0, 30.0, 1.0, 5.0, 50.0,
             asset="xyz:GOLD", tradfi_min_enabled=True,
-            tradfi_min_risk=7.0) == 3.0
+            tradfi_min_risk=7.0) == 0.0
 
     def test_tradfi_floor_kill_switch_legacy(self):
         assert ep.risk_for_signal(
@@ -109,10 +112,11 @@ class TestRiskForSignal:
             crypto_min_risk=7.0) == 5.0
 
     def test_crypto_floor_still_clamped_by_day_budget(self):
+        # Same crumb-miner deny as the tradfi twin above.
         assert ep.risk_for_signal(
             EVAL, 6.0, 3.0, 200.0, 30.0, 1.0, 5.0, 50.0,
             asset="BTC", crypto_min_enabled=True,
-            crypto_min_risk=7.0) == 3.0
+            crypto_min_risk=7.0) == 0.0
 
     def test_tradfi_big_bet_still_outranks_floor(self):
         # coh>7 still takes 70% of remaining — floor only lifts probes
@@ -315,9 +319,11 @@ class TestMarginCap:
 
     def test_provision_assets_family_cover_not_override_only(self):
         # ATS-16: pass family-map keys → wave-3 names provision, not just 27
+        # 164 = 162 + xyz:KORU (index) + xyz:ANT (pre_ipo_ai) — venue-listed
+        # 2026-11-20 (xyz meta probed live).
         from prop_harness.families import family_assets
         fam = family_assets()
-        assert len(fam) == 162
+        assert len(fam) == 164
         crypto = ep.provision_assets_for("crypto", fam)
         tradfi = ep.provision_assets_for("tradfi", fam)
         assert "TIA" in crypto and "BCH" in crypto and "BTC" in crypto
@@ -470,6 +476,75 @@ class TestReloadVerdict:
         assert ep.tightened_stop("sell", 264.0, 262.0) == 262.0
         assert ep.tightened_stop("sell", 262.0, 264.0) == 262.0
         assert ep.tightened_stop("buy", 250.0, 255.0) == 255.0
+
+
+class TestReloadSF1:
+    """SF-1 (2026-11-22, Governor GO): reloads need PROOF — mfe_peak_r
+    ≥ 0.5 or TRUE breakeven (be_armed AND stop locks entry). The TRX
+    specimen minted 13 sibling-SID adds off a birth sync-trim's
+    risk_released at t+6s — released risk is not proof. Default
+    min_mfe_r=0.0 keeps legacy bit-for-bit."""
+
+    def test_legacy_default_unchanged(self):
+        # risk_released-only bracket still reloads when bar is 0
+        v = ep.reload_verdict(EVAL, _proven_short(), 7.5, 265.0,
+                              min_mfe_r=0.0)
+        assert v == {"frac": 1.0, "better": True}
+
+    def test_released_only_is_not_proof(self):
+        d: dict = {}
+        b = _proven_short()  # risk_released=3.0, no mfe, no be_armed
+        assert ep.reload_verdict(EVAL, b, 7.5, 265.0, min_mfe_r=0.5,
+                                 detail_out=d) is None
+        assert d["reason"] == "unproven"
+        assert d["min_mfe_r"] == 0.5
+        assert d["true_be"] is False
+
+    def test_mfe_below_bar_refused(self):
+        b = _proven_short()
+        b["mfe_peak_r"] = 0.4
+        assert ep.reload_verdict(EVAL, b, 7.5, 265.0,
+                                 min_mfe_r=0.5) is None
+
+    def test_mfe_at_bar_proves(self):
+        b = _proven_short()
+        b["mfe_peak_r"] = 0.5
+        v = ep.reload_verdict(EVAL, b, 7.5, 265.0, min_mfe_r=0.5)
+        assert v == {"frac": 1.0, "better": True}
+
+    def test_true_be_proves_without_mfe(self):
+        # short: incumbent stop below entry locks entry → proven
+        b = {"side": "sell", "entry_ref": "260.88", "reloads": 0,
+             "be_armed": True, "current_stop": "260.00",
+             "mfe_peak_r": 0.1}
+        assert ep.reload_verdict(EVAL, b, 7.5, 265.0,
+                                 min_mfe_r=0.5) is not None
+
+    def test_fee_concession_be_stamp_is_not_proof(self):
+        # trail rung-1 stamps be_armed with a stop LOOSER than entry
+        # (short: stop above entry) — SF-1 does not honor it
+        b = {"side": "sell", "entry_ref": "260.88", "reloads": 0,
+             "be_armed": True, "current_stop": "261.50",
+             "mfe_peak_r": 0.1}
+        assert ep.reload_verdict(EVAL, b, 7.5, 265.0,
+                                 min_mfe_r=0.5) is None
+
+    def test_long_side_mirror(self):
+        b = {"side": "buy", "entry_ref": "100", "reloads": 0,
+             "be_armed": True, "current_stop": "100.5",
+             "mfe_peak_r": 0.0}
+        assert ep.reload_verdict(EVAL, b, 7.5, 99.0,
+                                 min_mfe_r=0.5) is not None
+        b["current_stop"] = "99.5"   # looser than entry → not proof
+        assert ep.reload_verdict(EVAL, b, 7.5, 99.0,
+                                 min_mfe_r=0.5) is None
+
+    def test_config_knob_binds(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("PROP_STATE_ROOT", str(tmp_path))
+        monkeypatch.delenv("PROP_RELOAD_MIN_MFE_R", raising=False)
+        assert PropConfig.from_env().reload_min_mfe_r == 0.5
+        monkeypatch.setenv("PROP_RELOAD_MIN_MFE_R", "0")
+        assert PropConfig.from_env().reload_min_mfe_r == 0.0
         assert ep.tightened_stop("buy", 255.0, 250.0) == 255.0
         assert ep.tightened_stop("buy", None, 250.0) is None
 
@@ -746,6 +821,7 @@ class TestReload:
     def test_reload_spends_harvested_and_tightens(self, tmp_path):
         ex = _exec(tmp_path)
         b = _open_short(released=4.0)
+        b["mfe_peak_r"] = 1.0   # SF-1: Mid proof
         # better price (higher, short) + coh > 7 -> full harvested risk
         res = ex.reload_bracket(b, 7.5, 262.0, fresh_stop=263.0)
         assert res.ok, res.reason
@@ -758,6 +834,13 @@ class TestReload:
         assert order["type"] == "market"
         assert order["side"] == "sell"
         assert order["reduceOnly"] is False
+        # lineage: event keyed to the BIRTH sid with reload_seq
+        rows = [json.loads(l) for l in open(
+            tmp_path / "journal" / "events.jsonl")]
+        ev = [r for r in rows if r["type"] == "reload_placed"][0]
+        assert ev["semantic_id"] == "prop-acct1-BCH-1"
+        assert ev["reload_seq"] == 1
+        assert "true_risk_usd" in ev
 
     def test_unproven_never_reloads(self, tmp_path):
         ex = _exec(tmp_path)
@@ -765,6 +848,28 @@ class TestReload:
         res = ex.reload_bracket(b, 9.5, 262.0, fresh_stop=263.0)
         assert not res.ok
         assert ex.client.placed == []
+
+    def test_sf1_released_only_refused_and_journaled(self, tmp_path):
+        # TRX specimen class: birth sync-trim released risk at t+6s —
+        # released ≠ proven under SF-1
+        ex = _exec(tmp_path)
+        b = _open_short(released=4.0)
+        res = ex.reload_bracket(b, 7.5, 262.0, fresh_stop=263.0)
+        assert not res.ok
+        assert ex.client.placed == []
+        rows = [json.loads(l) for l in open(
+            tmp_path / "journal" / "events.jsonl")]
+        ev = [r for r in rows
+              if r["type"] == "reload_refused_unproven"][0]
+        assert ev["semantic_id"] == "prop-acct1-BCH-1"
+        assert ev["min_mfe_r"] == 0.5
+        assert ev["true_be"] is False
+
+    def test_sf1_kill_restores_legacy(self, tmp_path):
+        ex = _exec(tmp_path, reload_min_mfe_r=0.0)
+        b = _open_short(released=4.0)
+        res = ex.reload_bracket(b, 7.5, 262.0, fresh_stop=263.0)
+        assert res.ok, res.reason
 
     def test_failed_place_releases_budget(self, tmp_path):
         ex = _exec(tmp_path)
@@ -775,6 +880,7 @@ class TestReload:
 
         ex.client = _Boom()
         b = _open_short(released=4.0)
+        b["mfe_peak_r"] = 1.0
         before = ex.budget.state.committed
         res = ex.reload_bracket(b, 7.5, 262.0, fresh_stop=263.0)
         assert not res.ok

@@ -14,10 +14,12 @@ from prop_harness.config import PropConfig
 
 
 @pytest.fixture(autouse=True)
-def _clean_prop_env(monkeypatch):
+def _clean_prop_env(monkeypatch, tmp_path):
     for k in list(os.environ):
         if k.startswith("PROP_"):
             monkeypatch.delenv(k, raising=False)
+    # Empty root so from_env cannot reload a live prop.env mid-test.
+    monkeypatch.setenv("PROP_STATE_ROOT", str(tmp_path))
     # Minimal required so from_env does not invent a live account.
     monkeypatch.setenv("PROP_ENABLED", "false")
     yield

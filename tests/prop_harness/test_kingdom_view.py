@@ -75,6 +75,39 @@ class TestBuildKingdomView:
             now=NOW, loss_veto=veto, expected_ids=["demo"], day=DAY)
         assert view["loss_veto"] is veto
 
+    def test_harness_gates_stale_loss_veto(self, tmp_path):
+        # D2 follow-on (2026-11-20): the shared artifact froze when the
+        # demo publisher wound down; the view must not display frozen
+        # both-direction vetoes (metal|buy+metal|sell on −$2.96 dust).
+        import json
+        import time
+        from types import SimpleNamespace
+
+        from prop_harness.config import PropConfig
+        from prop_harness.main import Harness
+
+        root = tmp_path / "seat"
+        (root / "program").mkdir(parents=True)
+        cfg = PropConfig(enabled=True, state_root=root,
+                         kingdom_view_enabled=True, kingdom_view_write=True,
+                         kingdom_view_path=str(tmp_path
+                                               / "prop_kingdom_view.json"))
+        stale = {"ts": time.time() - 7 * 3600.0,
+                 "stats": {"metal|buy": {"veto": True, "n": 5}}}
+        fresh = {"ts": time.time(),
+                 "stats": {"metal|buy": {"veto": True, "n": 5}}}
+        fake = SimpleNamespace(config=cfg, journal=root / "journal.jsonl")
+
+        (root / "program" / "loss_veto.json").write_text(json.dumps(stale))
+        Harness.publish_kingdom_view(fake)
+        view = json.loads((tmp_path / "prop_kingdom_view.json").read_text())
+        assert view["loss_veto"] is None
+
+        (root / "program" / "loss_veto.json").write_text(json.dumps(fresh))
+        Harness.publish_kingdom_view(fake)
+        view = json.loads((tmp_path / "prop_kingdom_view.json").read_text())
+        assert view["loss_veto"]["stats"]["metal|buy"]["veto"] is True
+
     def test_thesis_first_holder_wins(self):
         a = _snap("turbo1", n=1, asset="ETH", side="sell")
         b = _snap("demo", sleeve="all", n=1, asset="ETH", side="sell")

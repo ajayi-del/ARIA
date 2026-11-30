@@ -66,6 +66,23 @@ def round_qty(qty: Decimal, decimals: int) -> Decimal:
     return qty.quantize(Decimal(1).scaleb(-decimals), rounding=ROUND_DOWN)
 
 
+def is_dust_position(asset: str, quantity: Any) -> bool:
+    """True when a venue position exists but is below the lot quantum.
+
+    The 2026-11-22 ANT zombie class: qty 0.0075 rounds to 0.00 at 2dp —
+    the amend loop can never resize it (round_qty → 0 storms
+    stop_arbiter_failed every tick) and the absence counter never fires
+    because the position still exists. Unparseable/unknown → False
+    (fail-OPEN: never release a manageable position on doubt).
+    """
+    try:
+        q = Decimal(str(quantity or "0"))
+        _, decimals = spec_for(asset)
+        return q <= 0 or round_qty(q, decimals) <= 0
+    except Exception:
+        return False
+
+
 def tp_price(entry: Decimal, stop: Decimal, r_mult: Decimal, side: str,
              fee_rate: Decimal = Decimal(0)) -> Decimal:
     """Price where the leg banks r_mult × gross risk NET of round-trip fees.

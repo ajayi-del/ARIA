@@ -42,6 +42,22 @@ class PropConfig:
     initial_balance: float = 5000.0
     internal_floor_usd: float = 150.0
     hard_zero_headroom_usd: float = 30.0
+    # Daily floor anchor (2026-11-24): eff line = max(static, day-start
+    # equity − floor + buffer); buffer = wick margin vs the firm's
+    # equity-based daily kill. PROP_FLOOR_ANCHOR=0 → legacy static.
+    floor_anchor_enabled: bool = True
+    floor_anchor_buffer_usd: float = 25.0
+    # Crumb miner (2026-11-24): deny final remaining-clamped risk below
+    # this — dust tickets pay ~18% of risk in fees. 0/disabled → legacy.
+    min_viable_deny_enabled: bool = True
+    min_viable_risk_usd: float = 7.0
+    # Phantom committed (2026-11-24): snap budget.committed to Σ open
+    # bracket (risk − released) at boot and after day roll.
+    committed_resync_enabled: bool = True
+    # Auth circuit breaker (2026-11-24): halt NEW entries after N
+    # consecutive 401/403/5xx — a blind management plane must not add
+    # risk. 0 → off (legacy).
+    auth_breaker_max_fails: int = 5
 
     r_base_usd: float = 5.0
     r_max_usd: float = 7.5
@@ -128,6 +144,16 @@ class PropConfig:
     # (formation_slot_standby census); True = live refusal. Reserve size
     # reuses slot_reserve_slots.
     formation_archer_slot_live: bool = False
+    # Phase D — formation unit actuates R$ (2026-11-30). Default OFF =
+    # telemetry-only bit-for-bit. PROP_FORMATION_SIZE=1 arms unit mults.
+    formation_size_enabled: bool = False
+    formation_size_mults: str = "cavalry:1.15,giant:1.0,archer:0.70,park:0.40"
+    # Park → giant promote when coh ≥ floor. Default OFF (dust-probe stays).
+    formation_park_promote_enabled: bool = False
+    formation_park_promote_min_coh: float = 3.5
+    # Venue adapter: "propr" | "mfp". MFP enables firm-plane quirks
+    # (uPnL 0→None coerce, trigger preflight). PROP_VENUE=mfp on seats.
+    venue: str = "propr"
     # Eval crypto probe floor (ATS-39): same wound on turbo capital_block
     # surplus after #24 coh fix — $5 probes still die fee%. Mirror ATS-35
     # for non-xyz: under evaluation. PROP_EVAL_CRYPTO_MIN_RISK=0 → legacy.
@@ -192,6 +218,19 @@ class PropConfig:
     # pre-module bit-for-bit (no ratchet state, no tighten).
     live_peak_lock_enabled: bool = False
     live_peak_lock_min_floor_usd: float = 20.0
+    # R-unit rung triggers (FX-NS-CONQUEST, quant audit 2026-11-18): the
+    # USD rungs ($30+) are unreachable on $7-risk NS tickets — 0 arms
+    # ever. "0.5:0.5,1.0:0.75" = lock 50% of peak once peak ≥ 0.5R.
+    # Empty → legacy USD rungs bit-for-bit.
+    live_peak_lock_rungs_r: str = "0.5:0.5,1.0:0.75"
+    # ATS-251 waiver: R-path floor ≥ live uPnL after offense shrink used
+    # to skip forever (giveback walked to 0). True → lock frac × live
+    # uPnL instead of skipping. False → legacy skip (kill switch).
+    live_peak_lock_upnl_waiver: bool = True
+    # Residual-aware min floor (2026-11-30 quant seal): when peak$ cannot
+    # afford min_floor/frac, lock peak×frac instead of max(min_floor, ·).
+    # Default True on MFP (from_env); False elsewhere = legacy absolute floor.
+    live_peak_lock_residual_floor: bool = False
     # Loss-as-signal veto (Build C): the probe account publishes
     # loss_veto.json; every consuming account refuses vetoed cohorts.
     # Fail-OPEN on stale/missing artifact — a dead probe never freezes
@@ -199,6 +238,13 @@ class PropConfig:
     loss_veto_enabled: bool = True
     loss_veto_path: str = ""   # default: state_root/program/loss_veto.json
     loss_veto_min_n: int = 5
+    # Veto materiality (CEO 2026-11-18 item 4b): a veto must be MATERIAL —
+    # shrunk_expectancy_r ≤ −min_shrunk_r (n_r ≥ min_n) OR |pnl| ≥
+    # min_abs_pnl_usd. Releases noise latches (metal|* on −$2/n=5); real
+    # bleeds still veto. 0/OFF = legacy count-only predicate.
+    loss_veto_materiality_enabled: bool = True
+    loss_veto_min_shrunk_r: float = 0.01
+    loss_veto_min_abs_pnl_usd: float = 10.0
     # partial TP fills shrink the venue position but not the resting stop —
     # resize protection on reconcile (False = legacy bit-for-bit).
     protection_resize_enabled: bool = True
@@ -241,6 +287,158 @@ class PropConfig:
     post_win_cooloff_min_win_usd: float = 1.5
     post_win_cooloff_min_win_r: float = 0.20
     post_win_cooloff_ttl_s: float = 1800.0
+    # M4' post-loss cooloff (2026-11-17, Governor order): ANY losing close
+    # (pnl < 0) arms a (asset, side) latch — re-entering the same side of
+    # the same asset inside the TTL is refused. xyz: prefix stripped so
+    # GOLD/xyz:GOLD share one latch. Default ON;
+    # PROP_POST_LOSS_COOLOFF=0 → legacy admit-all bit-for-bit.
+    post_loss_cooloff_enabled: bool = True
+    post_loss_cooloff_ttl_s: float = 1800.0
+    # M8 rho-box clamp (2026-11-17, quant-confirmed on turbo2): eval-profile
+    # risk is additionally clamped to rho × remaining headroom above the
+    # kill floor so no single entry can strand the account below hard zero.
+    # Below min-viable → DENY. rho <= 0 or PROP_RHO_BOX_ENABLED=0 → legacy
+    # clamp chain bit-for-bit.
+    rho_box_enabled: bool = True
+    rho_box: float = 0.12
+    rho_box_min_viable_usd: float = 7.0
+    # Re-entry close-epoch latch (2026-11-17): after a STOP-CLASS/external
+    # close, same (symbol, side) re-entry is refused for the TTL. Registry
+    # closed_ts is the epoch; rows without closed_ts are legacy-valid.
+    # PROP_REENTRY_LATCH=0 → legacy re-entry flow.
+    reentry_latch_enabled: bool = True
+    reentry_latch_ttl_s: float = 1800.0
+    # Signal-tap hole repairs (2026-11-17): (a) seen[id] marked only AFTER
+    # the execution attempt resolves (not burned on failure-to-execute);
+    # (b) TTL-aware prune replaces the flat cap evicting in-TTL ids;
+    # (c) boot-replay cursor rewind defaults OFF. PROP_TAP_SEEN_CONFIRM=0 /
+    # PROP_TAP_TTL_PRUNE=0 / PROP_ARM_BOOT_REPLAY=1 → legacy behavior.
+    tap_seen_confirm_enabled: bool = True
+    tap_ttl_prune_enabled: bool = True
+    arm_boot_replay: bool = False
+    # Per-symbol fire floor (2026-11-17, quant mandate XAUT 4.0): K:V map,
+    # e.g. PROP_SYMBOL_MIN_COH_FIRE="XAUT:4.0,GOLD:4.0". Precedence:
+    # symbol-specific > class floor (tradfi/crypto) > 0. ""/"0" disables.
+    symbol_min_coh_fire: str = "XAUT:4.0,GOLD:4.0"
+    # Cross-sleeve conflict TELEMETRY (2026-11-17): shared book_view.json —
+    # each sleeve publishes its open (asset, side) exposure per reconcile
+    # tick; opposite-side holdings across sleeves log
+    # company_conflict_open once per pair per 300s. NEVER blocks.
+    # PROP_BOOK_VIEW=0 → no writes, no reads (legacy).
+    book_view_enabled: bool = True
+    book_view_path: str = ""   # default: state_root/program/book_view.json
+    # Phase-2 admission consult (CEO 2026-11-18 item 3b, Governor: LIVE):
+    # refuse a fresh entry when a fresh (≤120s) peer sleeve holds the
+    # opposite side of the asset. Blocks entries only, never exits;
+    # fail-OPEN on stale/unreadable view. PROP_COMPANY_CONFLICT_BLOCK=0
+    # → telemetry-only legacy.
+    company_conflict_block_enabled: bool = True
+    # X1 twin refuse (D4 census 2026-11-18: 19 same-side duplicate pairs,
+    # one signal burned twice on turbo+ns_crypto / ns_stock+ns_archer2):
+    # refuse a fresh entry when a fresh peer sleeve holds the SAME
+    # (asset, side) — position or ≤120s admission intent. Blocks entries
+    # only; fail-OPEN on stale/unreadable view.
+    # PROP_COMPANY_TWIN_BLOCK=0 → legacy (duplicates allowed).
+    company_twin_block_enabled: bool = True
+    company_twin_window_s: float = 120.0
+    # Formation guardrails (2026-11-22 cross-sleeve $75/day plan,
+    # Governor GO "ship all live"). All three read the shared book_view
+    # plane; admission-only, management untouched.
+    # G1: per-trade risk ≤ frac × Σ fresh sleeve equity. Dark peers
+    # shrink the cap (structurally fail-closed). PROP_PORTFOLIO_RISK_GATE=0
+    # → legacy.
+    portfolio_risk_gate_enabled: bool = True
+    portfolio_risk_frac: float = 0.01
+    # G2: family×side cluster ≤ max_seats sleeves AND ≤ max_risk_usd
+    # aggregate open risk (twin gate owns exact asset+side; this owns
+    # correlated fan-out). Fail-OPEN on missing view.
+    # PROP_FORMATION_CLUSTER_CAP=0 → legacy.
+    formation_cluster_cap_enabled: bool = True
+    formation_cluster_max_risk_usd: float = 100.0
+    formation_cluster_max_seats: int = 2
+    # G3: Σ fresh day_realized ≤ threshold → admission stand-down till
+    # UTC day roll. Fail-OPEN on broken plane.
+    # PROP_FORMATION_BREAKER=0 → legacy.
+    formation_breaker_enabled: bool = True
+    formation_breaker_threshold_usd: float = -250.0
+    # Rung ladder (tighten-only): scrape day (realized ≤ −0.5×budget or
+    # ≥2 loss latches) → 0.70×; CAUTIOUS band → 0.85× admitted risk.
+    # R4/R5 are stamp-only (would_rung) — never raise risk without GO.
+    # PROP_RUNG_TIGHTEN=0 → admitted risk unscaled (legacy).
+    rung_tighten_enabled: bool = True
+    # E4-W4 vetoed_ts honest aging (2026-11-19): re-stamp only on fresh
+    # closes, carry-forwards expire after 7×edge_boost_veto_quarantine_s.
+    # PROP_VETO_TTL_SWEEP=0 → legacy re-stamp-every-tick (infinite latch).
+    veto_ttl_sweep_enabled: bool = True
+    # X1-M7 (2026-11-19): MAX=0 wind-down seats (demo tuition) must not
+    # publish cohort vetoes to planes that live seats read.
+    # PROP_LOSS_VETO_WINDDOWN_GUARD=0 → legacy publish.
+    loss_veto_winddown_guard_enabled: bool = True
+    # E1-W1 (2026-11-19): stamp the twin intent at the pre-place
+    # re-consult (after kant/comove/capital survive) instead of at the
+    # early consult — doomed signals never cast phantom 120s blocks.
+    # PROP_TWIN_STAMP_AFTER_VETO=0 → legacy stamp-at-consult.
+    twin_stamp_after_veto_enabled: bool = True
+    # E3-W3 time-stop (2026-11-19): age ≥ giveup AND mfe_peak_r < floor →
+    # market close (dead holds squat slots and ride birth stops). Winners
+    # (mfe ≥ floor) exempt. PROP_TIME_STOP=0 → legacy (no time-stop).
+    time_stop_enabled: bool = True
+    time_stop_min_hold_s: float = 1800.0
+    time_stop_giveup_s: float = 14400.0
+    time_stop_mfe_floor_r: float = 0.25
+    # E2-W2 rebase downsize (2026-11-19): a soft rebase stretch (new_risk
+    # ≤ cap) beyond (1+tolerance)×old downsizes back to committed risk.
+    # Over-cap still flattens (precedence unchanged).
+    # PROP_REBASE_DOWNSIZE_ENABLED=0 → legacy register-only.
+    rebase_downsize_enabled: bool = True
+    rebase_tolerance_frac: float = 0.20
+    # Weak-stop BIRTH floor (2026-11-19): widen-ONLY at place_bracket.
+    # Live hold<90s scrapes median birth_stop_pct≈0.35% (=3.9×RT) — fee-
+    # tick death band. Crypto 0.75% (=8.3×RT) / tradfi 0.50% (=5.6×RT);
+    # when ATR readable take max(pct×mark, atr_mult×ATR). Never tightens.
+    # Fail-OPEN keep signal stop if inputs dark. PROP_STOP_FLOOR=0 → legacy.
+    stop_floor_enabled: bool = True
+    stop_floor_pct_crypto: float = 0.75
+    stop_floor_pct_tradfi: float = 0.50
+    stop_floor_atr_mult: float = 1.0
+    # Weak-stop MANAGEMENT gate (2026-11-19): BTC trail/BE at 7s +
+    # runner_harvest at 22s = synthetic tight stop. Raise only after
+    # min_age_s (300s = bottom of 300–900 crypto band) AND stage R★
+    # (0.5R BE/bank/trail; 1.0R harvest/live_peak/mfe_sharpen).
+    # Fail-OPEN on missing opened_ts/mfe. PROP_EARLY_TIGHTEN_GATE=0 → legacy.
+    early_tighten_gate_enabled: bool = True
+    early_tighten_min_age_s: float = 300.0
+    early_tighten_be_min_mfe_r: float = 0.5
+    early_tighten_harvest_min_mfe_r: float = 1.0
+    early_tighten_age_bypass_mfe_r: float = 1.0   # 0 = kill bypass
+    early_tighten_age_bypass_stages: str = "live_peak"  # "" = kill bypass
+    reload_min_mfe_r: float = 0.5   # SF-1 proof bar; 0 = legacy proven check
+
+    # Weak-Mid scratch (2026-11-20, Governor LIVE order): the dead zone
+    # between time-stop giveup and Mid proof (0.25–0.5R at hour+ age).
+    # Aged + never-proved + never-threatened + at-entry + retested → vote
+    # a scratch floor at entry∓eps; next pivot retest exits ~breakeven
+    # and frees the slot. Tighten-only via arbiter. PROP_WEAK_MID=0 → off.
+    weak_mid_enabled: bool = True
+    weak_mid_age_s: float = 3600.0
+    weak_mid_band_r: float = 0.3
+    weak_mid_mae_bound_r: float = 1.0
+    weak_mid_mfe_cap_r: float = 0.5
+    weak_mid_rebound_min: int = 1
+    weak_mid_scratch_eps: float = 0.0005
+
+    # State-gated offense / capital scale (ATS-197/198, 2026-11-19).
+    offense_state_enabled: bool = True
+    offense_partial_enabled: bool = True
+    offense_partial_rungs_r: str = "1.0:0.25,2.0:0.25"
+    # 2026-11-24 winner-capture: peel fracs of BIRTH qty + runner floor.
+    offense_runner_floor_frac: float = 0.5
+    offense_partial_birth_frac_enabled: bool = True
+    offense_trail_after_mfe_enabled: bool = True
+    offense_sticky_apex_enabled: bool = True
+    offense_scale_loosen_enabled: bool = False
+    offense_apex_primary: bool = False
+    offense_live_peak_measure_enabled: bool = True
     # Maker-first entries (2026-11-15 fee attack): two-phase — limit GTC
     # entry at entry_ref, fill-verify, then protection legs. Taker pays
     # 0.045%, resting maker 0.015% (tier proven on the Governor's tape).
@@ -268,9 +466,147 @@ class PropConfig:
     act_backoff_initial_s: float = 30.0
     act_backoff_max_s: float = 300.0
     act_backoff_latch_after: int = 3
+    # Stop arbiter (2026-11-17 resize-storm kill): per-position per-tick
+    # arbiter — every stage votes its floor, the tightest wins, AT MOST one
+    # venue resize per position per tick fires, and only when the winning
+    # floor moved past the dust epsilon vs the last issued floor. Size-sync
+    # resizes (qty change) bypass dust. PROP_STOP_ARBITER=0 → legacy
+    # uncoalesced per-stage resizes bit-for-bit.
+    stop_arbiter_enabled: bool = True
+    stop_arbiter_dust_frac: float = 0.0005
+    # Dust epsilon per-R (audit 2026-11-17): the frac above is PRICE-
+    # relative — a $20k-stop asset at 0.0005 swallows ~0.5R of the early
+    # tighten band. When dust_r > 0 it REPLACES frac: epsilon =
+    # dust_r × |entry − birth stop| (0.02 = 2% of 1R). 0.0 = legacy frac.
+    stop_arbiter_dust_r: float = 0.02
+    # Venue-reject storm guard (2026-11-22 turbo BTC / ns_metal GOLD):
+    # an unchanged rejected target was retried every tick for 13h. After
+    # a FAILED commit, the identical target waits this long before retry;
+    # a fresh target always fires immediately (fail-open). 0 = legacy.
+    stop_arbiter_fail_backoff_s: float = 300.0
+    # ANT zombie (2026-11-22): venue position below the lot quantum is
+    # unmanageable (amend rounds to zero → arbiter storm) and invisible
+    # to the absence counter. True → reconcile releases the registry row
+    # as closed_dust with close accounting. False → legacy (storm).
+    dust_release_enabled: bool = True
+    # Algedonic latch (2026-11-17): equity_poll writes algedonic.json on
+    # LOCKED/BREACHED; without this read-back the drawdown recomputes fresh
+    # after a restart and a locked sleeve self-heals past the Governor's
+    # floor. Latch WINS the recompute; only the Governor clears (delete the
+    # latch file). Fail-open on missing/corrupt. PROP_ALGEDONIC_LATCH=0 →
+    # legacy recompute-only bit-for-bit.
+    algedonic_latch_enabled: bool = True
+    # Signed realized leg (2026-11-17): release() carried realized=0.0
+    # structurally — the UTC-day budget never saw signed P&L. ON passes the
+    # real signed close pnl (net of intra-day shrink releases).
+    # PROP_BUDGET_REALIZED=0 → legacy constant-0.0 bit-for-bit.
+    budget_realized_enabled: bool = True
+    # MAE tracker (2026-11-17): symmetric lower-only trough beside the MFE
+    # peak so the close journal carries mfe_peak_r + mae_trough_r (M3
+    # shield-q measurement). PROP_MAE_TRACKER=0 → MFE-only legacy rows.
+    mae_tracker_enabled: bool = True
+    # Loss-veto grain (2026-11-17): cohort key moves (family, side) →
+    # (asset, side) so one toxic name vetoes itself, not its whole family.
+    # Versioned schema: publisher stamps schema=2, consumer fails closed to
+    # EMPTY on old/absent schema. DEFAULT OFF (legacy family grain) — the
+    # Governor arms per sleeve via PROP_LOSS_VETO_ASSET_GRAIN=1; OFF is the
+    # legacy (family, side) flow bit-for-bit.
+    loss_veto_asset_grain_enabled: bool = False
+    # Edge boost (2026-11-17): the profit mirror of loss_veto. The SAME
+    # artifact (loss_veto.json — cohort stats carry positive rows too) arms
+    # a bounded size multiplier [1.0, cap] on cohorts with earned positive
+    # shrunk expectancy. Reads whatever artifact loss_veto reads, at
+    # whatever grain is armed; fail-OPEN to 1.0 on stale/missing/thin.
+    # PROP_EDGE_BOOST=0 → legacy sizing bit-for-bit.
+    edge_boost_enabled: bool = True
+    edge_boost_min_n: int = 5
+    edge_boost_min_expectancy: float = 0.5
+    edge_boost_max_mult: float = 1.5
+    # C12 amendments (2026-11-17): R-based gate (size-invariant — a 5-for-5
+    # lucky streak at $5 risk can never hit the cap) with an evidence ramp
+    # (full mult only at n ≥ full_n) and a veto→boost quarantine (a cohort
+    # the artifact vetoed within quarantine_s may not be boosted).
+    # PROP_EDGE_BOOST_R_BASED=0 → legacy $-threshold bit-for-bit.
+    edge_boost_r_based_enabled: bool = True
+    edge_boost_min_r: float = 0.10
+    edge_boost_full_n: int = 20
+    edge_boost_veto_quarantine_s: float = 21600.0
+    # Boost/veto symmetry (audit): boost arms only when the veto consumer
+    # is armed too — a seat that does not respect the loss side must not
+    # size up on the profit side. PROP_EDGE_BOOST_REQUIRES_VETO=0 → legacy.
+    edge_boost_requires_veto: bool = True
+    # C10 account partition: one account = one evidence base. The publisher
+    # stamps account_id on close rows and the cohort builder filters to it
+    # (rows without account_id are excluded under an active filter).
+    # PROP_COHORT_ACCOUNT_FILTER=0 → legacy unpartitioned build.
+    cohort_account_filter_enabled: bool = True
+    # C10 warm-start epoch: closes before this epoch never enter the
+    # artifact (account switch / doctrine flip rebase without deleting
+    # history). 0.0 = legacy.
+    cohort_epoch_ts: float = 0.0
+    # C4 venue-lag restamp: a close stamped within this window accepts a
+    # fresher realized read (first-write-wins froze stale stamps).
+    # 0.0 = legacy first-write-wins.
+    close_restamp_window_s: float = 600.0
+    # F0b rebase floor (opus CEO 2026-11-18): min relative |Δentry| that
+    # triggers a venue rebase. Default 5e-4 (5bps ≈ venue tick); set
+    # PROP_REBASE_MIN_REL_DIFF=1e-9 to restore the pre-fix legacy
+    # fire-on-float-wiggle behavior without a redeploy.
+    rebase_min_rel_diff: float = 5e-4
+    # Rebound tracker (2026-11-17): underwater→breakeven cycle count per
+    # bracket (the "coins go under water and come back several times"
+    # signal). Close journal carries rebound_count; a rebound-qualified
+    # bracket currently underwater may not be sharpened past entry into
+    # the dip (decline-only, never loosens). Kill PROP_REBOUND_TRACKER=0 /
+    # PROP_REBOUND_SHARPEN_GUARD=0 → legacy bit-for-bit.
+    rebound_tracker_enabled: bool = True
+    rebound_sharpen_guard_enabled: bool = True
+    rebound_arm_r: float = 0.5
+    rebound_recover_r: float = 0.0
+    rebound_min_count: int = 2
+    # Suppression-event throttle (audit 2026-11-17): the sharpen-guard
+    # decline fires every tick while a qualified bracket is underwater —
+    # one event per bracket per TTL is enough for the cohort planes.
+    rebound_suppress_log_ttl_s: float = 300.0
     # measured 2026-11-07 on the demo fills: 0.045%/side taker. TP prices are
     # solved net of the round trip; 0.0 = legacy pure-geometry ladder.
     taker_fee_rate: float = 0.00045
+
+    # 2026-11-21 scale-hardening (schema docs/PROP_SCALE_REBUILD_SCHEMA_20261121
+    # Part A). Every kill switch OFF = legacy bit-for-bit.
+    # A1: synchronous post-fill resize inside reload_bracket — closes the
+    # fill→reconcile naked window (up to ~20s of under-protected add delta).
+    reload_sync_resize_enabled: bool = True
+    # A2: reload margin preflight — refuse reloads whose projected margin
+    # (venue_qty + add_qty) × mark / leverage exceeds eval_margin_cap_frac.
+    reload_margin_preflight_enabled: bool = True
+    # A3: clip guard — split oversized reload adds into sequential IOC
+    # children ≤ clip cap; abort on adverse drift. 0 = legacy single clip.
+    reload_clip_max_usd: float = 0.0
+    reload_abort_bps: float = 25.0
+    # A4: twin-stop sweeper — reconcile cancels duplicate stop_market twins,
+    # keeping the one whose trigger == bracket.current_stop.
+    stop_twin_sweep_enabled: bool = True
+
+    # Part C — seed-geometry tracker: birth-stamped seed block
+    # {qty, entry_ref, stop_price, tp1_price, seed_r_usd} never rebased;
+    # seed_tp1_reached is the UNTESTED/PROVEN scratch classifier input.
+    seed_tracker_enabled: bool = True
+
+    # Part B — BE-rebuild conveyor: a grown bracket that scratches at
+    # breakeven arms a resting maker limit at the lineage's best add level
+    # with the BIRTH stop. Unfilled = free option. OFF = zero arms, zero
+    # orders, legacy bit-for-bit (resting orders cancelled at boot).
+    rebuild_enabled: bool = True
+    rebuild_be_band_pct: float = 0.002      # |exit − entry_ref| band
+    rebuild_signal_ttl_s: float = 900.0     # coherence cache freshness
+    rebuild_max_per_lineage: int = 2
+    rebuild_cooloff_s: float = 300.0
+    rebuild_stale_pct: float = 0.015        # cancel when mark drifts this far
+    rebuild_ttl_s: float = 14400.0          # 4h resting-order lifetime
+    rebuild_max_scratches_per_day: int = 3  # per lineage per UTC day
+    rebuild_proven_risk_frac: float = 0.5   # PROVEN giveback risk haircut
+    rebuild_fee_budget_frac: float = 0.25   # κ: round-trip fees ≤ κ × true stop risk
 
     # Overflow topology (Governor 2026-11-08): an overflow-only account
     # takes a fresh signal ONLY when every peer covering that signal's
@@ -332,6 +668,49 @@ class PropConfig:
     # PROP_CRYPTO_DENY_SYMBOLS empty → DEFAULT_CRYPTO_DENY_SYMBOLS.
     crypto_deny_enabled: bool = True
     crypto_deny_symbols: str = ""
+    # L8/L10 latch persistence (CEO audit S4, 2026-11-17): persist the
+    # ActBackoff 429 latch into the sleeve state dir; PROP_ACT_BACKOFF_PERSIST=0
+    # → legacy memory-only bit-for-bit.
+    act_backoff_persist_enabled: bool = True
+    # Reader-side TTL prune for post_win_respend / post_win_cooloff latches:
+    # expired entries are dropped on read so stale respend_committed values
+    # never cap fresh budgets. PROP_STATE_TTL_PRUNE=0 → legacy raw reads.
+    state_ttl_prune_enabled: bool = True
+    # L7 clock-skew freshness guard (signal_tap): a signal is stale only when
+    # BOTH the wall clock and the emit-ts envelope agree. PROP_TAP_SKEW_GUARD=0
+    # → legacy wall-clock-only.
+    tap_skew_guard_enabled: bool = True
+    # HL first-party observer plane (task #37, 2026-11-17): keyless public
+    # /info oracle — allMids marks + clearinghouseState per-seat equity/uPnL
+    # + metaAndAssetCtxs funding/OI. OBSERVER-CLASS: cross-checks the Propr
+    # API mirrors and warms the HL adapter; never sizes, never gates, never
+    # orders. Default ON but INERT until the harness wires the tick cadence.
+    # PROP_HL_PLANE=0 → dead plane (nothing reads it). Empty wallets =
+    # marks-only mode. PROP_HL_PLANE_WALLETS is a csv of seat addresses.
+    hl_plane_enabled: bool = True
+    hl_plane_wallets: str = ""
+    hl_plane_poll_s: float = 30.0
+    hl_plane_diverge_bps: float = 50.0
+    # Per-poll jump guard (A9, 2026-11-17): a mark jumping > this fraction
+    # vs the symbol's last accepted print is quarantined (last good print
+    # survives) so a venue cross-scale print can never inflate a raise-only
+    # mfe_peak_r ratchet. 0.0 disables (legacy). Forward-wired: consumed at
+    # the HLDataPlane construction site when the tick cadence lands.
+    hl_plane_jump_frac: float = 0.15
+
+    # HL1 cascade sensor (2026-11-20, Governor ship order): z-score x
+    # OI-delta cascade detector over the HLDataPlane. NEUTRAL TELEMETRY
+    # ONLY — would-veto / would-abort registers feed the 48h bake; HL2
+    # actuation (admission veto >= veto_score opposing side) waits for
+    # the bake. Kill PROP_HL_CASCADE=0 → no tick, no registers, legacy.
+    hl_cascade_enabled: bool = True
+    hl_cascade_window_n: int = 10
+    hl_cascade_z_min: float = 2.0
+    hl_cascade_z_ref: float = 4.0
+    hl_cascade_oi_ref: float = 0.02
+    hl_cascade_veto_score: float = 0.75
+    hl_cascade_abort_score: float = 0.75
+    hl_cascade_stamp_floor: float = 0.25
 
     @property
     def floor_line(self) -> float:
@@ -343,9 +722,27 @@ class PropConfig:
 
     @property
     def loss_veto_artifact(self) -> Path:
+        """READ path: the shared artifact when PROP_LOSS_VETO_PATH is set
+        (consumer seat), else this seat's own."""
         if self.loss_veto_path:
             return Path(self.loss_veto_path).expanduser()
         return self.state_root / "program" / "loss_veto.json"
+
+    @property
+    def loss_veto_write_artifact(self) -> Path:
+        """C9 (2026-11-17): the WRITE path is ALWAYS this seat's own state
+        root. A consumer seat with PROP_LOSS_VETO_PATH set used to write
+        the SHARED path too — polluting the probe's evidence base with the
+        consumer's closes. Publishers that should feed the shared artifact
+        get it via prop.env pointing their own root (single writer per
+        surface, A2)."""
+        return self.state_root / "program" / "loss_veto.json"
+
+    @property
+    def book_view_artifact(self) -> Path:
+        if self.book_view_path:
+            return Path(self.book_view_path).expanduser()
+        return self.state_root / "program" / "book_view.json"
 
     @property
     def kingdom_view_artifact(self) -> Path:
@@ -385,6 +782,12 @@ class PropConfig:
             state_root=state_root,
             initial_balance=f("INITIAL_BALANCE", 5000.0),
             internal_floor_usd=f("INTERNAL_FLOOR_USD", 150.0),
+            floor_anchor_enabled=b("FLOOR_ANCHOR", True),
+            floor_anchor_buffer_usd=f("FLOOR_ANCHOR_BUFFER_USD", 25.0),
+            min_viable_deny_enabled=b("MIN_VIABLE_DENY", True),
+            min_viable_risk_usd=f("MIN_VIABLE_RISK_USD", 7.0),
+            committed_resync_enabled=b("COMMITTED_RESYNC", True),
+            auth_breaker_max_fails=i("AUTH_BREAKER_N", 5),
             hard_zero_headroom_usd=f("HARD_ZERO_HEADROOM_USD", 30.0),
             r_base_usd=f("R_BASE_USD", 5.0),
             r_max_usd=f("R_MAX_USD", 7.5),
@@ -429,6 +832,15 @@ class PropConfig:
             formation_cavalry_armed=b("FORMATION_CAVALRY_ARMED", False),
             formation_priority_enabled=b("FORMATION_PRIORITY", True),
             formation_archer_slot_live=b("FORMATION_ARCHER_SLOT_LIVE", False),
+            formation_size_enabled=b("FORMATION_SIZE", False),
+            formation_size_mults=os.environ.get(
+                "PROP_FORMATION_SIZE_MULTS",
+                "cavalry:1.15,giant:1.0,archer:0.70,park:0.40"),
+            formation_park_promote_enabled=b("FORMATION_PARK_PROMOTE", False),
+            formation_park_promote_min_coh=f(
+                "FORMATION_PARK_PROMOTE_COH", 3.5),
+            venue=os.environ.get("PROP_VENUE", "propr").strip().lower()
+            or "propr",
             eval_crypto_min_risk_enabled=b("EVAL_CRYPTO_MIN_RISK", True),
             eval_crypto_min_risk_usd=f("EVAL_CRYPTO_MIN_RISK_USD", 7.0),
             eval_crypto_cost_hard_cap=f("EVAL_CRYPTO_COST_HARD_CAP", 0.30),
@@ -466,9 +878,24 @@ class PropConfig:
             live_peak_lock_enabled=b("LIVE_PEAK_LOCK", False),
             live_peak_lock_min_floor_usd=f(
                 "LIVE_PEAK_LOCK_MIN_FLOOR_USD", 20.0),
+            live_peak_lock_rungs_r=os.environ.get(
+                "PROP_LIVE_PEAK_LOCK_RUNGS_R", "0.5:0.5,1.0:0.75"),
+            live_peak_lock_upnl_waiver=b("LIVE_PEAK_LOCK_UPNL_WAIVER", True),
+            # MFP default-on: Mid/park tickets must lock; PROP_*=0 kills.
+            live_peak_lock_residual_floor=(
+                b("LIVE_PEAK_LOCK_RESIDUAL_FLOOR", True)
+                if (os.environ.get("PROP_VENUE", "propr").strip().lower()
+                    == "mfp"
+                    or "PROP_LIVE_PEAK_LOCK_RESIDUAL_FLOOR" in os.environ)
+                else b("LIVE_PEAK_LOCK_RESIDUAL_FLOOR", False)
+            ),
             loss_veto_enabled=b("LOSS_VETO_ENABLED", True),
             loss_veto_path=os.environ.get("PROP_LOSS_VETO_PATH", ""),
             loss_veto_min_n=i("LOSS_VETO_MIN_N", 5),
+            loss_veto_materiality_enabled=b("LOSS_VETO_MATERIALITY", True),
+            loss_veto_min_shrunk_r=f("LOSS_VETO_MIN_SHRUNK_R", 0.01),
+            loss_veto_min_abs_pnl_usd=f(
+                "LOSS_VETO_MIN_ABS_PNL_USD", 10.0),
             protection_resize_enabled=b("PROTECTION_RESIZE_ENABLED", True),
             family_cap_enabled=b("FAMILY_CAP_ENABLED", True),
             cost_risk_max_frac=f("COST_RISK_MAX_FRAC", 0.10),
@@ -495,6 +922,86 @@ class PropConfig:
             post_win_cooloff_min_win_usd=f("POST_WIN_COOLOFF_MIN_USD", 1.5),
             post_win_cooloff_min_win_r=f("POST_WIN_COOLOFF_MIN_R", 0.20),
             post_win_cooloff_ttl_s=f("POST_WIN_COOLOFF_TTL_S", 1800.0),
+            post_loss_cooloff_enabled=b("POST_LOSS_COOLOFF", True),
+            post_loss_cooloff_ttl_s=f("POST_LOSS_COOLOFF_TTL_S", 1800.0),
+            rho_box_enabled=b("RHO_BOX_ENABLED", True),
+            rho_box=f("RHO_BOX", 0.12),
+            rho_box_min_viable_usd=f("RHO_BOX_MIN_VIABLE_USD", 7.0),
+            reentry_latch_enabled=b("REENTRY_LATCH", True),
+            reentry_latch_ttl_s=f("REENTRY_LATCH_TTL_S", 1800.0),
+            tap_seen_confirm_enabled=b("TAP_SEEN_CONFIRM", True),
+            tap_ttl_prune_enabled=b("TAP_TTL_PRUNE", True),
+            arm_boot_replay=b("ARM_BOOT_REPLAY", False),
+            symbol_min_coh_fire=os.environ.get(
+                "PROP_SYMBOL_MIN_COH_FIRE", "XAUT:4.0,GOLD:4.0"),
+            book_view_enabled=b("BOOK_VIEW", True),
+            company_conflict_block_enabled=b(
+                "COMPANY_CONFLICT_BLOCK", True),
+            company_twin_block_enabled=b("COMPANY_TWIN_BLOCK", True),
+            company_twin_window_s=f("COMPANY_TWIN_WINDOW_S", 120.0),
+            portfolio_risk_gate_enabled=b("PORTFOLIO_RISK_GATE", True),
+            portfolio_risk_frac=f("PORTFOLIO_RISK_FRAC", 0.01),
+            formation_cluster_cap_enabled=b("FORMATION_CLUSTER_CAP", True),
+            formation_cluster_max_risk_usd=f(
+                "FORMATION_CLUSTER_MAX_RISK_USD", 100.0),
+            formation_cluster_max_seats=i("FORMATION_CLUSTER_MAX_SEATS", 2),
+            formation_breaker_enabled=b("FORMATION_BREAKER", True),
+            formation_breaker_threshold_usd=f(
+                "FORMATION_BREAKER_THRESHOLD_USD", -250.0),
+            rung_tighten_enabled=b("RUNG_TIGHTEN", True),
+            veto_ttl_sweep_enabled=b("VETO_TTL_SWEEP", True),
+            loss_veto_winddown_guard_enabled=b("LOSS_VETO_WINDDOWN_GUARD",
+                                               True),
+            twin_stamp_after_veto_enabled=b("TWIN_STAMP_AFTER_VETO", True),
+            time_stop_enabled=b("TIME_STOP", True),
+            time_stop_min_hold_s=f("TIME_STOP_MIN_HOLD_S", 1800.0),
+            time_stop_giveup_s=f("TIME_STOP_GIVEUP_S", 14400.0),
+            time_stop_mfe_floor_r=f("TIME_STOP_MFE_FLOOR_R", 0.25),
+            rebase_downsize_enabled=b("REBASE_DOWNSIZE_ENABLED", True),
+            rebase_tolerance_frac=f("REBASE_TOLERANCE_FRAC", 0.20),
+            stop_floor_enabled=b("STOP_FLOOR", True),
+            stop_floor_pct_crypto=f("STOP_FLOOR_PCT_CRYPTO", 0.75),
+            stop_floor_pct_tradfi=f("STOP_FLOOR_PCT_TRADFI", 0.50),
+            stop_floor_atr_mult=f("STOP_FLOOR_ATR_MULT", 1.0),
+            early_tighten_gate_enabled=b("EARLY_TIGHTEN_GATE", True),
+            early_tighten_min_age_s=f("EARLY_TIGHTEN_MIN_AGE_S", 300.0),
+            early_tighten_be_min_mfe_r=f("EARLY_TIGHTEN_BE_MIN_MFE_R", 0.5),
+            early_tighten_harvest_min_mfe_r=f(
+                "EARLY_TIGHTEN_HARVEST_MIN_MFE_R", 1.0),
+            early_tighten_age_bypass_mfe_r=f(
+                "EARLY_TIGHTEN_AGE_BYPASS_MFE_R", 1.0),
+            early_tighten_age_bypass_stages=os.environ.get(
+                "PROP_EARLY_TIGHTEN_AGE_BYPASS_STAGES", "live_peak"),
+            reload_min_mfe_r=f("RELOAD_MIN_MFE_R", 0.5),
+
+            weak_mid_enabled=b("WEAK_MID", True),
+            weak_mid_age_s=f("WEAK_MID_AGE_S", 3600.0),
+            weak_mid_band_r=f("WEAK_MID_BAND_R", 0.3),
+            weak_mid_mae_bound_r=f("WEAK_MID_MAE_BOUND_R", 1.0),
+            weak_mid_mfe_cap_r=f("WEAK_MID_MFE_CAP_R", 0.5),
+            weak_mid_rebound_min=i("WEAK_MID_REBOUND_MIN", 1),
+            weak_mid_scratch_eps=f("WEAK_MID_SCRATCH_EPS", 0.0005),
+
+            offense_state_enabled=b("OFFENSE_STATE", True),
+            offense_partial_enabled=b("OFFENSE_PARTIAL", True),
+            offense_partial_rungs_r=os.environ.get(
+                "PROP_OFFENSE_PARTIAL_RUNGS_R",
+                "1.0:0.25,2.0:0.25"),
+            offense_runner_floor_frac=f("OFFENSE_RUNNER_FLOOR", 0.5),
+            offense_partial_birth_frac_enabled=b(
+                "OFFENSE_BIRTH_FRAC", True),
+            offense_trail_after_mfe_enabled=b(
+                "OFFENSE_TRAIL_AFTER_MFE", True),
+            offense_sticky_apex_enabled=b("OFFENSE_STICKY_APEX", True),
+            offense_scale_loosen_enabled=b("OFFENSE_SCALE_LOOSEN", False),
+            offense_apex_primary=b(
+                "OFFENSE_APEX_PRIMARY",
+                str(state_root).rstrip("/").endswith("_turbo")
+                or str(state_root).rstrip("/").endswith(
+                    "/prop_harness_state_turbo")),
+            offense_live_peak_measure_enabled=b(
+                "OFFENSE_LIVE_PEAK_MEASURE", True),
+            book_view_path=os.environ.get("PROP_BOOK_VIEW_PATH", ""),
             maker_entry_enabled=b("MAKER_ENTRY", False),
             maker_entry_timeout_s=f("MAKER_ENTRY_TIMEOUT_S", 8.0),
             maker_entry_taker_fallback=b("MAKER_ENTRY_TAKER_FALLBACK", True),
@@ -507,6 +1014,35 @@ class PropConfig:
             act_backoff_initial_s=f("ACT_BACKOFF_INITIAL_S", 30.0),
             act_backoff_max_s=f("ACT_BACKOFF_MAX_S", 300.0),
             act_backoff_latch_after=i("ACT_BACKOFF_LATCH_AFTER", 3),
+            stop_arbiter_enabled=b("STOP_ARBITER", True),
+            stop_arbiter_dust_frac=f("STOP_ARBITER_DUST_FRAC", 0.0005),
+            stop_arbiter_dust_r=f("STOP_ARBITER_DUST_R", 0.02),
+            stop_arbiter_fail_backoff_s=f("STOP_ARBITER_FAIL_BACKOFF_S", 300.0),
+            dust_release_enabled=b("DUST_RELEASE", True),
+            algedonic_latch_enabled=b("ALGEDONIC_LATCH", True),
+            budget_realized_enabled=b("BUDGET_REALIZED", True),
+            mae_tracker_enabled=b("MAE_TRACKER", True),
+            loss_veto_asset_grain_enabled=b("LOSS_VETO_ASSET_GRAIN", False),
+            edge_boost_enabled=b("EDGE_BOOST", True),
+            edge_boost_min_n=i("EDGE_BOOST_MIN_N", 5),
+            edge_boost_min_expectancy=f("EDGE_BOOST_MIN_EXPECTANCY", 0.5),
+            edge_boost_max_mult=f("EDGE_BOOST_MAX_MULT", 1.5),
+            edge_boost_r_based_enabled=b("EDGE_BOOST_R_BASED", True),
+            edge_boost_min_r=f("EDGE_BOOST_MIN_R", 0.10),
+            edge_boost_full_n=i("EDGE_BOOST_FULL_N", 20),
+            edge_boost_veto_quarantine_s=f(
+                "EDGE_BOOST_VETO_QUARANTINE_S", 21600.0),
+            edge_boost_requires_veto=b("EDGE_BOOST_REQUIRES_VETO", True),
+            cohort_account_filter_enabled=b("COHORT_ACCOUNT_FILTER", True),
+            cohort_epoch_ts=f("COHORT_EPOCH_TS", 0.0),
+            close_restamp_window_s=f("CLOSE_RESTAMP_WINDOW_S", 600.0),
+            rebase_min_rel_diff=f("REBASE_MIN_REL_DIFF", 5e-4),
+            rebound_tracker_enabled=b("REBOUND_TRACKER", True),
+            rebound_sharpen_guard_enabled=b("REBOUND_SHARPEN_GUARD", True),
+            rebound_arm_r=f("REBOUND_ARM_R", 0.5),
+            rebound_recover_r=f("REBOUND_RECOVER_R", 0.0),
+            rebound_min_count=i("REBOUND_MIN_COUNT", 2),
+            rebound_suppress_log_ttl_s=f("REBOUND_SUPPRESS_LOG_TTL_S", 300.0),
             taker_fee_rate=f("TAKER_FEE_RATE", 0.00045),
             outbox_enabled=b("OUTBOX_ENABLED", False),
             outbox_path=os.environ.get("PROP_OUTBOX_PATH", ""),
@@ -528,6 +1064,9 @@ class PropConfig:
             families=os.environ.get("PROP_FAMILIES", ""),
             crypto_deny_enabled=b("CRYPTO_DENY", True),
             crypto_deny_symbols=os.environ.get("PROP_CRYPTO_DENY_SYMBOLS", ""),
+            act_backoff_persist_enabled=b("ACT_BACKOFF_PERSIST", True),
+            state_ttl_prune_enabled=b("STATE_TTL_PRUNE", True),
+            tap_skew_guard_enabled=b("TAP_SKEW_GUARD", True),
             overflow_only=b("OVERFLOW_ONLY", False),
             overflow_peers=os.environ.get("PROP_OVERFLOW_PEERS", ""),
             overflow_stale_s=f("OVERFLOW_STALE_S", 90.0),
@@ -538,4 +1077,33 @@ class PropConfig:
             hl_marks_enabled=b("HL_MARKS_ENABLED", True),
             hl_marks_poll_s=f("HL_MARKS_POLL_S", 10.0),
             hl_marks_stale_s=f("HL_MARKS_STALE_S", 60.0),
+            hl_plane_enabled=b("HL_PLANE", True),
+            hl_plane_wallets=os.environ.get("PROP_HL_PLANE_WALLETS", ""),
+            hl_plane_poll_s=f("HL_PLANE_POLL_S", 30.0),
+            hl_plane_diverge_bps=f("HL_PLANE_DIVERGE_BPS", 50.0),
+            hl_plane_jump_frac=f("HL_PLANE_JUMP_FRAC", 0.15),
+            hl_cascade_enabled=b("HL_CASCADE", True),
+            hl_cascade_window_n=int(f("HL_CASCADE_WINDOW_N", 10)),
+            hl_cascade_z_min=f("HL_CASCADE_Z_MIN", 2.0),
+            hl_cascade_z_ref=f("HL_CASCADE_Z_REF", 4.0),
+            hl_cascade_oi_ref=f("HL_CASCADE_OI_REF", 0.02),
+            hl_cascade_veto_score=f("HL_CASCADE_VETO_SCORE", 0.75),
+            hl_cascade_abort_score=f("HL_CASCADE_ABORT_SCORE", 0.75),
+            hl_cascade_stamp_floor=f("HL_CASCADE_STAMP_FLOOR", 0.25),
+            reload_sync_resize_enabled=b("RELOAD_SYNC_RESIZE", True),
+            reload_margin_preflight_enabled=b("RELOAD_MARGIN_PREFLIGHT", True),
+            reload_clip_max_usd=f("RELOAD_CLIP_MAX_USD", 0.0),
+            reload_abort_bps=f("RELOAD_ABORT_BPS", 25.0),
+            stop_twin_sweep_enabled=b("STOP_TWIN_SWEEP", True),
+            seed_tracker_enabled=b("SEED_TRACKER", True),
+            rebuild_enabled=b("REBUILD_ENABLED", True),
+            rebuild_be_band_pct=f("REBUILD_BE_BAND_PCT", 0.002),
+            rebuild_signal_ttl_s=f("REBUILD_SIGNAL_TTL_S", 900.0),
+            rebuild_max_per_lineage=i("REBUILD_MAX_PER_LINEAGE", 2),
+            rebuild_cooloff_s=f("REBUILD_COOLOFF_S", 300.0),
+            rebuild_stale_pct=f("REBUILD_STALE_PCT", 0.015),
+            rebuild_ttl_s=f("REBUILD_TTL_S", 14400.0),
+            rebuild_max_scratches_per_day=i("REBUILD_MAX_SCRATCHES_PER_DAY", 3),
+            rebuild_proven_risk_frac=f("REBUILD_PROVEN_RISK_FRAC", 0.5),
+            rebuild_fee_budget_frac=f("REBUILD_FEE_BUDGET_FRAC", 0.25),
         )

@@ -145,7 +145,9 @@ class TestPureCostMove:
 
 class TestCostMoveExecutor:
     def test_blocks_tight_crypto_live(self, tmp_path):
-        ex = _exec(tmp_path)
+        # stop_floor OFF: isolates the cost gate (floor would widen the
+        # 0.35% dust stop to 0.75% before the gate ever sees it).
+        ex = _exec(tmp_path, stop_floor_enabled=False)
         # long: stop below entry; 0.35% stop; risk 7
         res = ex.place_bracket("BTC", "buy", 7.0, 100.0, 99.65,
                                coherence=5.0)
@@ -162,7 +164,7 @@ class TestCostMoveExecutor:
     def test_hard_cap_would_allow_but_theta_refuses(self, tmp_path):
         # Geometry with ratio ~0.257: hard_cap 0.30 would clear the
         # Decimal cost_frac gate; Θ=0.25 still refuses.
-        ex = _exec(tmp_path)
+        ex = _exec(tmp_path, stop_floor_enabled=False)  # isolate gate
         assert _ratio_for_stop_pct(0.0035) < 0.30
         assert _ratio_for_stop_pct(0.0035) >= 0.25
         res = ex.place_bracket("ETH", "buy", 7.0, 2000.0, 1993.0,

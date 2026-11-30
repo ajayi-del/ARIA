@@ -19,7 +19,12 @@ Routing precedence (first match wins):
   6. else                                              -> park (formation_park)
 
 Kill switch: PROP_FORMATION_TAGGING=0 -> no formation fields anywhere
-(pre-module bit-for-bit). Tagging never gates, never sizes — telemetry.
+(pre-module bit-for-bit). Tagging never gates by itself.
+
+Phase D (2026-11-30): optional SIZE actuation — unit → R$ mult via
+PROP_FORMATION_SIZE=1 (default OFF = telemetry-only bit-for-bit).
+Park promote: PROP_FORMATION_PARK_PROMOTE=1 retags park→giant when
+coh >= promote floor (default OFF).
 """
 
 from __future__ import annotations
@@ -31,6 +36,39 @@ UNIT_CAVALRY = "cavalry"
 UNIT_GIANT = "giant"
 UNIT_ARCHER = "archer"
 UNIT_PARK = "park"
+
+# Default R$ multipliers when PROP_FORMATION_SIZE is armed. Archer/park
+# haircut is the bleed-repair; giant is the identity; cavalry slight up.
+DEFAULT_UNIT_RISK_MULT: dict[str, float] = {
+    UNIT_CAVALRY: 1.15,
+    UNIT_GIANT: 1.00,
+    UNIT_ARCHER: 0.70,
+    UNIT_PARK: 0.40,
+}
+
+
+def parse_unit_risk_mults(raw: Any) -> dict[str, float]:
+    """Parse ``cavalry:1.15,giant:1.0,archer:0.70,park:0.40`` → table.
+
+    Empty / garbage → DEFAULT_UNIT_RISK_MULT copy.
+    """
+    out = dict(DEFAULT_UNIT_RISK_MULT)
+    s = str(raw or "").strip()
+    if not s:
+        return out
+    for part in s.split(","):
+        part = part.strip()
+        if not part or ":" not in part:
+            continue
+        k, v = part.split(":", 1)
+        unit = k.strip().lower()
+        try:
+            m = float(v.strip())
+        except (TypeError, ValueError):
+            continue
+        if unit and m == m and m > 0.0:
+            out[unit] = m
+    return out
 
 # Cavalry macro strikes (Lucid futures-mappable): BTC/ETH + gold + indices.
 # Everything else (single-name stocks, alts, FX, bonds) is Propr-line flow.
@@ -135,6 +173,78 @@ def draft_sort_key(tag: dict | None) -> int:
     if not isinstance(tag, dict):
         return DRAFT_ORDER[UNIT_PARK] + 1
     return DRAFT_ORDER.get(str(tag.get("unit")), DRAFT_ORDER[UNIT_PARK])
+
+
+def park_promote_verdict(
+    tag: dict | None,
+    coherence: Any,
+    *,
+    enabled: bool = False,
+    min_coh: float = 3.5,
+) -> dict[str, Any] | None:
+    """Optionally promote park → giant when coh clears the culture floor.
+
+    Kill OFF / non-park / coh below floor → return tag unchanged (or None
+    if tag was None). Never invents a tag from nothing.
+    """
+    if not enabled or not isinstance(tag, dict):
+        return tag
+    if str(tag.get("unit")) != UNIT_PARK:
+        return tag
+    coh = _f(coherence)
+    try:
+        floor = float(min_coh)
+    except (TypeError, ValueError):
+        floor = 3.5
+    if coh is None or coh < floor:
+        return tag
+    out = dict(tag)
+    out["unit"] = UNIT_GIANT
+    out["edge_point"] = "park_promote"
+    out["park_promoted"] = True
+    return out
+
+
+def unit_risk_mult(
+    tag: dict | None,
+    *,
+    enabled: bool = False,
+    mults: dict[str, float] | None = None,
+) -> float:
+    """R$ multiplier for a formation unit. Kill OFF → 1.0 always."""
+    if not enabled:
+        return 1.0
+    table = mults if isinstance(mults, dict) and mults else DEFAULT_UNIT_RISK_MULT
+    if not isinstance(tag, dict):
+        return 1.0
+    unit = str(tag.get("unit") or "")
+    try:
+        m = float(table.get(unit, 1.0))
+    except (TypeError, ValueError):
+        return 1.0
+    if m != m or m <= 0.0:  # NaN / non-positive
+        return 1.0
+    return m
+
+
+def apply_formation_risk(
+    risk: Any,
+    tag: dict | None,
+    *,
+    enabled: bool = False,
+    mults: dict[str, float] | None = None,
+) -> tuple[float, float]:
+    """Scale risk by unit mult. Returns (new_risk, mult). Kill OFF → (risk, 1)."""
+    try:
+        r = float(risk)
+    except (TypeError, ValueError):
+        return 0.0, 1.0
+    if r != r or r <= 0.0:
+        return 0.0 if r != r else r, 1.0
+    m = unit_risk_mult(tag, enabled=enabled, mults=mults)
+    if m == 1.0:
+        return r, 1.0
+    return r * m, m
 
 
 def archer_slot_verdict(

@@ -11,16 +11,28 @@ default is observe-and-latch, never auto-flatten.
 
 from __future__ import annotations
 
+import fcntl
 import sys
 import time
 from dataclasses import asdict
+from datetime import datetime, timezone
 from pathlib import Path
 
+import requests
+
 from .bracket import DEFAULT_LADDER
+from . import bracket as bk
+from .brains import book_view as bv
+from .brains import edge_boost as eb
 from .brains import eval_profile as ep
 from .brains import formation as fm
+from .brains import formation_guard as fg
 from .brains import kingdom_view as kv
 from .brains import loss_stats as ls
+from .brains import post_loss_cooloff as plc
+from .brains import reentry_latch as rl
+from .brains import time_stop as ts_mod
+from .brains import offense_state as ofs
 from .brains.budget import BudgetBrain
 from .brains.drawdown import DrawdownBrain
 from .config import PropConfig
@@ -28,10 +40,84 @@ from .executor import ProprExecutor
 from .families import family_of
 from .io.journal import append_event, atomic_write_json, read_json
 from .io.hl_marks import HLMarkPlane
-from .io.propr_client import ProprClient
+from .io.hl_plane import HLDataPlane
+from .brains import hl_cascade as hlc
+from .io.propr_client import ProprAPIError, ProprClient, ProprUnknownState
 from .io.signal_tap import (DEFAULT_REMOTE_OUTBOX, SignalTap,
                             fetch_local, fetch_ssh,
                             parse_crypto_deny_symbols)
+
+
+def _f_safe(x):
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    if v != v:  # NaN
+        return None
+    return v
+
+
+def classify_loop_error(exc: Exception) -> str:
+    """D1 taxonomy: one class per loop_error so venue outages, WAF
+    throttles, and local FS races stop sharing an undifferentiated row."""
+    if isinstance(exc, ProprAPIError):
+        code = exc.status_code
+        if code == 403:
+            return "http_403"
+        if code == 429:
+            return "http_429"
+        if isinstance(code, int) and code >= 500:
+            return "http_5xx"
+        return "http_4xx"
+    if isinstance(exc, ProprUnknownState):
+        if isinstance(exc.__cause__, requests.RequestException):
+            return "conn"
+        # venue 5xx arrives wrapped as "503 <body>" (client line ~52)
+        head = str(exc)[:4]
+        if len(head) >= 3 and head[:3].isdigit() and head[:3].startswith("5"):
+            return "http_5xx"
+        return "conn"
+    if isinstance(exc, OSError):
+        return "fs_local"
+    return "unknown"
+
+
+class LoopBackoff:
+    """Venue-phase throttle behind the loop catch-all.
+
+    A venue-dark streak (403/429/5xx/conn raised by equity/reconcile)
+    defers ONLY those venue-touching phases with exponential backoff —
+    heartbeat/tap/hl/budget keep cadence so ops never go blind and HB
+    stays fresh through a 403 storm. Streak resets only when a venue
+    phase actually ran clean (skipped ticks never reset it).
+    """
+
+    BASE_S = 2.0
+    CAP_S = 60.0
+    VENUE_OPS = frozenset({"equity", "reconcile"})
+    BACKOFF_CLASSES = frozenset({"http_403", "http_429", "http_5xx",
+                                 "conn"})
+
+    def __init__(self) -> None:
+        self.streak = 0
+        self.until = 0.0
+
+    def allow(self, op: str, now: float) -> bool:
+        return op not in self.VENUE_OPS or now >= self.until
+
+    def note_error(self, cls: str, op: str | None, now: float) -> float:
+        if cls in self.BACKOFF_CLASSES and op in self.VENUE_OPS:
+            self.streak += 1
+            delay = min(self.CAP_S,
+                        self.BASE_S * 2 ** min(self.streak - 1, 5))
+            self.until = now + delay
+            return delay
+        return 0.0
+
+    def note_success(self) -> None:
+        self.streak = 0
+        self.until = 0.0
 
 
 def _snapshot_r_moved(side: str, entry: float, stop: float,
@@ -123,10 +209,19 @@ class Harness:
 
         self.client = ProprClient(api_key=config.api_key, base_url=config.api_url)
         self.client.setup(config.account_id or None)
+        # Algedonic latch path lives BEFORE the drawdown brain — the brain
+        # reads it at every update() so a LOCKED latch survives restarts.
+        self.algedonic_path = root / "program" / "algedonic.json"
         self.drawdown = DrawdownBrain(
             root / "accounts" / "acct1" / "dd.json",
             floor_line=config.floor_line,
             floor_usd=config.internal_floor_usd,
+            latch_path=self.algedonic_path,
+            latch_enabled=config.algedonic_latch_enabled,
+            anchor_path=(root / "accounts" / "acct1" / "floor_anchor.json"),
+            anchor_buffer=float(getattr(
+                config, "floor_anchor_buffer_usd", 25.0) or 0.0),
+            anchor_enabled=bool(getattr(config, "floor_anchor_enabled", True)),
         )
         is_eval = config.profile == "evaluation"
         self.budget = BudgetBrain(
@@ -140,7 +235,7 @@ class Harness:
         )
         self.executor = ProprExecutor(config, self.client, self.budget, self.drawdown)
         self.journal = config.journal_path
-        self.algedonic_path = root / "program" / "algedonic.json"
+        self._resync_committed("boot")
         # H4 day-budget latch (SOL stack) — persists across ticks; clears
         # on UTC budget.roll. Kill OFF → path never arms.
         self.day_latch_path = root / "accounts" / "acct1" / "day_latch.json"
@@ -162,10 +257,29 @@ class Harness:
                               crypto_deny_enabled=config.crypto_deny_enabled,
                               crypto_deny_symbols=parse_crypto_deny_symbols(
                                   config.crypto_deny_symbols
-                                  if config.crypto_deny_symbols else None))
+                                  if config.crypto_deny_symbols else None),
+                              # WS-A tap holes (a)/(b): deferred seen +
+                              # TTL-aware prune; kills -> legacy inside tap.
+                              seen_confirm_enabled=config.tap_seen_confirm_enabled,
+                              ttl_prune_enabled=config.tap_ttl_prune_enabled)
                     if config.outbox_enabled else None)
         self.hl_marks = (HLMarkPlane(stale_s=config.hl_marks_stale_s)
                          if config.hl_marks_enabled else None)
+        # Conveyor/A3 mark plane injection (HL marks; None → those reads
+        # abstain). Placed here so the executor never imports the plane.
+        self.executor.mark_fn = self.hl_marks.mark if self.hl_marks else None
+        # HL1 cascade sensor (2026-11-20): the dormant #37 observer plane
+        # gains its tick cadence. Neutral telemetry only — would-veto /
+        # would-abort registers for the 48h bake; zero actuation.
+        self.hl_plane = (HLDataPlane(
+            poll_s=config.hl_plane_poll_s,
+            jump_frac=config.hl_plane_jump_frac)
+            if (config.hl_plane_enabled
+                and bool(getattr(config, "hl_cascade_enabled", True)))
+            else None)
+        self._hl_plane_ts = 0.0
+        self._hl_scores: dict[str, dict] = {}
+        self._hl_abort_ts: dict[str, float] = {}
         self._hl_err_ts = 0.0
         self._hl_live_logged = False
         self._next: dict[str, float] = {}
@@ -173,9 +287,29 @@ class Harness:
         # Tradfi owner hot-cursor (Graph 7): rewind once at construct so the
         # first poll rescans in-TTL xyz: rows. Crypto/all sleeves leave the
         # cursor alone (PROP_TAP_BOOT_REPLAY=0 kills even tradfi).
+        # WS-A hole (c): PROP_ARM_BOOT_REPLAY defaults 0 — no cursor rewind
+        # unless explicitly armed (rewind re-fires pending-unresolved rows).
         if (self.tap is not None and config.tap_boot_replay
+                and bool(getattr(config, "arm_boot_replay", False))
                 and config.asset_class == "tradfi"):
             self._boot_replay_event = self.tap.arm_boot_replay()
+        # M4' post-loss cooloff state (harness-owned; executor untouched —
+        # WS-B boundary). Latches armed at reconcile close accounting,
+        # consulted at admission.
+        self._post_loss_path = (root / "accounts" / "acct1"
+                                / "post_loss_cooloff.json")
+        self._post_loss_latches = read_json(self._post_loss_path, {}) or {}
+        # Cross-sleeve conflict telemetry throttle map (book_view).
+        self._book_view_last: dict[str, float] = {}
+        # Veto-materiality suppression transition set (journal on change
+        # only — the artifact is rebuilt every tick).
+        self._veto_suppressed_last: set[str] = set()
+        # Algedonic latch enforcement: one journal line per distinct
+        # suppressed computed-band per boot (the latch holds every tick;
+        # the journal should not).
+        self._algedonic_enforce_logged: set[str] = set()
+        self._m8_unknown_ts = 0.0
+        self._formation_brake_ts = 0.0
 
     def _due(self, name: str, every: float) -> bool:
         now = time.time()
@@ -183,6 +317,63 @@ class Harness:
             self._next[name] = now + every
             return True
         return False
+
+
+    def _offense_state_now(self) -> dict:
+        """HB-shaped state for offense gates (no I/O beyond in-memory).
+
+        Prefer published heartbeat state when present; else build from
+        drawdown/budget/cooloff planes. Fail-open empty dict on fault.
+        """
+        try:
+            hb = read_json(self.config.state_root / "heartbeat.json", {}) or {}
+            st = hb.get("state")
+            if isinstance(st, dict) and not st.get("error"):
+                return st
+        except Exception:
+            pass
+        try:
+            dd = self.drawdown.snapshot or {}
+            bs = self.budget.state.__dict__ if self.budget.state else {}
+            soft = getattr(self.drawdown, "floor_usd", None)
+            if soft is None:
+                soft = getattr(self.config, "internal_floor_usd", 150.0)
+            now = time.time()
+            plc_n = sum(
+                1 for v in (self._post_loss_latches or {}).values()
+                if isinstance(v, dict) and v.get("armed")
+                and float(v.get("expires_at") or 0) > now)
+            twin_assets = []
+            if (bool(getattr(self.config, "book_view_enabled", True))
+                    and getattr(self.config, "book_view_artifact", None)):
+                try:
+                    view = read_json(self.config.book_view_artifact, {}) or {}
+                    if hasattr(bv, "company_overlap"):
+                        company = bv.company_overlap(
+                            view, str(self.client.account_id or "acct1"), now)
+                        twin_assets = [
+                            r.get("asset") for r in (company.get("twin") or [])
+                            if isinstance(r, dict)]
+                except Exception:
+                    twin_assets = []
+            return ofs.build_hb_state(
+                band=dd.get("band"),
+                headroom=dd.get("headroom") if dd.get("headroom") is not None
+                else getattr(self.drawdown, "headroom", None),
+                soft_box=soft,
+                day_realized=bs.get("realized"),
+                day_budget=bs.get("budget"),
+                committed=bs.get("committed"),
+                loss_latches_armed=plc_n,
+                twin_assets=twin_assets,
+                cooloff_post_loss={
+                    k: True for k, v in (self._post_loss_latches or {}).items()
+                    if isinstance(v, dict) and v.get("armed")
+                    and float(v.get("expires_at") or 0) > now},
+                equity=dd.get("equity"),
+            )
+        except Exception:
+            return {}
 
     def _day_latched(self) -> bool:
         if not bool(getattr(self.config, "day_budget_latch_enabled", True)):
@@ -226,18 +417,95 @@ class Harness:
             "prev_reason": prev.get("reason"), "prev_day": prev.get("day"),
         })
 
+    def _resync_committed(self, why: str) -> None:
+        """Snap budget.committed to Σ open-bracket (risk − released).
+
+        Phantom-committed leak (2026-11-24 quant audit): intraday release
+        paths drift (reload re-commits while decrementing risk_released —
+        close then under-releases), pinning remaining at ~0 with ZERO open
+        brackets (stock committed=$200=$budget; archer2 $150=$150). The
+        day roll has the mirror-image leak: roll() zeroes committed while
+        open brackets survive midnight, inflating remaining. Both fixed by
+        re-deriving from the registry at boot and post-roll — both are
+        quiescent points in the tick loop (no in-flight placement).
+        Fail-open: any fault journals committed_resync_failed, no raise.
+        Kill PROP_COMMITTED_RESYNC=0 → legacy drift bit-for-bit."""
+        if not bool(getattr(self.config, "committed_resync_enabled", True)):
+            return
+        if self.budget.state is None:
+            return
+        try:
+            reg = read_json(self.executor.registry_path,
+                            {"brackets": []}) or {}
+            total = 0.0
+            for b in reg.get("brackets") or []:
+                if not isinstance(b, dict) or b.get("status") != "open":
+                    continue
+                total += max(0.0, float(b.get("risk_usd") or 0.0)
+                             - float(b.get("risk_released") or 0.0))
+            drift = float(self.budget.state.committed) - total
+            if abs(drift) <= 0.01:
+                return
+            before = float(self.budget.state.committed)
+            self.budget.state.committed = total
+            self.budget.state.ts = time.time()
+            atomic_write_json(self.budget.path, asdict(self.budget.state))
+            append_event(self.journal, {
+                "type": "committed_resync", "why": why,
+                "committed_before": round(before, 2),
+                "committed_after": round(total, 2),
+                "drift": round(drift, 2),
+            })
+        except Exception as exc:
+            append_event(self.journal, {
+                "type": "committed_resync_failed", "why": why,
+                "error": str(exc)[:200]})
+
     def equity_poll(self) -> None:
         equity = float(self.client.get_equity())
         state, transition = self.drawdown.update(equity)
+        # Daily floor anchor roll (2026-11-24): first poll of the UTC day
+        # pinned the day-start equity the firm's 3% line resets off.
+        anch = self.drawdown.last_anchor_roll
+        if anch is not None:
+            self.drawdown.last_anchor_roll = None
+            append_event(self.journal, {
+                "type": "floor_anchor_rolled", "day": anch["day"],
+                "anchor_equity": anch["equity"],
+                "floor_eff": getattr(state, "floor_eff", None),
+                "floor_static": self.config.floor_line,
+            })
+        # Algedonic latch enforcement telemetry: the latch held the sleeve at
+        # a terminal band against a healthier fresh recompute — one line per
+        # distinct computed band per boot.
+        enf = self.drawdown.last_latch_enforcement
+        if enf and enf["computed_band"] not in self._algedonic_enforce_logged:
+            self._algedonic_enforce_logged.add(enf["computed_band"])
+            append_event(self.journal, {
+                "type": "algedonic_latch_enforced",
+                "computed_band": enf["computed_band"],
+                "latched_band": enf["latched_band"],
+                "equity": equity,
+            })
         append_event(self.journal, {
             "type": "equity", "equity": equity, "headroom": state.headroom,
             "band": state.band, "transition": transition,
         })
         if state.band in ("LOCKED", "BREACHED") or state.breached:
             if not read_json(self.algedonic_path):
+                _feff = getattr(state, "floor_eff", None)
                 atomic_write_json(self.algedonic_path, {
                     "latched_at": time.time(), "band": state.band,
                     "equity": equity, "clears": "governor-only",
+                    # Daily-anchor keying (2026-11-24): a latch tripped on
+                    # the anchored (daily) line expires with the firm's
+                    # 00:00 UTC window; the absolute static floor stays
+                    # Governor-only. Legacy latches (no line/day) honor
+                    # forever, bit-for-bit.
+                    "day": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+                    "line": ("daily" if (_feff is not None
+                                         and _feff > self.config.floor_line)
+                             else "absolute"),
                 })
                 append_event(self.journal, {
                     "type": "algedonic_latch", "band": state.band, "equity": equity,
@@ -260,6 +528,52 @@ class Harness:
                     bracket["absence_count"] = 0
                     changed = True
                 pos = by_asset.get(bracket["asset"])
+                # Dust release (2026-11-22 ANT zombie): venue position
+                # present but below the lot quantum — the amend loop can
+                # never resize it (round_qty → 0 → stop_arbiter_failed
+                # storm every tick) and the absence counter never fires
+                # because the position still exists. Release the row with
+                # close accounting; the dust stays at the venue. Kill
+                # PROP_DUST_RELEASE=0 → legacy (storm returns).
+                if (isinstance(pos, dict)
+                        and bool(getattr(
+                            self.config, "dust_release_enabled", True))
+                        and bk.is_dust_position(
+                            bracket["asset"], pos.get("quantity"))):
+                    bracket["status"] = "closed_dust"
+                    bracket["closed_ts"] = time.time()
+                    final_pnl = None
+                    fees_seen = False
+                    try:
+                        close_trades = self.client.get_trades(
+                            base=bracket["asset"])
+                        final_pnl, fees_seen = ls.close_pnl_net_from_trades(
+                            close_trades,
+                            float(bracket.get("opened_ts", 0.0)))
+                    except Exception:
+                        pass
+                    ls.stamp_close_outcome(
+                        bracket,
+                        family=(None if bracket.get("family")
+                                else family_of(bracket["asset"])),
+                        realized_pnl_final=final_pnl,
+                        coherence_at_entry=bracket.get(
+                            "coherence_at_entry", bracket.get("coherence")),
+                        realized_pnl_source=(
+                            ("trades_net" if fees_seen else "trades_gross")
+                            if final_pnl is not None else None),
+                        account_id=str(getattr(
+                            self.client, "account_id", "") or "") or None,
+                    )
+                    append_event(self.journal, {
+                        "type": "reconcile_closed_dust",
+                        "semantic_id": bracket["semantic_id"],
+                        "asset": bracket.get("asset"),
+                        "venue_qty": str(pos.get("quantity")),
+                        "realized_pnl_final": final_pnl,
+                    })
+                    changed = True
+                    continue
                 # Stamp uPnL for co-move underwater-flip shadow (book truth).
                 if isinstance(pos, dict):
                     try:
@@ -291,6 +605,8 @@ class Harness:
                     if self.executor.sync_bracket_size(
                             bracket, pos, trades_realized=trades_realized):
                         changed = True
+                    # A4: one position = one stop — cancel stale stop twins.
+                    self.executor.sweep_stop_twins(bracket)
                 if self.config.profile == "evaluation":
                     # Venue fill owns R math — rebase signal entry_ref
                     # before BE/trail/MFE (BTC #2: 74507 signal vs 75190
@@ -298,6 +614,12 @@ class Harness:
                     if isinstance(pos, dict) and self.executor.rebase_entry_from_venue(
                             bracket, pos):
                         changed = True
+                    # Stop arbiter (Build 1): the six stop writers below
+                    # VOTE their floors inside this window; the flush after
+                    # the last stage fires at most ONE venue resize per
+                    # position per tick. Kill OFF → writers resize inline,
+                    # legacy bit-for-bit.
+                    self.executor.begin_stop_tick(bracket)
                     # Bank protect first when partials OR residual/MFE
                     # criteria met (Dayo 75% @ ~$20 — bank never returns;
                     # GOLD 4.62R latch-only when already past entry).
@@ -307,14 +629,30 @@ class Harness:
                         changed = True
                     if self.hl_marks is not None and isinstance(pos, dict):
                         mark = self.hl_marks.mark(bracket["asset"])
+                        # Excursion trackers first: peak + trough accrue on
+                        # every mark so the close journal is never blind.
+                        if self.executor.track_excursions(bracket, mark):
+                            changed = True
+                        # Rebound cycles accrue beside the excursions so
+                        # the close journal sees defended-level evidence.
+                        if self.executor.track_rebound(bracket, mark):
+                            changed = True
                         # H1: mark-plane BE before trail (GOLD/uPnL-dark).
                         # Shared mfe_peak_r ≥ eval_be_arm_r (~0.5) floor.
                         if self.executor.arm_breakeven_from_mark(
                                 bracket, pos, mark):
                             changed = True
-                        if self.executor.trail_bracket(bracket, pos, mark):
+                        _ofs_state = self._offense_state_now()
+                        if self.executor.trail_bracket(
+                                bracket, pos, mark, state=_ofs_state):
                             changed = True
                         elif self.executor.heal_be_armed_stamp(bracket):
+                            changed = True
+                        # Offense R-rung qty partial (ATS-197) — banks Mid
+                        # before giveback; sticky-apex gated. Does not edit
+                        # Bank-MFE peak/partial stop writers.
+                        if self.executor.harvest_offense_partial(
+                                bracket, pos, state=_ofs_state):
                             changed = True
                         # Prop MFE sharpen AFTER trail/BE (peak→floor stop).
                         peak_before = bracket.get("mfe_peak_r")
@@ -329,10 +667,89 @@ class Harness:
                         if self.executor.lock_live_peak(
                                 bracket, pos, mark):
                             changed = True
+                        # C2: seed-plane MFE ratchet + TP1 first-touch —
+                        # thesis-proof telemetry, NEVER moves a stop.
+                        _seed_was = bracket.get("seed_tp1_reached")
+                        if ep.ratchet_seed_mfe(bracket, mark):
+                            changed = True
+                        if not _seed_was and bracket.get("seed_tp1_reached"):
+                            append_event(self.journal, {
+                                "type": "seed_tp1_reached",
+                                "semantic_id": bracket["semantic_id"],
+                                "asset": bracket["asset"],
+                                "seed_mfe_r": bracket.get("seed_mfe_r")})
                         # Pyramid/scalper harvest on banked runner (retouch).
                         if self.executor.harvest_runner_bank_floor(
                                 bracket, pos, mark):
                             changed = True
+                        # Weak-Mid scratch LAST of the floor voters: aged
+                        # never-proved stalls exit ~breakeven on the next
+                        # pivot retest (CBRS dead-zone class, LIVE).
+                        if self.executor.weak_mid_scratch(
+                                bracket, pos, mark):
+                            changed = True
+                    # Arbiter flush: tightest voted floor wins; dust epsilon
+                    # vs the last issued floor gates the single venue call.
+                    if self.executor.flush_stop_arbiter(bracket, pos):
+                        changed = True
+                # HL3 would-abort register (bake evidence; zero actuation):
+                # an open position riding INTO a hot opposing cascade gets
+                # one journal row per asset+dir episode (300s throttle).
+                if self.hl_plane is not None:
+                    _hlab = hlc.abort_check(
+                        hlc.asset_lookup(self._hl_cascade_scores(),
+                                         bracket.get("asset")),
+                        bracket.get("side"),
+                        threshold=float(getattr(
+                            self.config, "hl_cascade_abort_score", 0.75)
+                            or 0.75))
+                    if _hlab is not None:
+                        _ab_key = f"{bracket.get('asset')}:{_hlab['dir']}"
+                        _ab_now = time.time()
+                        if (_ab_now - self._hl_abort_ts.get(_ab_key, 0.0)
+                                >= 300.0):
+                            self._hl_abort_ts[_ab_key] = _ab_now
+                            append_event(self.journal, {
+                                "type": "hl_would_abort",
+                                "semantic_id": bracket.get("semantic_id"),
+                                "asset": bracket.get("asset"),
+                                "side": bracket.get("side"),
+                                "mfe_peak_r": bracket.get("mfe_peak_r"),
+                                "risk_usd": bracket.get("risk_usd"),
+                                **_hlab})
+                # Time-stop (E3-W3, 2026-11-19): a bracket older than
+                # giveup_s that never reached mfe_floor_r is a dead hold
+                # (TRX 7h50m at 0.099R) — close at market; the absence
+                # path does the close accounting next tick. Winners and
+                # young brackets exempt; any fault → keep (fail-OPEN).
+                # Kill PROP_TIME_STOP=0 → legacy (no time-stop at all).
+                if bool(getattr(self.config, "time_stop_enabled", True)):
+                    try:
+                        _tsv = ts_mod.time_stop_verdict(
+                            bracket, time.time(),
+                            min_hold_s=float(getattr(
+                                self.config, "time_stop_min_hold_s", 1800.0)
+                                or 1800.0),
+                            giveup_s=float(getattr(
+                                self.config, "time_stop_giveup_s", 14400.0)
+                                or 14400.0),
+                            mfe_floor_r=float(getattr(
+                                self.config, "time_stop_mfe_floor_r", 0.25)
+                                or 0.25))
+                    except Exception:
+                        _tsv = None
+                    if _tsv is not None:
+                        try:
+                            self.client.close_position(bracket["asset"])
+                            append_event(self.journal, {
+                                "type": "time_stop_fired",
+                                "semantic_id": bracket.get("semantic_id"),
+                                **_tsv})
+                        except Exception as _ts_exc:
+                            append_event(self.journal, {
+                                "type": "time_stop_error",
+                                "semantic_id": bracket.get("semantic_id"),
+                                "error": str(_ts_exc)})
                 continue
             bracket["absence_count"] = bracket.get("absence_count", 0) + 1
             changed = True
@@ -347,12 +764,62 @@ class Harness:
                 # P0 outcome stamp: CohortStats skips rows without family
                 # or realized_pnl_final (loss_stats.py). Place stamps
                 # family; legacy/adopted closes backfill from asset so
-                # demo→turbo veto can bind once PnL lands.
+                # demo→turbo veto can bind once PnL lands. C4 (2026-11-17):
+                # the stamp is NET of fees/funding when the venue rows
+                # carry them (fees_seen=False → gross == legacy bit-for-bit
+                # and the source stamp says so).
                 final_pnl = None
+                fees_seen = False
+                close_trades = None
                 try:
-                    final_pnl = ls.close_pnl_from_trades(
-                        self.client.get_trades(base=bracket["asset"]),
+                    close_trades = self.client.get_trades(
+                        base=bracket["asset"])
+                    final_pnl, fees_seen = ls.close_pnl_net_from_trades(
+                        close_trades,
                         float(bracket.get("opened_ts", 0.0)))
+                except Exception:
+                    pass
+                # F0a register (CEO 2026-11-18 item 6): one snapshot per
+                # venue-side close so the next ~50s close self-classifies
+                # from a single journal row — our-stop misfire (closer
+                # orderId present, stop == entry) vs venue force-close
+                # (no closer) vs mark-plane divergence (entry gap).
+                try:
+                    closer = None
+                    _opened = float(bracket.get("opened_ts", 0.0))
+                    for _t in reversed(close_trades or []):
+                        if not isinstance(_t, dict):
+                            continue
+                        if str(_t.get("type") or "") not in ("reduce",
+                                                             "close"):
+                            continue
+                        _tts = ls.parse_executed_at(_t.get("executedAt"))
+                        if _tts is not None and _tts < _opened - 1.0:
+                            continue
+                        closer = _t
+                        break
+                    _entry = ls._f(bracket.get("entry_ref"))
+                    _stop = ls._f(bracket.get("current_stop"))
+                    append_event(self.journal, {
+                        "type": "close_fill_snapshot",
+                        "semantic_id": bracket.get("semantic_id"),
+                        "asset": bracket.get("asset"),
+                        "closer_order_id": (closer or {}).get("orderId"),
+                        "close_fill_price": (closer or {}).get("price"),
+                        "close_fill_type": (closer or {}).get("type"),
+                        "venue_entry": bracket.get("entry_ref"),
+                        "signal_entry_ref": bracket.get(
+                            "signal_entry_ref", bracket.get("entry_ref")),
+                        "current_stop_at_close": bracket.get(
+                            "current_stop"),
+                        "stop_equals_entry": (
+                            _entry is not None and _stop is not None
+                            and abs(_stop - _entry)
+                            <= max(abs(_entry), 1.0) * 5e-4),
+                        "plane_gap_bps": None,
+                        "signal_age_s": (round(time.time() - _opened, 1)
+                                         if _opened > 0 else None),
+                    })
                 except Exception:
                     pass
                 ls.stamp_close_outcome(
@@ -362,10 +829,41 @@ class Harness:
                     realized_pnl_final=final_pnl,
                     coherence_at_entry=bracket.get(
                         "coherence_at_entry", bracket.get("coherence")),
+                    restamp_window_s=(float(getattr(
+                        self.config, "close_restamp_window_s", 0.0) or 0.0)
+                        or None),
+                    realized_pnl_source=(
+                        ("trades_net" if fees_seen else "trades_gross")
+                        if final_pnl is not None else None),
+                    account_id=str(getattr(
+                        self.client, "account_id", "") or "") or None,
                 )
+                # B1: classify the close for the BE-rebuild conveyor. Exit
+                # price proxy = HL mark now (absence detection lags the fill
+                # by ≤45s; the 0.2% band absorbs that). The band IS the
+                # classifier — a full stop exits far outside it.
+                self.executor.note_bracket_scratch(
+                    bracket,
+                    (self.hl_marks.mark(bracket["asset"])
+                     if self.hl_marks is not None else None),
+                    time.time())
                 remaining_risk = bracket["risk_usd"] - float(
                     bracket.get("risk_released", 0.0))
-                self.budget.release(max(0.0, remaining_risk), 0.0)
+                # Signed realized leg (Build 3): pass the real close pnl,
+                # net of positive partials the sync-shrink path already
+                # released today. OFF → legacy constant 0.0.
+                realized_leg = 0.0
+                if self.config.budget_realized_enabled:
+                    _fp = bracket.get("realized_pnl_final")
+                    try:
+                        realized_leg = (float(_fp) if _fp is not None
+                                        else float(bracket.get(
+                                            "realized_booked", 0.0) or 0.0))
+                    except (TypeError, ValueError):
+                        realized_leg = 0.0
+                    realized_leg -= float(bracket.get(
+                        "budget_realized_released", 0.0) or 0.0)
+                self.budget.release(max(0.0, remaining_risk), realized_leg)
                 # H4: arm day latch on fast big-bet cold loss (SOL class).
                 hold_s = None
                 try:
@@ -415,14 +913,43 @@ class Harness:
                 self.executor.arm_post_win_respend(bracket)
                 # Post-win same-direction cooloff (2026-11-15 salvo class).
                 self.executor.arm_post_win_cooloff(bracket)
+                # M4' post-loss cooloff (additive): any losing close arms
+                # the (asset, side) latch consulted at admission.
+                self._arm_post_loss_cooloff(bracket)
+                # X5 capture stamp (2026-11-19 state window): α =
+                # realized / (peak-R × risk) — null when m̂ or risk is
+                # unreadable/zero. Register only; feeds E-B2.
+                _cap_ratio = None
+                try:
+                    _mfe_c = float(bracket.get("mfe_peak_r"))
+                    _risk_c = float(bracket.get("risk_usd"))
+                    if _mfe_c > 0 and _risk_c > 0:
+                        _cap = float(bracket.get("realized_pnl_final"))
+                        _cap_ratio = _cap / (_mfe_c * _risk_c)
+                except (TypeError, ValueError, ZeroDivisionError):
+                    _cap_ratio = None
                 append_event(self.journal, {
                     "type": "reconcile_closed_external",
                     "semantic_id": bracket["semantic_id"],
                     "family": bracket.get("family"),
                     "side": bracket.get("side"),
                     "realized_pnl_final": bracket.get("realized_pnl_final"),
+                    "realized_pnl_source": bracket.get(
+                        "realized_pnl_source"),
                     "risk_usd": bracket.get("risk_usd"),
                     "coherence_at_entry": bracket.get("coherence_at_entry"),
+                    # WHY knob-gated spread: OFF keeps the legacy journal
+                    # row bit-for-bit (no new keys materialize). band_label
+                    # stamps the drawdown band the close landed in (Build 4).
+                    **(({
+                        "mfe_peak_r": bracket.get("mfe_peak_r"),
+                        "mae_trough_r": bracket.get("mae_trough_r"),
+                        "band_label": (self.drawdown.state.band
+                                       if self.drawdown.state else None),
+                        "capture_ratio_full": _cap_ratio,
+                    }) if self.config.mae_tracker_enabled else {}),
+                    **(({"rebound_count": bracket.get("rebound_count")}
+                        ) if self.config.rebound_tracker_enabled else {}),
                     **({
                         "formation_unit": bracket.get("formation_unit"),
                         "edge_point": bracket.get("edge_point"),
@@ -430,11 +957,18 @@ class Harness:
                 })
         if changed:
             atomic_write_json(reg_path, reg)
+        # B4 adoption + conveyor tick AFTER the registry write — adopt does
+        # its own read-modify-write and must not be stomped by the loop's
+        # stale `reg`. tick runs even with the kill switch OFF (armed venue
+        # orders get cancelled honestly).
+        self.executor.adopt_rebuild_fills(positions_list)
+        self.executor.tick_rebuilds()
         # H4 spent latch while big-bets are open (SOL stack prevention):
         # commit fraction can cross the threshold without a new signal.
         self._maybe_arm_spent_latch()
         self.publish_loss_veto()
         self.publish_positions()
+        self.publish_book_view()
 
     def _maybe_arm_spent_latch(self) -> None:
         if not bool(getattr(self.config, "day_budget_latch_enabled", True)):
@@ -458,36 +992,163 @@ class Harness:
 
     def publish_loss_veto(self) -> None:
         """Publisher side of Build C: cohort stats from this account's
-        closed brackets -> loss_veto.json. Consumer accounts (turbo, which
-        sets PROP_LOSS_VETO_PATH at the demo's artifact) never publish.
+        closed brackets -> this seat's OWN loss_veto.json (C9, 2026-11-17:
+        the write path is always the own root — a consumer seat with
+        PROP_LOSS_VETO_PATH set still reads the shared artifact but never
+        writes it, so its closes can never pollute the probe's evidence).
 
         Heals legacy closed_external rows missing family / final PnL so a
         cold registry lights the artifact on the next publish cycle
-        without waiting for a fresh close.
+        without waiting for a fresh close. Rows inside the
+        close_restamp_window_s get a FRESH trades read each publish so a
+        venue-lag first stamp (trailing fills still landing) upgrades to
+        the net venue number (C4 venue-lag re-stamp).
+
+        vetoed_ts (C12 quarantine): the payload carries the latest veto ts
+        per cohort key, carried forward across publishes; edge_boost reads
+        it so a cohort vetoed within the quarantine window cannot be
+        boosted on the same evidence that just punished it.
         """
-        if not self.config.loss_veto_enabled or self.config.loss_veto_path:
+        if not self.config.loss_veto_enabled:
+            return
+        # X1-M7 (2026-11-19): a wind-down seat (MAX=0 — the demo tuition
+        # publisher) cannot place; its closes must not publish cohort
+        # vetoes that live seats read (equity_semis latch on the stock
+        # seats). The shared artifact freezes and ages out of freshness →
+        # consumers fail OPEN. Kill PROP_LOSS_VETO_WINDDOWN_GUARD=0 →
+        # legacy publish.
+        if (bool(getattr(self.config, "loss_veto_winddown_guard_enabled",
+                         True))
+                and int(getattr(self.config, "max_positions", 0) or 0) <= 0):
+            if not getattr(self, "_lv_winddown_journaled", False):
+                self._lv_winddown_journaled = True
+                try:
+                    append_event(self.journal, {
+                        "type": "loss_veto_publisher_wind_down",
+                        "max_positions": int(getattr(
+                            self.config, "max_positions", 0) or 0)})
+                except Exception:
+                    pass
             return
         reg = self.executor._registry()
         closed: list[dict] = []
         healed = False
+        now = time.time()
+        restamp_s = (float(getattr(
+            self.config, "close_restamp_window_s", 0.0) or 0.0) or None)
+        client = getattr(self, "client", None)
+        account_id = (str(getattr(client, "account_id", "") or "")
+                      or None)
         for b in reg.get("brackets") or []:
             if b.get("status") != "closed_external":
                 continue
+            fresh_pnl = None
+            fees_seen = False
+            if restamp_s and client is not None and b.get("asset"):
+                try:
+                    cts = float(b.get("closed_ts") or 0.0)
+                except (TypeError, ValueError):
+                    cts = 0.0
+                if cts > 0 and (now - cts) <= restamp_s:
+                    try:
+                        fresh_pnl, fees_seen = ls.close_pnl_net_from_trades(
+                            client.get_trades(base=b["asset"]),
+                            float(b.get("opened_ts", 0.0)))
+                    except Exception:
+                        fresh_pnl = None
             if ls.stamp_close_outcome(
                     b,
                     family=(None if b.get("family")
                             else family_of(b["asset"]) if b.get("asset")
                             else None),
+                    realized_pnl_final=fresh_pnl,
                     coherence_at_entry=b.get(
                         "coherence_at_entry", b.get("coherence")),
+                    restamp_window_s=restamp_s,
+                    realized_pnl_source=(
+                        ("trades_net" if fees_seen else "trades_gross")
+                        if fresh_pnl is not None else None),
+                    account_id=account_id,
+                    now=now,
             ):
                 healed = True
             closed.append(b)
         if healed:
             self.executor._save_registry(reg)
-        stats = ls.CohortStats(min_n=self.config.loss_veto_min_n).build(closed)
-        atomic_write_json(self.config.loss_veto_artifact,
-                          {"ts": time.time(), "stats": stats})
+        stats = ls.CohortStats(min_n=self.config.loss_veto_min_n).build(
+            closed,
+            grain=("asset" if self.config.loss_veto_asset_grain_enabled
+                   else "family"),
+            account_id=(account_id if bool(getattr(
+                self.config, "cohort_account_filter_enabled", True))
+                else None),
+            epoch_ts=float(getattr(self.config, "cohort_epoch_ts", 0.0)
+                           or 0.0),
+            materiality=bool(getattr(
+                self.config, "loss_veto_materiality_enabled", True)),
+            min_shrunk_r=float(getattr(
+                self.config, "loss_veto_min_shrunk_r", 0.01) or 0.01),
+            min_abs_pnl_usd=float(getattr(
+                self.config, "loss_veto_min_abs_pnl_usd", 10.0) or 10.0))
+        # Materiality suppression telemetry: journal on TRANSITION only —
+        # the artifact rebuilds every tick, so per-tick rows would spam.
+        suppressed_now = {k for k, r in stats.items()
+                          if isinstance(r, dict)
+                          and r.get("veto_suppressed_immaterial")}
+        _vs_last = getattr(self, "_veto_suppressed_last", None) or set()
+        for key in sorted(suppressed_now - _vs_last):
+            row = stats[key]
+            append_event(self.journal, {
+                "type": "veto_suppressed_immaterial", "key": key,
+                "n": row.get("n"), "pnl": row.get("pnl"),
+                "shrunk_r": row.get("shrunk_expectancy_r")})
+        self._veto_suppressed_last = suppressed_now
+        # vetoed_ts carry-forward: the prior artifact is read BEFORE the
+        # overwrite; a key currently vetoed stamps now (latest veto), a
+        # key that left veto keeps its last ts so the quarantine extends
+        # past the final veto observation.
+        vetoed_ts: dict[str, float] = {}
+        prior = read_json(self.config.loss_veto_write_artifact)
+        if isinstance(prior, dict):
+            pv = prior.get("vetoed_ts")
+            if isinstance(pv, dict):
+                for k, v in pv.items():
+                    try:
+                        fv = float(v)
+                    except (TypeError, ValueError):
+                        continue
+                    if fv == fv:
+                        vetoed_ts[str(k)] = fv
+        # E4-W4 (2026-11-19): legacy re-stamped `now` every tick while a
+        # cohort stayed vetoed → the quarantine never aged (demo's
+        # equity_semis latch). Re-stamp only on FRESH evidence (a close
+        # newer than the prior stamp) and expire carry-forwards after
+        # 7×quarantine. Kill PROP_VETO_TTL_SWEEP=0 → legacy bit-for-bit.
+        if bool(getattr(self.config, "veto_ttl_sweep_enabled", True)):
+            _qmax = 7.0 * float(getattr(
+                self.config, "edge_boost_veto_quarantine_s", 21600.0)
+                or 21600.0)
+            vetoed_ts = {k: v for k, v in vetoed_ts.items()
+                         if (now - v) <= _qmax}
+            for key, row in stats.items():
+                if not (isinstance(row, dict) and row.get("veto")):
+                    continue
+                _prior_ts = vetoed_ts.get(key)
+                _lc = _f_safe(row.get("last_close_ts")) or 0.0
+                if _prior_ts is None or _lc > _prior_ts:
+                    vetoed_ts[key] = now
+        else:
+            for key, row in stats.items():
+                if isinstance(row, dict) and row.get("veto"):
+                    vetoed_ts[key] = now
+        # schema=2 marks asset-grain stats; consumers fail closed to EMPTY
+        # on a missing/old schema so a legacy (family, side) artifact never
+        # vetoes under asset keys. Kill OFF → legacy payload bit-for-bit.
+        payload: dict = {"ts": now, "stats": stats,
+                         "vetoed_ts": vetoed_ts}
+        if self.config.loss_veto_asset_grain_enabled:
+            payload["schema"] = 2
+        atomic_write_json(self.config.loss_veto_write_artifact, payload)
 
     def publish_positions(self) -> None:
         mark_fn = None
@@ -498,6 +1159,69 @@ class Harness:
             self.config.asset_class, time.time(), self.config.max_positions,
             mark_fn=mark_fn)
         atomic_write_json(self.config.state_root / "prop_positions.json", snap)
+
+    def _arm_post_loss_cooloff(self, bracket: dict) -> None:
+        """M4' arm site (additive): ANY losing close latches (asset, side).
+
+        Harness-owned state file — the executor keeps its WS-B boundary.
+        Kill OFF / non-loss / missing fields → no-op (legacy bit-for-bit).
+        """
+        if not bool(getattr(self.config, "post_loss_cooloff_enabled", True)):
+            return
+        if not plc.loss_qualifies(bracket.get("realized_pnl_final")):
+            return
+        now = time.time()
+        self._post_loss_latches = plc.arm_latch(
+            self._post_loss_latches,
+            asset=str(bracket.get("asset") or ""),
+            side=bracket.get("side"),
+            realized_pnl=float(bracket.get("realized_pnl_final")),
+            now=now,
+            ttl_s=float(getattr(self.config, "post_loss_cooloff_ttl_s",
+                                1800.0) or 1800.0),
+            semantic_id=bracket.get("semantic_id"))
+        self._post_loss_latches = plc.prune_expired(
+            self._post_loss_latches, now)
+        atomic_write_json(self._post_loss_path, self._post_loss_latches)
+
+    def publish_book_view(self) -> None:
+        """Cross-sleeve conflict TELEMETRY (WS-A build 6) — never blocks.
+
+        Merge own open (asset, side) exposure into the shared artifact,
+        then log company_conflict_open (300s throttle per pair) for every
+        opposite-side holding another live sleeve carries. The artifact is
+        shared by all seats: read-merge-write runs under an flock so a
+        peer's publish can neither lose our merge nor race our tmp rename
+        (D1 — Errno-2 loop_error class died here).
+        """
+        if not bool(getattr(self.config, "book_view_enabled", True)):
+            return
+        now = time.time()
+        sleeve = str(self.client.account_id or "acct1")
+        reg = self.executor._registry()
+        rows = (reg or {}).get("brackets") or []
+        path = self.config.book_view_artifact
+        _dd_snap = getattr(getattr(self, "drawdown", None), "snapshot",
+                           None) or {}
+        _bs = getattr(getattr(self, "budget", None), "state", None)
+        entry = bv.build_sleeve_entry(
+            rows, now,
+            equity=_dd_snap.get("equity") if isinstance(
+                _dd_snap, dict) else None,
+            day_realized=getattr(_bs, "realized", None) if _bs else None)
+        lock_path = path.with_name(path.name + ".lock")
+        with open(lock_path, "a") as lock_fh:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            view = read_json(path, {}) or {}
+            view = bv.merge_sleeve(view, sleeve, entry)
+            atomic_write_json(path, view)
+        for conflict in bv.conflicts(view, sleeve, now):
+            key = "%s:%s:%s" % (conflict["other_sleeve"],
+                                conflict["asset"], conflict["own_side"])
+            if not bv.throttle_allows(self._book_view_last, key, now):
+                continue
+            bv.note_throttle(self._book_view_last, key, now)
+            append_event(self.journal, {"type": bv.EVENT, **conflict})
 
     def signal_tap(self) -> None:
         assert self.tap is not None
@@ -529,9 +1253,84 @@ class Harness:
                 key=lambda s: fm.draft_sort_key(fm.formation_tag_for_signal(
                     s, enabled=True, cavalry_armed=_armed)))
         for sig in signals:
-            self._execute_signal(sig)
+            # Tap hole (a): confirm AFTER the execution attempt resolves;
+            # an exception leaves the id un-burned (re-firable on rewind).
+            try:
+                outcome = self._execute_signal(sig)
+            except Exception:
+                self.tap.confirm(sig, resolved=False)
+                raise
+            self.tap.confirm(sig, resolved=(outcome != "unresolved"))
 
-    def _execute_signal(self, sig: dict) -> None:
+    def _twin_gate(self, sig: dict, now: float,
+                   stamp: bool) -> dict | None:
+        """Twin consult under the book_view flock (E1-W1 seam). Returns
+        the blocking twin row or None. When clear and stamp=True, writes
+        own admission intent in the same critical section. No-op when
+        twin block / book_view disabled or MAX=0 (wind-down seats never
+        place — their intents would phantom-block peers). Fail-OPEN on
+        any fault: journal throttled company_twin_error, return None."""
+        if not (bool(getattr(self.config, "company_twin_block_enabled",
+                             True))
+                and bool(getattr(self.config, "book_view_enabled", True))
+                and int(getattr(self.config, "max_positions", 0) or 0) > 0):
+            return None
+        twin = None
+        try:
+            lock_path = self.config.book_view_artifact.with_name(
+                self.config.book_view_artifact.name + ".lock")
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(lock_path, "a") as lf:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+                view = read_json(self.config.book_view_artifact, {}) or {}
+                twin = bv.same_side_for_entry(
+                    view, str(self.client.account_id or "acct1"),
+                    sig["asset"], sig["side"], now,
+                    window_s=float(getattr(
+                        self.config, "company_twin_window_s", 120.0)
+                        or 120.0))
+                if twin is None and stamp:
+                    atomic_write_json(
+                        self.config.book_view_artifact,
+                        bv.stamp_intent(
+                            view, str(self.client.account_id or "acct1"),
+                            sig["asset"], sig["side"], now))
+        except Exception as exc:
+            if now - getattr(self, "_twin_err_ts", 0.0) >= 300.0:
+                self._twin_err_ts = now
+                append_event(self.journal, {
+                    "type": "company_twin_error", "error": str(exc)})
+            twin = None
+        return twin
+
+    def _execute_signal(self, sig: dict) -> str:
+        """Returns "resolved" (terminal — id burned) or "unresolved"
+        (the attempt never happened — e.g. dark drawdown plane; the id
+        stays re-firable)."""
+        # Auth circuit breaker (2026-11-24): venue auth/5xx failures mean
+        # the management plane is blind (the 9h dead-key outage ran live
+        # brackets unwatched). Adding NEW risk while blind is the silent
+        # breach template — stand down and leave the id re-firable.
+        # PROP_AUTH_BREAKER_N=0 → off (legacy bit-for-bit).
+        _brk_n = int(getattr(self.config, "auth_breaker_max_fails", 5) or 0)
+        if _brk_n > 0:
+            _fails = int(getattr(self.client, "consecutive_failures", 0) or 0)
+            if _fails >= _brk_n:
+                _now0 = time.time()
+                if _now0 - getattr(self, "_auth_breaker_log_ts", 0.0) >= 300.0:
+                    self._auth_breaker_log_ts = _now0
+                    append_event(self.journal, {
+                        "type": "auth_breaker_standdown",
+                        "consecutive_failures": _fails,
+                        "threshold": _brk_n,
+                        "asset": sig.get("asset"), "side": sig.get("side")})
+                return "unresolved"
+        # Rebuild conveyor signal splice: refresh the coherence cache on
+        # EVERY tapped signal + reprice/flip armed lineages (no-op when
+        # rebuild_enabled is off or no lineage covers the asset).
+        self.executor.rebuild_on_signal(
+            sig["asset"], sig["side"], sig.get("coherence"),
+            sig.get("entry_ref"))
         held = next((b for b in self.executor.open_brackets()
                      if b["asset"] == sig["asset"]), None)
         if held is not None:
@@ -541,6 +1340,36 @@ class Harness:
             # reload into a PROVEN trade, funded from harvested risk only.
             if (held["side"] == sig["side"]
                     and self.config.profile == "evaluation"):
+                # G1 on reloads (2026-11-22): a runner whose TRUE stop
+                # risk already eats the company 1% bind must not pyramid
+                # further (TRX specimen: $7.33 stamp vs ~$90 true).
+                # Missing true_risk → fail-open (never reloaded yet).
+                if bool(getattr(self.config, "portfolio_risk_gate_enabled",
+                                True)) and bool(getattr(
+                        self.config, "book_view_enabled", True)):
+                    _tr = None
+                    try:
+                        _tr = float(held.get("true_risk_usd"))
+                    except (TypeError, ValueError):
+                        _tr = None
+                    if _tr is not None:
+                        _cap, _cap_d = fg.portfolio_cap_usd(
+                            read_json(self.config.book_view_artifact, {})
+                            or {},
+                            str(self.client.account_id or "acct1"),
+                            getattr(self.drawdown.state, "equity", None)
+                            if self.drawdown.state else None,
+                            frac=float(getattr(
+                                self.config, "portfolio_risk_frac", 0.01)
+                                or 0.0))
+                        if _cap is not None and _tr >= _cap:
+                            append_event(self.journal, {
+                                "type": "reload_refused_portfolio_cap",
+                                "id": sig["id"],
+                                "semantic_id": held.get("semantic_id"),
+                                "asset": held.get("asset"),
+                                "true_risk_usd": _tr, **_cap_d})
+                            return "resolved"
                 res = self.executor.reload_bracket(
                     held, sig.get("coherence"), sig["entry_ref"],
                     fresh_stop=sig.get("stop_price"))
@@ -549,10 +1378,91 @@ class Harness:
                     "asset": sig["asset"], "side": sig["side"],
                     "coherence": sig.get("coherence"),
                     "ok": res.ok, "reason": res.reason})
-                return
+                return "resolved"
             append_event(self.journal, {
                 "type": "tap_skip_open", "asset": sig["asset"], "id": sig["id"]})
-            return
+            return "resolved"
+        # M4' post-loss cooloff consult (admission path): refuse the same
+        # (asset, side) that just lost while its latch is hot.
+        _now = time.time()
+        _pl_reason, _pl_detail = plc.cooloff_verdict(
+            bool(getattr(self.config, "post_loss_cooloff_enabled", True)),
+            self._post_loss_latches, sig["asset"], sig["side"], _now)
+        if _pl_reason:
+            self._post_loss_latches = plc.note_cooloff_block(
+                self._post_loss_latches, sig["asset"], sig["side"])
+            atomic_write_json(self._post_loss_path, self._post_loss_latches)
+            append_event(self.journal, {
+                "type": plc.COOLOFF_BLOCK, "id": sig["id"],
+                "coherence": sig.get("coherence"), **_pl_detail})
+            return "resolved"
+        # Re-entry close-epoch latch (WS-A build 3): a fresh stop-class /
+        # external close refuses the same (symbol, side) inside the TTL.
+        _rl_reason, _rl_detail = rl.reentry_verdict(
+            bool(getattr(self.config, "reentry_latch_enabled", True)),
+            (self.executor._registry() or {}).get("brackets"),
+            sig["asset"], sig["side"], _now,
+            ttl_s=float(getattr(self.config, "reentry_latch_ttl_s", 1800.0)
+                        or 1800.0))
+        if _rl_reason:
+            append_event(self.journal, {
+                "type": rl.REENTRY_BLOCK, "id": sig["id"],
+                "coherence": sig.get("coherence"), **_rl_detail})
+            return "resolved"
+        # Company conflict block (Phase-2, CEO 2026-11-18 item 3b — LIVE,
+        # Governor 2026-11-18): refuse a fresh entry when a peer sleeve
+        # holds the OPPOSITE side of this asset. Fail-OPEN on stale peer
+        # (>120s) or unreadable view — conflict cost is fee drag, not
+        # ruin. Blocks entries only; never touches exits.
+        if (bool(getattr(self.config, "company_conflict_block_enabled",
+                         True))
+                and bool(getattr(self.config, "book_view_enabled", True))):
+            _cc_view = read_json(self.config.book_view_artifact, {}) or {}
+            _cc = bv.conflict_for_entry(
+                _cc_view, str(self.client.account_id or "acct1"),
+                sig["asset"], sig["side"], _now)
+            if _cc is not None:
+                append_event(self.journal, {
+                    "type": "company_conflict_block", "id": sig["id"],
+                    "coherence": sig.get("coherence"), **_cc})
+                return "resolved"
+        # X1 twin refuse (D4, 2026-11-18 census: 19 same-side duplicate
+        # pairs — turbo+ns_crypto TRX/BTC, ns_stock+ns_archer2 XYZ100,
+        # fired ≤1s apart). One thesis → one risk across the company.
+        # Under the D1 flock: consult same-side (position OR ≤120s
+        # intent), else stamp own intent BEFORE placing — closes the
+        # sub-publish-cadence race. Blocks entries only; fail-OPEN on
+        # stale peers / unreadable view / any fault.
+        # WHY max_positions>0: wind-down seats (MAX=0: demo, ft_crypto)
+        # never place — their stamped intents would twin-block peers for
+        # up to 120s for a trade that will never exist.
+        # E1-W1 (2026-11-19): the consult refuses early and cheap; the
+        # intent stamp is deferred to the pre-place gate below so a signal
+        # doomed by kant/comove/capital never casts a phantom 120s block
+        # on peers. Kill PROP_TWIN_STAMP_AFTER_VETO=0 → legacy
+        # stamp-at-consult.
+        _tw = self._twin_gate(sig, _now, stamp=not bool(getattr(
+            self.config, "twin_stamp_after_veto_enabled", True)))
+        if _tw is not None:
+            append_event(self.journal, {
+                "type": "company_twin_block", "id": sig["id"],
+                "coherence": sig.get("coherence"), **_tw})
+            return "resolved"
+        # Per-symbol fire floor (WS-A build 5): symbol-specific > class
+        # floor. Consulted here (admission ownership) — the executor's
+        # class-floor consult site is WS-B-owned.
+        _sym_reason, _sym_floor = ep.symbol_min_coh_fire_verdict(
+            sig.get("coherence"), sig.get("asset"), sig.get("symbol"),
+            floor_map=ep.parse_symbol_min_coh_map(
+                getattr(self.config, "symbol_min_coh_fire", "")))
+        if _sym_reason:
+            append_event(self.journal, {
+                "type": "tap_signal", "id": sig["id"], "asset": sig["asset"],
+                "side": sig["side"], "risk_usd": 0.0,
+                "coherence": sig.get("coherence"),
+                "symbol_floor": _sym_floor,
+                "ok": False, "reason": _sym_reason})
+            return "resolved"
         if self.config.overflow_only:
             # Overflow account (Governor 2026-11-08): a fresh signal is
             # ours ONLY when every peer covering its class is at max
@@ -579,9 +1489,35 @@ class Harness:
                     "type": "tap_overflow_standby", "id": sig["id"],
                     "asset": sig["asset"], "side": sig["side"],
                     "coherence": sig.get("coherence")})
-                return
+                return "resolved"
         if self.drawdown.state is None:
-            return
+            # Dark equity plane — the attempt never happened; the tap id
+            # must NOT be burned (re-firable after the plane lights).
+            return "unresolved"
+        # G3 formation circuit breaker (2026-11-22 $75 plan): Σ fresh
+        # day_realized across the company ≤ threshold → admission
+        # stand-down until the UTC day rolls (peer rows reset on their
+        # own budget roll). Management/exits untouched. Fail-OPEN on a
+        # broken plane; kill PROP_FORMATION_BREAKER=0.
+        if (bool(getattr(self.config, "formation_breaker_enabled", True))
+                and bool(getattr(self.config, "book_view_enabled", True))):
+            _brk, _brk_d = fg.breaker_active(
+                read_json(self.config.book_view_artifact, {}) or {},
+                str(self.client.account_id or "acct1"),
+                getattr(self.budget.state, "realized", None)
+                if self.budget.state else None,
+                threshold=float(getattr(
+                    self.config, "formation_breaker_threshold_usd",
+                    -250.0)),
+                now=_now)
+            if _brk:
+                if _now - self._formation_brake_ts >= 300.0:
+                    self._formation_brake_ts = _now
+                    append_event(self.journal, {
+                        "type": "formation_breaker_block", "id": sig["id"],
+                        "asset": sig["asset"], "side": sig["side"],
+                        "coherence": sig.get("coherence"), **_brk_d})
+                return "resolved"
         # Formation tag (draft board, telemetry): would-be unit + edge point
         # ride the tap/registry/close events so the war council can grade
         # each rank before new money moves. Never gates, never sizes.
@@ -591,9 +1527,20 @@ class Harness:
                                  True)),
             cavalry_armed=bool(getattr(self.config, "formation_cavalry_armed",
                                        False)))
+        # Phase D2: park → giant promote (kill OFF = bit-for-bit park).
+        if _fm_tag and bool(getattr(
+                self.config, "formation_park_promote_enabled", False)):
+            _fm_tag = fm.park_promote_verdict(
+                _fm_tag, sig.get("coherence"),
+                enabled=True,
+                min_coh=float(getattr(
+                    self.config, "formation_park_promote_min_coh", 3.5)
+                    or 3.5))
         _fm_fields = ({
             "formation_unit": _fm_tag.get("unit"),
             "edge_point": _fm_tag.get("edge_point"),
+            **({"park_promoted": True} if _fm_tag.get("park_promoted")
+               else {}),
         } if _fm_tag else {})
         # Archer slot doctrine: expendable probes/shorts never squat the
         # reserve slot(s) a Giant/Cavalry needs. Shadow-first: default
@@ -610,7 +1557,7 @@ class Harness:
                     "coherence": sig.get("coherence"), **_fm_fields})
                 if bool(getattr(self.config, "formation_archer_slot_live",
                                 False)):
-                    return
+                    return "resolved"
         ladder = DEFAULT_LADDER
         risk = self.budget.risk_cap(self.drawdown.mult)
         if self.config.profile == "evaluation":
@@ -670,8 +1617,27 @@ class Harness:
                     self.config, "eval_tradfi_account_risk_enabled", True)),
                 tradfi_account_risk_frac=float(getattr(
                     self.config, "eval_tradfi_account_risk_frac", 0.005)
-                    or 0.005))
+                    or 0.005),
+                min_viable_enabled=bool(getattr(
+                    self.config, "min_viable_deny_enabled", True)),
+                min_viable_usd=float(getattr(
+                    self.config, "min_viable_risk_usd", 7.0) or 7.0))
             if eval_risk is not None:
+                # Crumb miner register (2026-11-24): the min-viable deny
+                # zeroed a remaining-clamped dust risk — journal once per
+                # signal so crumb denial is distinguishable from a hard
+                # zero / empty budget standdown.
+                if (eval_risk == 0.0 and self.budget.state is not None
+                        and self.budget.remaining > 0.0
+                        and bool(getattr(
+                            self.config, "min_viable_deny_enabled", True))):
+                    append_event(self.journal, {
+                        "type": "min_viable_deny", "id": sig["id"],
+                        "asset": sig["asset"], "side": sig["side"],
+                        "coherence": sig.get("coherence"),
+                        "remaining": self.budget.remaining,
+                        "headroom": self.drawdown.headroom,
+                    })
                 risk = eval_risk
             # ATS-96 sleeve coh size bump — slight 1.25–1.5× above measured
             # journal thresholds; day budget / headroom / trend ceiling clamp.
@@ -714,6 +1680,138 @@ class Harness:
                             sig.get("asset") or "").startswith("xyz:")
                             else "crypto"),
                     })
+            # Edge boost (2026-11-17) — profit mirror of loss_veto: the
+            # same cohort artifact arms a bounded size multiplier on
+            # proven-positive cohorts. Spliced BEFORE the rho box so the
+            # headroom clamp still binds — a boost can never exceed
+            # headroom. Kill PROP_EDGE_BOOST=0 → legacy sizing bit-for-bit.
+            # C12 symmetry: edge_boost_requires_veto (default on) stands
+            # the boost down when the loss-veto side is disabled — the
+            # artifact's negative side must be armed for its positive side
+            # to be trusted. vetoed_recently quarantine: a cohort vetoed
+            # within edge_boost_veto_quarantine_s cannot be boosted on the
+            # evidence that just punished it.
+            if (bool(getattr(self.config, "edge_boost_enabled", True))
+                    and risk > 0
+                    and (not bool(getattr(
+                        self.config, "edge_boost_requires_veto", True))
+                         or bool(getattr(
+                             self.config, "loss_veto_enabled", True)))):
+                _eb_art = read_json(self.config.loss_veto_artifact)
+                if ls.artifact_fresh(_eb_art):
+                    _eb_key = eb.key_for(
+                        _eb_art, asset=sig.get("asset"),
+                        side=sig.get("side"),
+                        family=family_of(sig["asset"]) if sig.get("asset")
+                        else None,
+                        asset_grain=bool(getattr(
+                            self.config, "loss_veto_asset_grain_enabled",
+                            True)))
+                    if _eb_key is not None and not eb.vetoed_recently(
+                            _eb_art, _eb_key, now=_now,
+                            quarantine_s=float(getattr(
+                                self.config, "edge_boost_veto_quarantine_s",
+                                0.0) or 0.0)):
+                        if bool(getattr(
+                                self.config, "edge_boost_r_based_enabled",
+                                True)):
+                            _eb_mult, _eb_row = eb.boost_for_r(
+                                (_eb_art.get("stats") or {}), _eb_key,
+                                min_n=int(getattr(
+                                    self.config, "edge_boost_min_n", 5)
+                                    or 5),
+                                min_r=float(getattr(
+                                    self.config, "edge_boost_min_r", 0.10)
+                                    or 0.10),
+                                cap=float(getattr(
+                                    self.config, "edge_boost_max_mult", 1.5)
+                                    or 1.5),
+                                full_n=int(getattr(
+                                    self.config, "edge_boost_full_n", 20)
+                                    or 20))
+                        else:
+                            _eb_mult, _eb_row = eb.boost_for(
+                                (_eb_art.get("stats") or {}), _eb_key,
+                                min_n=int(getattr(
+                                    self.config, "edge_boost_min_n", 5)
+                                    or 5),
+                                min_expectancy=float(getattr(
+                                    self.config, "edge_boost_min_expectancy",
+                                    0.5) or 0.5),
+                                cap=float(getattr(
+                                    self.config, "edge_boost_max_mult", 1.5)
+                                    or 1.5))
+                        if _eb_mult > 1.0:
+                            _eb_pre = float(risk)
+                            risk = risk * _eb_mult
+                            append_event(self.journal, {
+                                "type": "edge_boost_applied",
+                                "id": sig["id"], "asset": sig["asset"],
+                                "side": sig["side"],
+                                "coherence": sig.get("coherence"),
+                                "cohort": _eb_key,
+                                "cohort_n": _eb_row.get("n"),
+                                "cohort_n_r": _eb_row.get("n_r"),
+                                "shrunk_expectancy": _eb_row.get(
+                                    "shrunk_expectancy"),
+                                "shrunk_expectancy_r": _eb_row.get(
+                                    "shrunk_expectancy_r"),
+                                "risk_pre": _eb_pre, "risk_usd": risk,
+                                "boost_mult": _eb_mult})
+            # Phase D1: formation unit → R$ mult (archer/park haircut).
+            # Kill PROP_FORMATION_SIZE=0 → risk bit-for-bit. Spliced BEFORE
+            # rho so the box still binds the scaled ticket.
+            if (bool(getattr(self.config, "formation_size_enabled", False))
+                    and risk > 0 and _fm_tag):
+                _fm_pre = float(risk)
+                _fm_mults = fm.parse_unit_risk_mults(getattr(
+                    self.config, "formation_size_mults", "") or "")
+                risk, _fm_m = fm.apply_formation_risk(
+                    risk, _fm_tag, enabled=True, mults=_fm_mults)
+                if _fm_m != 1.0 and risk != _fm_pre:
+                    append_event(self.journal, {
+                        "type": "formation_size_applied",
+                        "id": sig["id"], "asset": sig["asset"],
+                        "side": sig["side"],
+                        "coherence": sig.get("coherence"),
+                        **_fm_fields,
+                        "risk_pre": _fm_pre, "risk_usd": risk,
+                        "unit_mult": _fm_m})
+            # M8 rho-box clamp (quant-confirmed turbo2): risk ≤ rho ×
+            # remaining headroom above the kill floor; sub-min-viable →
+            # DENY. Kill/rho<=0 → legacy chain bit-for-bit.
+            if (bool(getattr(self.config, "rho_box_enabled", True))
+                    and risk > 0):
+                _hr = (self.drawdown.headroom
+                       if self.drawdown.state is not None else None)
+                _risk_pre = float(risk)
+                risk, _rho_v = ep.rho_box_clamp(
+                    risk, _hr,
+                    rho=float(getattr(self.config, "rho_box", 0.12) or 0.0),
+                    min_viable=float(getattr(
+                        self.config, "rho_box_min_viable_usd", 7.0) or 7.0),
+                    enabled=True)
+                if _rho_v == "deny":
+                    append_event(self.journal, {
+                        "type": "m8_rho_deny", "id": sig["id"],
+                        "asset": sig["asset"], "side": sig["side"],
+                        "coherence": sig.get("coherence"),
+                        "risk_before": _risk_pre, "headroom": _hr})
+                    return "resolved"
+                if _rho_v == "resize":
+                    append_event(self.journal, {
+                        "type": "m8_rho_resize", "id": sig["id"],
+                        "asset": sig["asset"], "side": sig["side"],
+                        "coherence": sig.get("coherence"),
+                        "risk_before": _risk_pre, "risk_after": risk,
+                        "headroom": _hr})
+                elif _rho_v == "unknown":
+                    # Dark drawdown plane — throttled note, legacy result.
+                    if _now - self._m8_unknown_ts >= 300.0:
+                        self._m8_unknown_ts = _now
+                        append_event(self.journal, {
+                            "type": "m8_headroom_unknown",
+                            "asset": sig["asset"]})
             # Big-bet denser TP ladder (institutional scale-out); probes
             # keep EVAL_LADDER. Crypto + PROP_CRYPTO_TP_TIGHTEN → slight
             # tighter EVAL_*_CRYPTO (turbo rotation). xyz:/kill OFF keep
@@ -730,6 +1828,118 @@ class Harness:
                 asset=sig.get("asset"),
                 crypto_tp_tighten_enabled=bool(getattr(
                     self.config, "crypto_tp_tighten_enabled", True)))
+        # Rung ladder (2026-11-19 state window, tighten-only): scrape day
+        # (realized ≤ −0.5×budget or ≥2 loss latches) → 0.70×, CAUTIOUS
+        # band → 0.85× admitted risk. R4/R5 are would-stamps only — never
+        # raise without Governor GO. Kill PROP_RUNG_TIGHTEN=0 → legacy
+        # risk bit-for-bit. Twin refused upstream ⇒ twin_hot=False here.
+        _plc_armed = sum(
+            1 for _v in (self._post_loss_latches or {}).values()
+            if isinstance(_v, dict) and _v.get("armed")
+            and float(_v.get("expires_at") or 0) > _now)
+        _rung = ep.rung_verdict(
+            getattr(self.drawdown.state, "band", None),
+            self.drawdown.headroom,
+            getattr(self.drawdown, "floor_usd", None),
+            getattr(self.budget.state, "realized", None)
+            if self.budget.state else None,
+            getattr(self.budget.state, "budget", None)
+            if self.budget.state else None,
+            _plc_armed)
+        if (bool(getattr(self.config, "rung_tighten_enabled", True))
+                and risk > 0 and _rung["size_mult"] < 1.0):
+            _risk_pre_rung = float(risk)
+            risk = risk * _rung["size_mult"]
+            append_event(self.journal, {
+                "type": "rung_tightened", "id": sig["id"],
+                "asset": sig["asset"], "side": sig["side"],
+                "coherence": sig.get("coherence"),
+                "rung_id": _rung["rung_id"],
+                "size_mult": _rung["size_mult"],
+                "scrape_day": _rung["scrape_day"],
+                "h": _rung["h"],
+                "risk_before": _risk_pre_rung, "risk_after": risk})
+        # Offense capital scale (ATS-198): size_mult / rem clip = f(state).
+        # R4/R5 stamp-only unless PROP_OFFENSE_SCALE_LOOSEN=1. Kill OFF →
+        # legacy risk bit-for-bit. Fail-open on dark state.
+        # ladder_applied: rung_tighten above owns the R0–R3 tighten — this
+        # layer adds rem clip / twin cap / would_rung stamps only, so a
+        # scrape day never double-shrinks (0.70×0.70).
+        if (bool(getattr(self.config, "offense_state_enabled", True))
+                and risk > 0):
+            _st = self._offense_state_now()
+            _risk_pre = float(risk)
+            risk, _sc = ofs.apply_rem_clip(
+                risk, _st,
+                enabled=True,
+                loosen_enabled=bool(getattr(
+                    self.config, "offense_scale_loosen_enabled", False)),
+                ladder_applied=bool(getattr(
+                    self.config, "rung_tighten_enabled", True)))
+            if _sc.get("scaled") or (_sc.get("size_mult") or 1.0) < 1.0:
+                append_event(self.journal, {
+                    "type": "offense_scale_applied", "id": sig["id"],
+                    "asset": sig["asset"], "side": sig["side"],
+                    "risk_before": _risk_pre, "risk_after": risk,
+                    "rung_id": _sc.get("rung_id"),
+                    "size_mult": _sc.get("size_mult"),
+                    "would_rung": _sc.get("would_rung"),
+                    "scrape_day": _sc.get("scrape_day"),
+                    "phase": _sc.get("phase"),
+                    "reason": _sc.get("reason"),
+                })
+        # Formation guardrails G1/G2 (2026-11-22 $75 plan, Governor GO):
+        # consulted AFTER the full sizing chain so no bump/boost can
+        # re-inflate past the company bind. G1 clamps final risk to
+        # frac × Σ fresh sleeve equity (structurally fail-closed: dark
+        # peers shrink the cap); G2 refuses family×side fan-out beyond
+        # 2 seats / $100. Kills: PROP_PORTFOLIO_RISK_GATE=0 /
+        # PROP_FORMATION_CLUSTER_CAP=0.
+        if ((bool(getattr(self.config, "portfolio_risk_gate_enabled", True))
+                or bool(getattr(
+                    self.config, "formation_cluster_cap_enabled", True)))
+                and bool(getattr(self.config, "book_view_enabled", True))
+                and risk > 0):
+            _fg_view = read_json(
+                self.config.book_view_artifact, {}) or {}
+            _fg_sleeve = str(self.client.account_id or "acct1")
+            if bool(getattr(self.config, "portfolio_risk_gate_enabled",
+                            True)):
+                _cap, _cap_d = fg.portfolio_cap_usd(
+                    _fg_view, _fg_sleeve,
+                    getattr(self.drawdown.state, "equity", None)
+                    if self.drawdown.state else None,
+                    frac=float(getattr(
+                        self.config, "portfolio_risk_frac", 0.01) or 0.0),
+                    now=_now)
+                if _cap is not None and risk > _cap:
+                    _risk_pre_cap = float(risk)
+                    risk = _cap
+                    append_event(self.journal, {
+                        "type": "portfolio_cap_clamped", "id": sig["id"],
+                        "asset": sig["asset"], "side": sig["side"],
+                        "coherence": sig.get("coherence"),
+                        "risk_before": _risk_pre_cap, "risk_after": risk,
+                        **_cap_d})
+            if bool(getattr(self.config, "formation_cluster_cap_enabled",
+                            True)):
+                _cl = fg.cluster_verdict(
+                    _fg_view, _fg_sleeve,
+                    family_of(sig["asset"]) if sig.get("asset") else None,
+                    sig.get("side"), risk,
+                    max_risk_usd=float(getattr(
+                        self.config, "formation_cluster_max_risk_usd",
+                        100.0) or 100.0),
+                    max_seats=int(getattr(
+                        self.config, "formation_cluster_max_seats", 2)
+                        or 2),
+                    now=_now)
+                if _cl is not None:
+                    append_event(self.journal, {
+                        "type": "formation_cluster_block", "id": sig["id"],
+                        "asset": sig["asset"],
+                        "coherence": sig.get("coherence"), **_cl})
+                    return "resolved"
         if risk <= 0:
             append_event(self.journal, {
                 "type": "tap_signal", "id": sig["id"], "asset": sig["asset"],
@@ -737,18 +1947,49 @@ class Harness:
                 "coherence": sig.get("coherence"),
                 **_fm_fields,
                 "ok": False, "reason": "risk cap zero"})
-            return
+            return "resolved"
+        # E1-W1 pre-place twin gate (2026-11-19): admission survived every
+        # veto — re-consult under the flock (a peer may have stamped since
+        # the early consult) and stamp own intent ONLY now, immediately
+        # before the order. Fail-OPEN on any fault (place anyway).
+        if bool(getattr(self.config, "twin_stamp_after_veto_enabled", True)):
+            _tw2 = self._twin_gate(sig, _now, stamp=True)
+            if _tw2 is not None:
+                append_event(self.journal, {
+                    "type": "company_twin_block", "id": sig["id"],
+                    "coherence": sig.get("coherence"), "late": True,
+                    **_tw2})
+                return "resolved"
         res = self.executor.place_bracket(
             asset=sig["asset"], side=sig["side"], risk_usd=risk,
             entry_ref=sig["entry_ref"], stop_price=sig["stop_price"],
             ladder=ladder, coherence=sig.get("coherence"),
-            formation=_fm_tag)
+            formation=_fm_tag,
+            # Envelope v2 ids ride the registry row (additive, executor
+            # :787-813); absent fields stay off legacy rows.
+            signal_meta=({k: sig[k] for k in
+                          ("signal_id", "signal_ts", "epoch",
+                           "atr", "atr_abs", "atr_pct")
+                          if sig.get(k) is not None} or None))
         _bc = sig.get("block_class") or "aria_exec"
+        # HL1 would-veto register (bake evidence for HL2): stamped on the
+        # place event whenever a hot cascade opposes the admitted side.
+        # Register-only — HL2 actuation waits for the 48h bake.
+        _hl_wv = None
+        if self.hl_plane is not None:
+            _hl_wv = hlc.veto_check(
+                hlc.asset_lookup(self._hl_cascade_scores(), sig["asset"]),
+                sig["side"],
+                threshold=float(getattr(
+                    self.config, "hl_cascade_veto_score", 0.75) or 0.75))
         append_event(self.journal, {
             "type": "tap_signal", "id": sig["id"], "asset": sig["asset"],
             "side": sig["side"], "risk_usd": risk, "coherence": sig["coherence"],
             "block_class": _bc,
             "capital_reason": sig.get("capital_reason"),
+            "rung_id": _rung["rung_id"], "size_mult": _rung["size_mult"],
+            "would_rung": _rung["would_rung"],
+            **({"hl_would_veto": _hl_wv} if _hl_wv else {}),
             **_fm_fields,
             "ok": res.ok, "reason": res.reason})
         # §7 census — surplus route journaled before KingdomView (v1).
@@ -758,10 +1999,16 @@ class Harness:
                 "asset": sig["asset"], "side": sig["side"],
                 "capital_reason": sig.get("capital_reason"),
                 "ok": res.ok, "reason": res.reason})
+        return "resolved"
 
     def budget_roll(self) -> None:
         if self.drawdown.state is None:
             return
+        # Build 3 telemetry: capture the outgoing day's signed realized
+        # BEFORE roll() zeroes it (None state = pre-first-roll, no row).
+        _prev_day = self.budget.state.day if self.budget.state else None
+        _prev_realized = (self.budget.state.realized
+                          if self.budget.state else None)
         rolled = self.budget.roll(self.drawdown.headroom)
         # Eval trend-day floor: the day is paying us (realized > 0) -> the
         # $50 ceiling; otherwise $40. Raise-only intraday, never shrinks.
@@ -776,11 +2023,18 @@ class Harness:
                 atomic_write_json(self.budget.path, asdict(self.budget.state))
         if rolled:
             self._clear_day_latch("budget_roll")
+            self._resync_committed("budget_roll")
             append_event(self.journal, {
                 "type": "budget_roll", "day": self.budget.state.day,
                 "budget": self.budget.state.budget,
                 "headroom": self.budget.state.headroom,
             })
+            if self.config.budget_realized_enabled and _prev_day is not None:
+                append_event(self.journal, {
+                    "type": "budget_realized_tracking",
+                    "day": _prev_day,
+                    "realized_usd": _prev_realized,
+                })
 
     def hl_poll(self) -> None:
         """Refresh the HL reference plane. Fail-OPEN: errors keep the last
@@ -797,10 +2051,53 @@ class Harness:
                 self._hl_err_ts = time.time()
                 append_event(self.journal, {
                     "type": "hl_marks_error", "error": str(exc)})
+        # HL1 cascade plane tick on its own cadence + score refresh.
+        if self.hl_plane is not None:
+            _now = time.time()
+            if _now - self._hl_plane_ts >= float(getattr(
+                    self.config, "hl_plane_poll_s", 30.0) or 30.0):
+                self._hl_plane_ts = _now
+                try:
+                    self.hl_plane.tick(_now)  # never raises
+                except Exception as exc:
+                    if _now - getattr(self, "_hl_plane_err_ts", 0.0) > 300:
+                        self._hl_plane_err_ts = _now
+                        append_event(self.journal, {
+                            "type": "hl_plane_error", "error": str(exc)})
+                self._hl_cascade_refresh()
+
+    def _hl_cascade_refresh(self) -> None:
+        """Recompute cascade scores from the plane's mark/OI histories.
+
+        Pure read of in-memory deques; fail-OPEN keeps the last cache."""
+        try:
+            cfg = self.config
+            out: dict[str, dict] = {}
+            for sym in self.hl_plane.oi_symbols():
+                row = hlc.cascade_score(
+                    self.hl_plane.history(sym),
+                    self.hl_plane.oi_history(sym),
+                    window_n=int(getattr(cfg, "hl_cascade_window_n", 10) or 10),
+                    z_min=float(getattr(cfg, "hl_cascade_z_min", 2.0) or 2.0),
+                    z_ref=float(getattr(cfg, "hl_cascade_z_ref", 4.0) or 4.0),
+                    oi_ref=float(getattr(cfg, "hl_cascade_oi_ref", 0.02)
+                                 or 0.02))
+                if row is not None:
+                    fund = self.hl_plane.funding(sym)
+                    if fund and fund.get("funding") is not None:
+                        row["funding"] = fund["funding"]
+                    out[sym] = row
+            self._hl_scores = out
+        except Exception:
+            pass
+
+    def _hl_cascade_scores(self) -> dict[str, dict]:
+        return self._hl_scores or {}
 
     def heartbeat(self) -> None:
+        _now = time.time()
         atomic_write_json(self.config.state_root / "heartbeat.json", {
-            "ts": time.time(),
+            "ts": _now,
             "account_id": self.client.account_id,
             "enabled": self.config.enabled,
             "dd": self.drawdown.snapshot,
@@ -809,8 +2106,152 @@ class Harness:
             "tap_offset": self.tap.offset if self.tap else None,
             "hl_marks": (self.hl_marks.snapshot()
                          if self.hl_marks else None),
+            "hl_cascade": self._hl_cascade_register(_now),
+            "state": self._state_vector(_now),
         })
         self.publish_kingdom_view()
+
+    def _hl_cascade_register(self, now: float) -> dict | None:
+        """HL1 HB register: hot cascades + plane freshness. None when the
+        plane is dark (kill OFF or never ticked) — additive key."""
+        if self.hl_plane is None:
+            return None
+        scores = self._hl_cascade_scores()
+        return {
+            "ts": self._hl_plane_ts or None,
+            "age_s": (round(now - self._hl_plane_ts, 1)
+                      if self._hl_plane_ts else None),
+            "n_scored": len(scores),
+            "hot": hlc.hot_list(
+                scores, min_score=float(getattr(
+                    self.config, "hl_cascade_stamp_floor", 0.25) or 0.25)),
+        }
+
+    def _state_vector(self, now: float) -> dict:
+        """Card-A sensors (2026-11-19 state window): the fused register the
+        governance predicates read — box / budget / book / rung / cooloff /
+        company / phase. Minute-grain (HB cadence); publish-only, never
+        actuates. Fail-open: any unreadable plane degrades to None fields,
+        never raises into the loop."""
+        try:
+            dd = self.drawdown.snapshot or {}
+            bs = self.budget.state.__dict__ if self.budget.state else {}
+            box = _f_safe(dd.get("headroom"))
+            soft = _f_safe(getattr(self.drawdown, "floor_usd", None))
+            h = (box / soft) if (box is not None and soft and soft > 0) else None
+            realized = _f_safe(bs.get("realized"))
+            budget_v = _f_safe(bs.get("budget"))
+            committed = _f_safe(bs.get("committed"))
+            risk_remaining = None
+            if budget_v is not None and committed is not None:
+                risk_remaining = budget_v - committed - max(
+                    0.0, -(realized or 0.0))
+            plc_armed = {
+                k: round(float(v.get("expires_at") or 0) - now, 1)
+                for k, v in (self._post_loss_latches or {}).items()
+                if isinstance(v, dict) and v.get("armed")
+                and float(v.get("expires_at") or 0) > now}
+            pwc_armed = {
+                k: round(float(v.get("expires_at") or 0) - now, 1)
+                for k, v in (self.executor._cooloff_latches() or {}).items()
+                if isinstance(v, dict) and v.get("armed")
+                and float(v.get("expires_at") or 0) > now}
+            _open = self.executor.open_brackets()
+            open_rows = []
+            true_risk_open = 0.0
+            true_risk_known = False
+            for b in _open:
+                _tr = _f_safe(b.get("true_risk_usd"))
+                if _tr is None:
+                    _q = _f_safe(b.get("quantity"))
+                    _e = _f_safe(b.get("entry_ref"))
+                    _s = _f_safe(b.get("current_stop") or b.get("stop_price"))
+                    if _q is not None and _e is not None and _s is not None:
+                        _tr = abs(_q * (_e - _s))
+                if _tr is None:
+                    _tr = _f_safe(b.get("risk_usd"))
+                if _tr is not None:
+                    true_risk_open += _tr
+                    true_risk_known = True
+                open_rows.append({
+                    "asset": b.get("asset"), "side": b.get("side"),
+                    "risk_usd": _f_safe(b.get("risk_usd")),
+                    "mfe_peak_r": _f_safe(b.get("mfe_peak_r")),
+                    "be_armed": bool(b.get("be_armed")),
+                    "opened_ts": _f_safe(b.get("opened_ts"))})
+            company = {"twin_hot": [], "opposite": []}
+            twin_hot = False
+            _view = None
+            if (bool(getattr(self.config, "book_view_enabled", True))
+                    and self.config.book_view_artifact):
+                _view = read_json(self.config.book_view_artifact, {}) or {}
+                company = bv.company_overlap(
+                    _view, str(self.client.account_id or "acct1"), now)
+                twin_hot = bool(company["twin"])
+            rung = ep.rung_verdict(
+                dd.get("band"), box, soft, realized, budget_v,
+                len(plc_armed), twin_hot=twin_hot)
+            if rung["rung_id"] in ("R0", "R1"):
+                phase = "P0"
+            elif rung["rung_id"] == "R2":
+                phase = "P1"
+            elif rung["would_rung"] == "R5":
+                phase = "P4-eligible"
+            else:
+                phase = "P2" if (realized or 0.0) >= 0 else "P1"
+            # $75-plan measurement plane (2026-11-22, task A1 telemetry):
+            # the numbers the company guardrails audit against — true open
+            # risk at stop, rho cap, this seat's nested-min day cap, and the
+            # G1 portfolio cap off the shared plane. Publish-only, never
+            # actuates; None when a plane is unreadable.
+            hz = (_f_safe(getattr(self.config, "hard_zero_headroom_usd",
+                                  30.0)) or 0.0)
+            hr_above_floor = (box - hz) if box is not None else None
+            rho = _f_safe(getattr(self.config, "rho_box", 0.12)) or 0.0
+            rho_cap = (round(rho * hr_above_floor, 2)
+                       if (rho > 0 and hr_above_floor is not None
+                           and hr_above_floor > 0) else None)
+            seat_cap_cands = [c for c in (budget_v, rho_cap, hr_above_floor)
+                              if c is not None]
+            pcap, pcap_d = fg.portfolio_cap_usd(
+                _view, str(self.client.account_id or "acct1"),
+                _f_safe(dd.get("equity")),
+                frac=float(getattr(self.config, "portfolio_risk_frac",
+                                   0.01) or 0.0),
+                now=now)
+            formation = {
+                "true_risk_open_usd": (round(true_risk_open, 2)
+                                       if true_risk_known else None),
+                "rho_cap_usd": rho_cap,
+                "would_seat_day_cap_usd": (
+                    round(max(0.0, min(seat_cap_cands)), 2)
+                    if seat_cap_cands else None),
+                "portfolio_cap_usd": (round(pcap, 2)
+                                      if pcap is not None else None),
+                "peers_counted": pcap_d.get("peers_counted"),
+            }
+            return {
+                "box": {"equity": _f_safe(dd.get("equity")),
+                        "headroom": box, "soft_box": soft, "h": h,
+                        "band": dd.get("band"),
+                        "breached": bool(dd.get("breached"))},
+                "budget": {"day_budget": budget_v, "committed": committed,
+                           "realized": realized,
+                           "risk_remaining": risk_remaining},
+                "book": {"open": open_rows, "n_open": len(open_rows)},
+                "rung": rung,
+                "cooloff": {"post_loss": plc_armed, "post_win": pwc_armed},
+                "company": company,
+                "phase": phase,
+                "formation": formation,
+            }
+        except Exception as exc:
+            if now - getattr(self, "_state_err_ts", 0.0) >= 300.0:
+                self._state_err_ts = now
+                append_event(self.journal, {
+                    "type": "state_vector_error", "error": str(exc)})
+            return {"error": str(exc)[:120]}
+
 
     def publish_kingdom_view(self) -> None:
         """Fascia Law 2: merge ArmyStates + veto + thesis slots → shared JSON.
@@ -828,7 +2269,10 @@ class Harness:
                 overflow_peers=self.config.overflow_peers)
             armies, expected = kv.collect_armies(paths, read_json=read_json)
             veto = read_json(self.config.loss_veto_artifact)
-            if not isinstance(veto, dict):
+            # Same fail-open law as the admission consumer: a dead/wound-
+            # down publisher freezes the artifact; the view must not show
+            # (or act on) vetoes whose evidence is stale.
+            if not ls.artifact_fresh(veto):
                 veto = None
             now = time.time()
             view = kv.build_kingdom_view(
@@ -895,31 +2339,57 @@ class Harness:
             "asset_class": self.config.asset_class,
             "tradfi_signal_ttl_s": self.config.tradfi_signal_ttl_s,
             "tap_boot_replay": self.config.tap_boot_replay,
+            "arm_boot_replay": bool(getattr(self.config, "arm_boot_replay",
+                                            False)),
         })
         if self._boot_replay_event is not None:
             append_event(self.journal, self._boot_replay_event)
             self._boot_replay_event = None
         self.provision_leverage()
+        backoff = LoopBackoff()
         while True:
             if self.config.disabled_file.exists():
                 time.sleep(5)
                 continue
+            now = time.time()
+            phase: str | None = None
+            venue_ran = False
             try:
-                if self._due("equity", self.config.equity_poll_s):
+                if (backoff.allow("equity", now)
+                        and self._due("equity", self.config.equity_poll_s)):
+                    phase = "equity"
+                    venue_ran = True
                     self.equity_poll()
-                if self._due("reconcile", self.config.reconcile_s):
+                if (backoff.allow("reconcile", now)
+                        and self._due("reconcile", self.config.reconcile_s)):
+                    phase = "reconcile"
+                    venue_ran = True
                     self.reconcile()
                 if self._due("budget", self.config.budget_roll_s):
+                    phase = "budget"
                     self.budget_roll()
-                if self.tap and self._due("signal_tap", self.config.signal_tap_s):
+                if self.tap and self._due("signal_tap",
+                                          self.config.signal_tap_s):
+                    phase = "signal_tap"
                     self.signal_tap()
                 if (self.hl_marks is not None
                         and self._due("hl_marks", self.config.hl_marks_poll_s)):
+                    phase = "hl_marks"
                     self.hl_poll()
                 if self._due("heartbeat", self.config.heartbeat_s):
+                    phase = "heartbeat"
                     self.heartbeat()
+                if venue_ran:
+                    backoff.note_success()
             except Exception as exc:
-                append_event(self.journal, {"type": "loop_error", "error": str(exc)})
+                cls = classify_loop_error(exc)
+                row: dict = {"type": "loop_error", "error": str(exc),
+                             "error_class": cls, "op": phase}
+                delay = backoff.note_error(cls, phase, now)
+                if delay:
+                    row["streak"] = backoff.streak
+                    row["backoff_s"] = delay
+                append_event(self.journal, row)
             time.sleep(1)
 
 
