@@ -41,13 +41,14 @@ from .brains import mixed_book_learn as mbl
 from .brains import offense_state as ofs
 from .brains.budget import BudgetBrain
 from .brains.drawdown import DrawdownBrain
-from .config import PropConfig
+from .config import DEFAULT_API_URL, PropConfig
 from .executor import ProprExecutor
 from .families import family_of
 from .io.journal import append_event, atomic_write_json, read_json
 from .io.hl_marks import HLMarkPlane
 from .io.hl_plane import HLDataPlane
 from .brains import hl_cascade as hlc
+from .io.mfp_client import MfpAPIError, MfpUnknownState
 from .io.propr_client import ProprAPIError, ProprClient, ProprUnknownState
 from .io.signal_tap import (DEFAULT_REMOTE_OUTBOX, SignalTap,
                             fetch_local, fetch_ssh,
@@ -68,8 +69,8 @@ def _f_safe(x):
 def classify_loop_error(exc: Exception) -> str:
     """D1 taxonomy: one class per loop_error so venue outages, WAF
     throttles, and local FS races stop sharing an undifferentiated row."""
-    if isinstance(exc, ProprAPIError):
-        code = exc.status_code
+    if isinstance(exc, (ProprAPIError, MfpAPIError)):
+        code = getattr(exc, "status_code", None)
         if code == 403:
             return "http_403"
         if code == 429:
@@ -77,7 +78,7 @@ def classify_loop_error(exc: Exception) -> str:
         if isinstance(code, int) and code >= 500:
             return "http_5xx"
         return "http_4xx"
-    if isinstance(exc, ProprUnknownState):
+    if isinstance(exc, (ProprUnknownState, MfpUnknownState)):
         if isinstance(exc.__cause__, requests.RequestException):
             return "conn"
         # venue 5xx arrives wrapped as "503 <body>" (client line ~52)
@@ -88,6 +89,16 @@ def classify_loop_error(exc: Exception) -> str:
     if isinstance(exc, OSError):
         return "fs_local"
     return "unknown"
+
+
+def seat_mark_fn(venue: str, hl_marks, client):
+    """One mark plane per seat (FIX-MARK-MFE 2026-11-28): MFP seats mark
+    from venue quotes (hl_marks is None there — gating the tick block on
+    hl_marks left mfe_peak_r/BE/trail dark on every MFP bracket). Propr
+    seats keep the HL reference plane; dark plane → None → legacy skip."""
+    if venue == "mfp":
+        return getattr(client, "mark", None)
+    return hl_marks.mark if hl_marks is not None else None
 
 
 class LoopBackoff:
@@ -214,7 +225,20 @@ class Harness:
         (root / "journal").mkdir(exist_ok=True)
         (root / "accounts" / "acct1").mkdir(parents=True, exist_ok=True)
 
-        self.client = ProprClient(api_key=config.api_key, base_url=config.api_url)
+        if getattr(config, "venue", "propr") == "mfp":
+            # MFP venue seat — duck-typed surface; marks from venue quotes.
+            # (Lost when capitalize-retreat rsync overwrote Propr-only main;
+            # restores fp_live_ keys onto developers.myfundedperpetuals.com.)
+            from .io.mfp_client import BASE_URL as _MFP_URL, MyFundedPerpsClient
+            _mfp_url = (config.api_url if config.api_url != DEFAULT_API_URL
+                        else _MFP_URL)
+            self.client = MyFundedPerpsClient(
+                api_key=config.api_key, base_url=_mfp_url,
+                flatten_at_birth=bool(getattr(
+                    config, "mfp_flatten_at_birth", True)))
+        else:
+            self.client = ProprClient(api_key=config.api_key,
+                                     base_url=config.api_url)
         self.client.setup(config.account_id or None)
         # Algedonic latch path lives BEFORE the drawdown brain — the brain
         # reads it at every update() so a LOCKED latch survives restarts.
@@ -274,11 +298,15 @@ class Harness:
                                   getattr(self.config, "allow_sides", "")
                                   or ""))
                     if config.outbox_enabled else None)
-        self.hl_marks = (HLMarkPlane(stale_s=config.hl_marks_stale_s)
+        _is_mfp = getattr(config, "venue", "propr") == "mfp"
+        self.hl_marks = (None if _is_mfp else
+                         HLMarkPlane(stale_s=config.hl_marks_stale_s)
                          if config.hl_marks_enabled else None)
-        # Conveyor/A3 mark plane injection (HL marks; None → those reads
-        # abstain). Placed here so the executor never imports the plane.
-        self.executor.mark_fn = self.hl_marks.mark if self.hl_marks else None
+        # Conveyor/A3 mark plane. MFP seats mark from venue quotes;
+        # propr seats keep the HL reference plane.
+        self.executor.mark_fn = seat_mark_fn(
+            getattr(config, "venue", "propr"), self.hl_marks, self.client)
+        self._mark_fn = self.executor.mark_fn
         # HL1 cascade sensor (2026-11-20): the dormant #37 observer plane
         # gains its tick cadence. Neutral telemetry only — would-veto /
         # would-abort registers for the 48h bake; zero actuation.
