@@ -149,9 +149,10 @@ class TestFamilyCap:
         assert "family cap: large_alt sell held by BCH" in res.reason
 
     def test_opposite_direction_allowed(self, tmp_path):
-        # Family-cap alone permits hedges; isolate from co-move β gate.
+        # Legacy hedge-legal when family_opposite OFF; isolate co-move.
         client = _Client()
-        ex = _executor(tmp_path, client, crypto_comove_enabled=False)
+        ex = _executor(tmp_path, client, crypto_comove_enabled=False,
+                       family_opposite_enabled=False)
         self._hold(ex, "BCH", "sell", 300.0, 306.0)
         res = ex.place_bracket("XRP", "buy", risk_usd=5.0,
                                entry_ref=2.0, stop_price=1.96)

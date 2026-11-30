@@ -3,10 +3,10 @@ per correlated cluster, direction-aware).
 
 Static, conservative grouping — the harness has no price plane, so
 downside-convergence is encoded structurally: assets that collapse into
-one risk factor in a selloff share a family. A hedge (opposite sides in
-one family) stays legal; a second same-direction entry in a held family
-is the churn the policy exists to kill (BCH+XRP+ZEC shorts at once was
-the 2026-11-07 live example).
+one risk factor in a selloff share a family. Same-direction doubles are
+blocked by family_cap (BCH+XRP+ZEC shorts — 2026-11-07). Opposite-side
+adds use family_opposite earned-flip (coh vs book_coh + same-PnL kappa;
+2026-11-30 INTC/AMD). PROP_FAMILY_OPPOSITE=0 = legacy always-allow hedges.
 """
 
 from __future__ import annotations

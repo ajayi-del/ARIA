@@ -23,6 +23,7 @@ from .bracket import DEFAULT_LADDER, build_bracket, fmt, round_qty, spec_for, tp
 from .brains import act_backoff as ab
 from .brains import cost_move_gate as cmg
 from .brains import crypto_comove as ccm
+from .brains import family_opposite as fopp
 from .brains import early_tighten_gate as etg
 from .brains import offense_state as ofs
 from .brains import eval_profile as ep
@@ -762,16 +763,42 @@ class ProprExecutor:
                     int(getattr(self.config, "slot_reserve_slots", 1) or 1),
                     _coh_big))
         fam = family_of(asset)
+        open_now = self.open_brackets()
         if self.config.family_cap_enabled:
-            for held in self.open_brackets():
+            for held in open_now:
                 if (held["side"] == side and held["asset"] != asset
                         and family_of(held["asset"]) == fam):
                     return self._reject(
                         sid, f"family cap: {fam} {side} held by {held['asset']}")
+        # Family opposite earned-flip (2026-11-30): coh vs book_coh +
+        # same-PnL kappa — not blind refuse (trend can change).
+        opp_reason, opp_detail = fopp.family_opposite_verdict(
+            bool(getattr(self.config, "family_opposite_enabled", True)),
+            asset, side, open_now,
+            coherence=coherence,
+            lam=float(getattr(
+                self.config, "family_opposite_coh_lambda", 1.15) or 1.15),
+            delta=float(getattr(
+                self.config, "family_opposite_coh_delta", 0.50) or 0.50),
+            gamma=float(getattr(
+                self.config, "family_opposite_kappa_boost", 1.00) or 1.00),
+            coh_floor=float(getattr(
+                self.config, "family_opposite_coh_floor", 2.0) or 2.0),
+            upnl_min=float(getattr(
+                self.config, "family_opposite_upnl_min", 1.0) or 1.0))
+        if opp_detail.get("book_coh") is not None:
+            append_event(self.journal, {
+                "type": ("family_opposite_block" if opp_reason
+                         else "family_opposite_allow"),
+                "semantic_id": sid, "asset": asset, "side": side,
+                **{k: v for k, v in opp_detail.items() if k != "event"},
+            })
+        if opp_reason:
+            return self._reject(sid, opp_reason, **{
+                k: v for k, v in opp_detail.items() if k != "event"})
         # Crypto co-move: refuse opposite-signed adds vs dominant book β
         # (net signed risk / majority). Alts ride the same factor as
         # majors — BTC/ETH/SOL-only would miss AVAX/SOL/… hedges.
-        open_now = self.open_brackets()
         comove = ccm.crypto_comove_verdict(
             bool(getattr(self.config, "crypto_comove_enabled", True)),
             asset, side, open_now,
