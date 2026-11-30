@@ -221,6 +221,24 @@ def refuse_reason(symbol: str) -> str:
     return REFUSE_SYMBOLS.get(symbol, "unmapped")
 
 
+def parse_allow_sides(raw: str | None) -> frozenset[str] | None:
+    """PROP_ALLOW_SIDES csv → frozenset{'buy','sell'} or None (= all / legacy).
+
+    Empty / whitespace → None (no filter). Unknown tokens ignored. If every
+    token is junk → None (fail-OPEN, never brick the sleeve).
+    """
+    if raw is None:
+        return None
+    out: set[str] = set()
+    for part in str(raw).split(","):
+        s = part.strip().lower()
+        if s in ("buy", "long"):
+            out.add("buy")
+        elif s in ("sell", "short"):
+            out.add("sell")
+    return frozenset(out) if out else None
+
+
 class SignalTap:
     def __init__(self, cursor_path: Path, ttl_s: float = 300.0,
                  dedup_cap: int = 2000, asset_class: str = "all",
@@ -231,7 +249,8 @@ class SignalTap:
                  crypto_deny_symbols: frozenset[str] | None = None,
                  seen_confirm_enabled: bool = True,
                  ttl_prune_enabled: bool = True,
-                 skew_guard_enabled: bool | None = None):
+                 skew_guard_enabled: bool | None = None,
+                 allow_sides: frozenset[str] | None = None):
         # asset_class (Governor 2026-11-07 sleeve split): "crypto" keeps only
         # non-xyz: assets, "tradfi" keeps only xyz: assets, "all" = bit-for-bit.
         if asset_class not in ("all", "crypto", "tradfi"):
@@ -243,6 +262,9 @@ class SignalTap:
         # doubles effective capacity without weakening it. Unknown assets map
         # to solo:ASSET families, so they pass only if explicitly listed.
         self.families = families
+        # Sleeve side gate (2026-11-30): route shorts to archer seat
+        # (mfp_free) / longs-only on hold 10k (mfp_stock). None = both.
+        self.allow_sides = allow_sides
         # §7 S3: capital_block actionable only when surplus enabled; risk_block
         # always dropped. False = ignore surplus rows (legacy exec-only tap).
         self.capital_surplus_enabled = bool(capital_surplus_enabled)
@@ -426,6 +448,14 @@ class SignalTap:
             side = _SIDE_MAP.get(str(rec["side"]).lower())
             if side is None:
                 events.append({"type": "tap_malformed", "line": line[:120]})
+                continue
+            if (self.allow_sides is not None
+                    and side not in self.allow_sides):
+                events.append({"type": "tap_filtered",
+                               "reason": "side_not_allowed",
+                               "side": side,
+                               "allow_sides": sorted(self.allow_sides),
+                               "symbol": rec["symbol"], "id": rec["id"]})
                 continue
             if rec["symbol"] not in SYMBOL_MAP:
                 events.append({"type": "tap_filtered",

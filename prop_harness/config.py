@@ -678,6 +678,10 @@ class PropConfig:
     # sleeve split (Governor 2026-11-07): "crypto" | "tradfi" | "all".
     # xyz:-mapped assets are tradfi; "all" = pre-split bit-for-bit.
     asset_class: str = "all"
+    # Sleeve side gate (2026-11-30 army): "buy" = longs-only (hold 10k),
+    # "sell" = shorts-only (archer), "buy,sell"/empty = both (legacy).
+    # Routes archer shorts onto mfp_free; mfp_stock stops short-churn.
+    allow_sides: str = ""
     # family partition (Governor 2026-11-08 two-turbo split): comma list of
     # theme families this account trades (prop_harness/families.py). Each
     # family lives on exactly ONE turbo account so the per-account family
@@ -1099,6 +1103,7 @@ class PropConfig:
             tradfi_signal_ttl_s=f("TRADFI_SIGNAL_TTL_S", 3600.0),
             tap_boot_replay=b("TAP_BOOT_REPLAY", True),
             asset_class=os.environ.get("PROP_ASSET_CLASS", "all"),
+            allow_sides=os.environ.get("PROP_ALLOW_SIDES", ""),
             families=os.environ.get("PROP_FAMILIES", ""),
             crypto_deny_enabled=b("CRYPTO_DENY", True),
             crypto_deny_symbols=os.environ.get("PROP_CRYPTO_DENY_SYMBOLS", ""),

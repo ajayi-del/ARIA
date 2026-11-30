@@ -46,6 +46,7 @@ from .brains import hl_cascade as hlc
 from .io.propr_client import ProprAPIError, ProprClient, ProprUnknownState
 from .io.signal_tap import (DEFAULT_REMOTE_OUTBOX, SignalTap,
                             fetch_local, fetch_ssh,
+                            parse_allow_sides,
                             parse_crypto_deny_symbols)
 
 
@@ -262,7 +263,11 @@ class Harness:
                               # WS-A tap holes (a)/(b): deferred seen +
                               # TTL-aware prune; kills -> legacy inside tap.
                               seen_confirm_enabled=config.tap_seen_confirm_enabled,
-                              ttl_prune_enabled=config.tap_ttl_prune_enabled)
+                              ttl_prune_enabled=config.tap_ttl_prune_enabled,
+                              # Army: longs-only hold seat / shorts on archer.
+                              allow_sides=parse_allow_sides(
+                                  getattr(self.config, "allow_sides", "")
+                                  or ""))
                     if config.outbox_enabled else None)
         self.hl_marks = (HLMarkPlane(stale_s=config.hl_marks_stale_s)
                          if config.hl_marks_enabled else None)
