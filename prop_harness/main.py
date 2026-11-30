@@ -32,6 +32,7 @@ from .brains import loss_stats as ls
 from .brains import post_loss_cooloff as plc
 from .brains import reentry_latch as rl
 from .brains import time_stop as ts_mod
+from .brains import cluster_weak_harvest as cwh
 from .brains import offense_state as ofs
 from .brains.budget import BudgetBrain
 from .brains.drawdown import DrawdownBrain
@@ -717,6 +718,53 @@ class Harness:
                                 "mfe_peak_r": bracket.get("mfe_peak_r"),
                                 "risk_usd": bracket.get("risk_usd"),
                                 **_hlab})
+                # Cluster weak harvest (M3, 2026-11-30): MIXED family with
+                # high κ + weak leg vs proven peer → market-close weak only
+                # (AMD-class). Strong leg untouched. Fail-OPEN on fault.
+                # Kill PROP_CLUSTER_WEAK_HARVEST=0 → legacy.
+                if bool(getattr(
+                        self.config, "cluster_weak_harvest_enabled", True)):
+                    try:
+                        _open_legs = [
+                            b for b in reg.get("brackets", [])
+                            if b.get("status") == "open"]
+                        _cwh = cwh.weak_harvest_verdict(
+                            True, bracket, _open_legs,
+                            now=time.time(),
+                            kappa_min=float(getattr(
+                                self.config,
+                                "cluster_weak_harvest_kappa_min", 0.70)
+                                or 0.70),
+                            mfe_weak_max=float(getattr(
+                                self.config,
+                                "cluster_weak_harvest_mfe_weak_max", 0.15)
+                                or 0.15),
+                            age_min_s=float(getattr(
+                                self.config,
+                                "cluster_weak_harvest_age_min_s", 600.0)
+                                or 600.0),
+                            mae_deep_r=float(getattr(
+                                self.config,
+                                "cluster_weak_harvest_mae_deep_r", -0.40)
+                                or -0.40),
+                            peer_min_mfe_r=float(getattr(
+                                self.config,
+                                "cluster_weak_harvest_peer_min_mfe_r", 0.25)
+                                or 0.25))
+                    except Exception:
+                        _cwh = None
+                    if _cwh is not None:
+                        try:
+                            self.client.close_position(bracket["asset"])
+                            append_event(self.journal, {
+                                "type": "cluster_weak_harvested",
+                                "semantic_id": bracket.get("semantic_id"),
+                                **_cwh})
+                        except Exception as _cwh_exc:
+                            append_event(self.journal, {
+                                "type": "cluster_weak_harvest_error",
+                                "semantic_id": bracket.get("semantic_id"),
+                                "error": str(_cwh_exc)})
                 # Time-stop (E3-W3, 2026-11-19): a bracket older than
                 # giveup_s that never reached mfe_floor_r is a dead hold
                 # (TRX 7h50m at 0.099R) — close at market; the absence

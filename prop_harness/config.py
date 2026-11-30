@@ -220,9 +220,9 @@ class PropConfig:
     live_peak_lock_min_floor_usd: float = 20.0
     # R-unit rung triggers (FX-NS-CONQUEST, quant audit 2026-11-18): the
     # USD rungs ($30+) are unreachable on $7-risk NS tickets — 0 arms
-    # ever. "0.5:0.5,1.0:0.75" = lock 50% of peak once peak ≥ 0.5R.
+    # Progressive mid-hill (2026-11-30): close 0.5→1.0R 50%-lock scatter.
     # Empty → legacy USD rungs bit-for-bit.
-    live_peak_lock_rungs_r: str = "0.5:0.5,1.0:0.75"
+    live_peak_lock_rungs_r: str = "0.5:0.5,0.65:0.60,0.85:0.70,1.0:0.80"
     # ATS-251 waiver: R-path floor ≥ live uPnL after offense shrink used
     # to skip forever (giveback walked to 0). True → lock frac × live
     # uPnL instead of skipping. False → legacy skip (kill switch).
@@ -262,6 +262,16 @@ class PropConfig:
     family_opposite_kappa_boost: float = 1.00
     family_opposite_coh_floor: float = 2.0
     family_opposite_upnl_min: float = 1.0
+    # Cluster weak harvest (2026-11-30 M3): MIXED family κ high + weak
+    # leg (low mfe aged OR deep mae) vs proven peer → market-close weak
+    # only. Retreat when wrong; strong leg untouched. PROP_CLUSTER_WEAK_HARVEST=0
+    # = legacy (no manage harvest).
+    cluster_weak_harvest_enabled: bool = True
+    cluster_weak_harvest_kappa_min: float = 0.70
+    cluster_weak_harvest_mfe_weak_max: float = 0.15
+    cluster_weak_harvest_age_min_s: float = 600.0
+    cluster_weak_harvest_mae_deep_r: float = -0.40
+    cluster_weak_harvest_peer_min_mfe_r: float = 0.25
     cost_risk_max_frac: float = 0.10
     # Crypto co-move / single-β gate (Dayo 2026-11-10): refuse opposite-
     # signed crypto adds vs the live book's dominant direction (net signed
@@ -889,7 +899,8 @@ class PropConfig:
             live_peak_lock_min_floor_usd=f(
                 "LIVE_PEAK_LOCK_MIN_FLOOR_USD", 20.0),
             live_peak_lock_rungs_r=os.environ.get(
-                "PROP_LIVE_PEAK_LOCK_RUNGS_R", "0.5:0.5,1.0:0.75"),
+                "PROP_LIVE_PEAK_LOCK_RUNGS_R",
+                "0.5:0.5,0.65:0.60,0.85:0.70,1.0:0.80"),
             live_peak_lock_upnl_waiver=b("LIVE_PEAK_LOCK_UPNL_WAIVER", True),
             # MFP default-on: Mid/park tickets must lock; PROP_*=0 kills.
             live_peak_lock_residual_floor=(
@@ -914,6 +925,17 @@ class PropConfig:
             family_opposite_kappa_boost=f("FAMILY_OPP_KAPPA_BOOST", 1.00),
             family_opposite_coh_floor=f("FAMILY_OPP_COH_FLOOR", 2.0),
             family_opposite_upnl_min=f("FAMILY_OPP_UPNL_MIN", 1.0),
+            cluster_weak_harvest_enabled=b("CLUSTER_WEAK_HARVEST", True),
+            cluster_weak_harvest_kappa_min=f(
+                "CLUSTER_WEAK_HARVEST_KAPPA_MIN", 0.70),
+            cluster_weak_harvest_mfe_weak_max=f(
+                "CLUSTER_WEAK_HARVEST_MFE_WEAK_MAX", 0.15),
+            cluster_weak_harvest_age_min_s=f(
+                "CLUSTER_WEAK_HARVEST_AGE_MIN_S", 600.0),
+            cluster_weak_harvest_mae_deep_r=f(
+                "CLUSTER_WEAK_HARVEST_MAE_DEEP_R", -0.40),
+            cluster_weak_harvest_peer_min_mfe_r=f(
+                "CLUSTER_WEAK_HARVEST_PEER_MIN_MFE_R", 0.25),
             cost_risk_max_frac=f("COST_RISK_MAX_FRAC", 0.10),
             crypto_comove_enabled=b("CRYPTO_COMOVE_GATE", True),
             crypto_comove_min_legs=i("CRYPTO_COMOVE_MIN_LEGS", 1),

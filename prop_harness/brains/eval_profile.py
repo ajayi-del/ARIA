@@ -1074,10 +1074,14 @@ def parse_rungs_r(raw: Any) -> tuple[tuple[float, float], ...] | None:
     return tuple(sorted(out)) if out else None
 
 # live_peak stayed dark despite PROP_LIVE_PEAK_LOCK=1 + RUNGS_R in env.
-# Default matches prop.env PROP_LIVE_PEAK_LOCK_RUNGS_R=0.5:0.5,1.0:0.75.
+# Progressive mid-hill rungs (2026-11-30): gap 0.5→1.0R left trend MFE
+# at 50% lock while peel/BE already owned stop → would not_tighter forever
+# (INTC 0.68R). Close the scatter loophole — denser capture, not denser TP.
 LIVE_PEAK_LOCK_RUNGS_R: tuple[tuple[float, float], ...] = (
     (0.5, 0.50),
-    (1.0, 0.75),
+    (0.65, 0.60),
+    (0.85, 0.70),
+    (1.0, 0.80),
 )
 
 
