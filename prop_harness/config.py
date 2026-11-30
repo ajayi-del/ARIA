@@ -220,9 +220,9 @@ class PropConfig:
     live_peak_lock_min_floor_usd: float = 20.0
     # R-unit rung triggers (FX-NS-CONQUEST, quant audit 2026-11-18): the
     # USD rungs ($30+) are unreachable on $7-risk NS tickets — 0 arms
-    # ever. "0.5:0.5,1.0:0.75" = lock 50% of peak once peak ≥ 0.5R.
+    # Progressive mid-hill (2026-11-30): close 0.5→1.0R 50%-lock scatter.
     # Empty → legacy USD rungs bit-for-bit.
-    live_peak_lock_rungs_r: str = "0.5:0.5,1.0:0.75"
+    live_peak_lock_rungs_r: str = "0.5:0.5,0.65:0.60,0.85:0.70,1.0:0.80"
     # ATS-251 waiver: R-path floor ≥ live uPnL after offense shrink used
     # to skip forever (giveback walked to 0). True → lock frac × live
     # uPnL instead of skipping. False → legacy skip (kill switch).
@@ -262,6 +262,30 @@ class PropConfig:
     family_opposite_kappa_boost: float = 1.00
     family_opposite_coh_floor: float = 2.0
     family_opposite_upnl_min: float = 1.0
+    # Cluster weak harvest (2026-11-30 M3): MIXED family κ high + weak
+    # leg (low mfe aged OR deep mae) vs proven peer → market-close weak
+    # only. Retreat when wrong; strong leg untouched. PROP_CLUSTER_WEAK_HARVEST=0
+    # = legacy (no manage harvest).
+    cluster_weak_harvest_enabled: bool = True
+    cluster_weak_harvest_kappa_min: float = 0.70
+    cluster_weak_harvest_mfe_weak_max: float = 0.15
+    cluster_weak_harvest_age_min_s: float = 600.0
+    cluster_weak_harvest_mae_deep_r: float = -0.40
+    cluster_weak_harvest_peer_min_mfe_r: float = 0.25
+    # Mixed-book arbiter (2026-11-30): κ-high family both sides → harvest
+    # / tighten weak army by dominance (coh×mfe×age−mae). Admission freeze
+    # refuses adds that deepen a mixed book. PROP_MIXED_BOOK_ARBITER=0 = off.
+    mixed_book_arbiter_enabled: bool = True
+    mixed_book_kappa_min: float = 0.50
+    mixed_book_delta_min: float = 0.15
+    mixed_book_d_floor: float = 0.20
+    mixed_book_age_min_s: float = 300.0
+    mixed_book_admission_freeze_enabled: bool = True
+    # Empirical-Bayes self-improvement on (κ,Δ,D_floor,weights). Artifact
+    # at state_root/mixed_book_learn.json. PROP_MIXED_BOOK_LEARN=0 = priors.
+    mixed_book_learn_enabled: bool = True
+    mixed_book_learn_min_n: int = 8
+    mixed_book_learn_k: float = 20.0
     cost_risk_max_frac: float = 0.10
     # Crypto co-move / single-β gate (Dayo 2026-11-10): refuse opposite-
     # signed crypto adds vs the live book's dominant direction (net signed
@@ -396,12 +420,38 @@ class PropConfig:
     time_stop_min_hold_s: float = 1800.0
     time_stop_giveup_s: float = 14400.0
     time_stop_mfe_floor_r: float = 0.25
+    # Park/archer Mid scrapes (mfe 0.25–0.35) must not get a 16h hall pass.
+    # PROP_TIME_STOP_PARK_MFE_FLOOR_R=0.25 → legacy equal floors.
+    time_stop_park_mfe_floor_r: float = 0.50
     # E2-W2 rebase downsize (2026-11-19): a soft rebase stretch (new_risk
     # ≤ cap) beyond (1+tolerance)×old downsizes back to committed risk.
     # Over-cap still flattens (precedence unchanged).
     # PROP_REBASE_DOWNSIZE_ENABLED=0 → legacy register-only.
     rebase_downsize_enabled: bool = True
+    # After adverse fill rebase, re-apply widen-only stop floor vs NEW entry.
+    # NVDA MFP 2026-11-30: fill walked into birth stop (0.50%→0.24%), −$15/50s.
+    # PROP_REBASE_STOP_REFLOOR=0 → legacy (birth stop untouched).
+    rebase_stop_refloor_enabled: bool = True
     rebase_tolerance_frac: float = 0.20
+    # Floor-coh underwater retreat (2026-11-30): park/archer @ ≤3.6 coh +
+    # mae≤−0.4R + never-proved → market close. PROP_COH_RETREAT=0 → off.
+    coh_retreat_enabled: bool = True
+    coh_retreat_coh_max: float = 3.60
+    coh_retreat_mae_deep_r: float = -0.40
+    coh_retreat_mfe_weak_max: float = 0.25
+    coh_retreat_age_min_s: float = 600.0
+    # Coh size bump edge gate: park/archer / untagged tradfi need coh≥4.5.
+    # PROP_COH_SIZE_BUMP_EDGE_GATE=0 → legacy bump at sleeve thr (3.5/7.5).
+    coh_size_bump_edge_gate_enabled: bool = True
+    coh_size_bump_edge_min_coh: float = 4.5
+    # Venue-mark trend z (MFP abort sense). HL cascade stays for Propr.
+    # PROP_VENUE_TREND_Z=0 → dark. PROP_VENUE_TREND_ABORT=0 → journal only.
+    venue_trend_z_enabled: bool = True
+    venue_trend_abort_enabled: bool = True
+    venue_trend_window_n: int = 10
+    venue_trend_z_min: float = 2.0
+    venue_trend_z_ref: float = 4.0
+    venue_trend_abort_score: float = 0.75
     # Weak-stop BIRTH floor (2026-11-19): widen-ONLY at place_bracket.
     # Live hold<90s scrapes median birth_stop_pct≈0.35% (=3.9×RT) — fee-
     # tick death band. Crypto 0.75% (=8.3×RT) / tradfi 0.50% (=5.6×RT);
@@ -668,6 +718,10 @@ class PropConfig:
     # sleeve split (Governor 2026-11-07): "crypto" | "tradfi" | "all".
     # xyz:-mapped assets are tradfi; "all" = pre-split bit-for-bit.
     asset_class: str = "all"
+    # Sleeve side gate (2026-11-30 army): "buy" = longs-only (hold 10k),
+    # "sell" = shorts-only (archer), "buy,sell"/empty = both (legacy).
+    # Routes archer shorts onto mfp_free; mfp_stock stops short-churn.
+    allow_sides: str = ""
     # family partition (Governor 2026-11-08 two-turbo split): comma list of
     # theme families this account trades (prop_harness/families.py). Each
     # family lives on exactly ONE turbo account so the per-account family
@@ -889,7 +943,8 @@ class PropConfig:
             live_peak_lock_min_floor_usd=f(
                 "LIVE_PEAK_LOCK_MIN_FLOOR_USD", 20.0),
             live_peak_lock_rungs_r=os.environ.get(
-                "PROP_LIVE_PEAK_LOCK_RUNGS_R", "0.5:0.5,1.0:0.75"),
+                "PROP_LIVE_PEAK_LOCK_RUNGS_R",
+                "0.5:0.5,0.65:0.60,0.85:0.70,1.0:0.80"),
             live_peak_lock_upnl_waiver=b("LIVE_PEAK_LOCK_UPNL_WAIVER", True),
             # MFP default-on: Mid/park tickets must lock; PROP_*=0 kills.
             live_peak_lock_residual_floor=(
@@ -914,6 +969,27 @@ class PropConfig:
             family_opposite_kappa_boost=f("FAMILY_OPP_KAPPA_BOOST", 1.00),
             family_opposite_coh_floor=f("FAMILY_OPP_COH_FLOOR", 2.0),
             family_opposite_upnl_min=f("FAMILY_OPP_UPNL_MIN", 1.0),
+            cluster_weak_harvest_enabled=b("CLUSTER_WEAK_HARVEST", True),
+            cluster_weak_harvest_kappa_min=f(
+                "CLUSTER_WEAK_HARVEST_KAPPA_MIN", 0.70),
+            cluster_weak_harvest_mfe_weak_max=f(
+                "CLUSTER_WEAK_HARVEST_MFE_WEAK_MAX", 0.15),
+            cluster_weak_harvest_age_min_s=f(
+                "CLUSTER_WEAK_HARVEST_AGE_MIN_S", 600.0),
+            cluster_weak_harvest_mae_deep_r=f(
+                "CLUSTER_WEAK_HARVEST_MAE_DEEP_R", -0.40),
+            cluster_weak_harvest_peer_min_mfe_r=f(
+                "CLUSTER_WEAK_HARVEST_PEER_MIN_MFE_R", 0.25),
+            mixed_book_arbiter_enabled=b("MIXED_BOOK_ARBITER", True),
+            mixed_book_kappa_min=f("MIXED_BOOK_KAPPA_MIN", 0.50),
+            mixed_book_delta_min=f("MIXED_BOOK_DELTA_MIN", 0.15),
+            mixed_book_d_floor=f("MIXED_BOOK_D_FLOOR", 0.20),
+            mixed_book_age_min_s=f("MIXED_BOOK_AGE_MIN_S", 300.0),
+            mixed_book_admission_freeze_enabled=b(
+                "MIXED_BOOK_ADMISSION_FREEZE", True),
+            mixed_book_learn_enabled=b("MIXED_BOOK_LEARN", True),
+            mixed_book_learn_min_n=i("MIXED_BOOK_LEARN_MIN_N", 8),
+            mixed_book_learn_k=f("MIXED_BOOK_LEARN_K", 20.0),
             cost_risk_max_frac=f("COST_RISK_MAX_FRAC", 0.10),
             crypto_comove_enabled=b("CRYPTO_COMOVE_GATE", True),
             crypto_comove_min_legs=i("CRYPTO_COMOVE_MIN_LEGS", 1),
@@ -973,8 +1049,26 @@ class PropConfig:
             time_stop_min_hold_s=f("TIME_STOP_MIN_HOLD_S", 1800.0),
             time_stop_giveup_s=f("TIME_STOP_GIVEUP_S", 14400.0),
             time_stop_mfe_floor_r=f("TIME_STOP_MFE_FLOOR_R", 0.25),
+            time_stop_park_mfe_floor_r=f(
+                "TIME_STOP_PARK_MFE_FLOOR_R", 0.50),
             rebase_downsize_enabled=b("REBASE_DOWNSIZE_ENABLED", True),
+            rebase_stop_refloor_enabled=b("REBASE_STOP_REFLOOR", True),
             rebase_tolerance_frac=f("REBASE_TOLERANCE_FRAC", 0.20),
+            coh_retreat_enabled=b("COH_RETREAT", True),
+            coh_retreat_coh_max=f("COH_RETREAT_COH_MAX", 3.60),
+            coh_retreat_mae_deep_r=f("COH_RETREAT_MAE_DEEP_R", -0.40),
+            coh_retreat_mfe_weak_max=f("COH_RETREAT_MFE_WEAK_MAX", 0.25),
+            coh_retreat_age_min_s=f("COH_RETREAT_AGE_MIN_S", 600.0),
+            coh_size_bump_edge_gate_enabled=b(
+                "COH_SIZE_BUMP_EDGE_GATE", True),
+            coh_size_bump_edge_min_coh=f(
+                "COH_SIZE_BUMP_EDGE_MIN_COH", 4.5),
+            venue_trend_z_enabled=b("VENUE_TREND_Z", True),
+            venue_trend_abort_enabled=b("VENUE_TREND_ABORT", True),
+            venue_trend_window_n=int(f("VENUE_TREND_WINDOW_N", 10)),
+            venue_trend_z_min=f("VENUE_TREND_Z_MIN", 2.0),
+            venue_trend_z_ref=f("VENUE_TREND_Z_REF", 4.0),
+            venue_trend_abort_score=f("VENUE_TREND_ABORT_SCORE", 0.75),
             stop_floor_enabled=b("STOP_FLOOR", True),
             stop_floor_pct_crypto=f("STOP_FLOOR_PCT_CRYPTO", 0.75),
             stop_floor_pct_tradfi=f("STOP_FLOOR_PCT_TRADFI", 0.50),
@@ -1077,6 +1171,7 @@ class PropConfig:
             tradfi_signal_ttl_s=f("TRADFI_SIGNAL_TTL_S", 3600.0),
             tap_boot_replay=b("TAP_BOOT_REPLAY", True),
             asset_class=os.environ.get("PROP_ASSET_CLASS", "all"),
+            allow_sides=os.environ.get("PROP_ALLOW_SIDES", ""),
             families=os.environ.get("PROP_FAMILIES", ""),
             crypto_deny_enabled=b("CRYPTO_DENY", True),
             crypto_deny_symbols=os.environ.get("PROP_CRYPTO_DENY_SYMBOLS", ""),

@@ -14,6 +14,7 @@ from __future__ import annotations
 import fcntl
 import sys
 import time
+from collections import deque
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -32,6 +33,11 @@ from .brains import loss_stats as ls
 from .brains import post_loss_cooloff as plc
 from .brains import reentry_latch as rl
 from .brains import time_stop as ts_mod
+from .brains import cluster_weak_harvest as cwh
+from .brains import coh_retreat as cr
+from .brains import venue_trend_z as vtz
+from .brains import mixed_book_arbiter as mba
+from .brains import mixed_book_learn as mbl
 from .brains import offense_state as ofs
 from .brains.budget import BudgetBrain
 from .brains.drawdown import DrawdownBrain
@@ -45,6 +51,7 @@ from .brains import hl_cascade as hlc
 from .io.propr_client import ProprAPIError, ProprClient, ProprUnknownState
 from .io.signal_tap import (DEFAULT_REMOTE_OUTBOX, SignalTap,
                             fetch_local, fetch_ssh,
+                            parse_allow_sides,
                             parse_crypto_deny_symbols)
 
 
@@ -261,7 +268,11 @@ class Harness:
                               # WS-A tap holes (a)/(b): deferred seen +
                               # TTL-aware prune; kills -> legacy inside tap.
                               seen_confirm_enabled=config.tap_seen_confirm_enabled,
-                              ttl_prune_enabled=config.tap_ttl_prune_enabled)
+                              ttl_prune_enabled=config.tap_ttl_prune_enabled,
+                              # Army: longs-only hold seat / shorts on archer.
+                              allow_sides=parse_allow_sides(
+                                  getattr(self.config, "allow_sides", "")
+                                  or ""))
                     if config.outbox_enabled else None)
         self.hl_marks = (HLMarkPlane(stale_s=config.hl_marks_stale_s)
                          if config.hl_marks_enabled else None)
@@ -282,6 +293,11 @@ class Harness:
         self._hl_abort_ts: dict[str, float] = {}
         self._hl_err_ts = 0.0
         self._hl_live_logged = False
+        # Venue-mark windowed z (MFP abort sense). Cap ≈ 3× window so
+        # trend_z has sample room; oldest dropped. Fail-OPEN when thin.
+        self._venue_mark_hist: dict[str, deque] = {}
+        self._venue_trend_abort_ts: dict[str, float] = {}
+        self._mba_hold_ts: dict[str, float] = {}
         self._next: dict[str, float] = {}
         self._boot_replay_event: dict | None = None
         # Tradfi owner hot-cursor (Graph 7): rewind once at construct so the
@@ -692,10 +708,12 @@ class Harness:
                     # vs the last issued floor gates the single venue call.
                     if self.executor.flush_stop_arbiter(bracket, pos):
                         changed = True
-                # HL3 would-abort register (bake evidence; zero actuation):
-                # an open position riding INTO a hot opposing cascade gets
-                # one journal row per asset+dir episode (300s throttle).
-                if self.hl_plane is not None:
+                # HL3 would-abort register — Propr crypto ONLY. MFP keeps
+                # HL cascade dark (OI plane never scores xyz:); venue-mark
+                # trend z owns abort/retreat sense there (below).
+                _venue = str(getattr(self.config, "venue", "propr")
+                             or "propr").lower()
+                if self.hl_plane is not None and _venue != "mfp":
                     _hlab = hlc.abort_check(
                         hlc.asset_lookup(self._hl_cascade_scores(),
                                          bracket.get("asset")),
@@ -717,11 +735,267 @@ class Harness:
                                 "mfe_peak_r": bracket.get("mfe_peak_r"),
                                 "risk_usd": bracket.get("risk_usd"),
                                 **_hlab})
+                # Venue-mark windowed trend z (MFP abort/retreat sense).
+                # Kill PROP_VENUE_TREND_Z=0 → dark. PROP_VENUE_TREND_ABORT=0
+                # → journal would-abort only (HL1 bake idiom).
+                if bool(getattr(
+                        self.config, "venue_trend_z_enabled", True)):
+                    try:
+                        _vmark = None
+                        if self.hl_marks is not None:
+                            _vmark = self.hl_marks.mark(bracket["asset"])
+                        if _vmark is None and isinstance(pos, dict):
+                            _vmark = self._venue_mark_from_pos(pos)
+                        if _vmark is not None:
+                            self._push_venue_mark(
+                                bracket["asset"], _vmark)
+                        _vrow = self._venue_trend_row(bracket["asset"])
+                        _vab = vtz.abort_check(
+                            _vrow, bracket.get("side"),
+                            threshold=float(getattr(
+                                self.config, "venue_trend_abort_score",
+                                0.75) or 0.75))
+                    except Exception:
+                        _vab = None
+                    if _vab is not None:
+                        _vab_key = (
+                            f"{bracket.get('asset')}:{_vab['dir']}")
+                        _vab_now = time.time()
+                        if (_vab_now - self._venue_trend_abort_ts.get(
+                                _vab_key, 0.0) >= 300.0):
+                            self._venue_trend_abort_ts[_vab_key] = _vab_now
+                            append_event(self.journal, {
+                                "type": "venue_trend_would_abort",
+                                "semantic_id": bracket.get(
+                                    "semantic_id"),
+                                "asset": bracket.get("asset"),
+                                "side": bracket.get("side"),
+                                "mfe_peak_r": bracket.get("mfe_peak_r"),
+                                "risk_usd": bracket.get("risk_usd"),
+                                **_vab})
+                        if bool(getattr(
+                                self.config,
+                                "venue_trend_abort_enabled", True)):
+                            try:
+                                self.client.close_position(
+                                    bracket["asset"])
+                                append_event(self.journal, {
+                                    "type": "venue_trend_aborted",
+                                    "semantic_id": bracket.get(
+                                        "semantic_id"),
+                                    **_vab})
+                                continue
+                            except Exception as _vab_exc:
+                                append_event(self.journal, {
+                                    "type": "venue_trend_abort_error",
+                                    "semantic_id": bracket.get(
+                                        "semantic_id"),
+                                    "error": str(_vab_exc)})
+                # Floor-coh underwater retreat (2026-11-30): park/archer
+                # or coh≤3.6 + mae≤−0.4R + never-proved → market close
+                # before the 4h time-stop. Kill PROP_COH_RETREAT=0.
+                if bool(getattr(
+                        self.config, "coh_retreat_enabled", True)):
+                    try:
+                        _crv = cr.coh_retreat_verdict(
+                            True, bracket, now=time.time(),
+                            coh_max=float(getattr(
+                                self.config, "coh_retreat_coh_max", 3.60)
+                                or 3.60),
+                            mae_deep_r=float(getattr(
+                                self.config, "coh_retreat_mae_deep_r",
+                                -0.40) or -0.40),
+                            mfe_weak_max=float(getattr(
+                                self.config, "coh_retreat_mfe_weak_max",
+                                0.25) or 0.25),
+                            age_min_s=float(getattr(
+                                self.config, "coh_retreat_age_min_s",
+                                600.0) or 600.0))
+                    except Exception:
+                        _crv = None
+                    if _crv is not None:
+                        try:
+                            self.client.close_position(bracket["asset"])
+                            append_event(self.journal, {
+                                "type": "coh_retreat_harvested",
+                                "semantic_id": bracket.get("semantic_id"),
+                                **_crv})
+                            continue
+                        except Exception as _cr_exc:
+                            append_event(self.journal, {
+                                "type": "coh_retreat_error",
+                                "semantic_id": bracket.get("semantic_id"),
+                                "error": str(_cr_exc)})
+                # Mixed-book arbiter (2026-11-30): κ-high family both
+                # sides → harvest/tighten WEAK army by dominance score.
+                # Account rung modulates Δ/κ; learn artifact may retune
+                # priors (n≥min_n). Kill PROP_MIXED_BOOK_ARBITER=0 → off.
+                if bool(getattr(
+                        self.config, "mixed_book_arbiter_enabled", True)):
+                    try:
+                        _open_legs = [
+                            b for b in reg.get("brackets", [])
+                            if b.get("status") == "open"]
+                        _mba_lp = mbl.resolve_params(
+                            read_json(
+                                self.config.state_root
+                                / "mixed_book_learn.json", None),
+                            enabled=bool(getattr(
+                                self.config, "mixed_book_learn_enabled",
+                                True)),
+                            min_n=int(getattr(
+                                self.config, "mixed_book_learn_min_n", 8)
+                                or 8),
+                            k=float(getattr(
+                                self.config, "mixed_book_learn_k", 20.0)
+                                or 20.0),
+                            priors={
+                                "kappa_min": float(getattr(
+                                    self.config, "mixed_book_kappa_min",
+                                    0.50) or 0.50),
+                                "delta_min": float(getattr(
+                                    self.config, "mixed_book_delta_min",
+                                    0.15) or 0.15),
+                                "d_floor": float(getattr(
+                                    self.config, "mixed_book_d_floor",
+                                    0.20) or 0.20),
+                                "age_min_s": float(getattr(
+                                    self.config, "mixed_book_age_min_s",
+                                    300.0) or 300.0),
+                                "w_coh": mba.W_COH,
+                                "w_mfe": mba.W_MFE,
+                                "w_rung": mba.W_RUNG,
+                                "w_age": mba.W_AGE,
+                                "w_mae": mba.W_MAE,
+                            })
+                        _arung = None
+                        try:
+                            _arung = (ofs.normalize_state(
+                                self._offense_state_now()) or {}).get(
+                                "rung_id")
+                        except Exception:
+                            _arung = None
+                        _mba_vs = mba.mixed_book_verdict(
+                            True, _open_legs, now=time.time(),
+                            kappa_min=float(_mba_lp["kappa_min"]),
+                            delta_min=float(_mba_lp["delta_min"]),
+                            d_floor=float(_mba_lp["d_floor"]),
+                            age_min_s=float(_mba_lp["age_min_s"]),
+                            account_rung=_arung,
+                            w_coh=float(_mba_lp["w_coh"]),
+                            w_mfe=float(_mba_lp["w_mfe"]),
+                            w_rung=float(_mba_lp["w_rung"]),
+                            w_age=float(_mba_lp["w_age"]),
+                            w_mae=float(_mba_lp["w_mae"]))
+                    except Exception:
+                        _mba_vs = []
+                    _sid = bracket.get("semantic_id")
+                    _mba_closed = False
+                    for _mv in (_mba_vs or []):
+                        if _sid not in (_mv.get("weak_legs") or []):
+                            continue
+                        _v = _mv.get("verdict")
+                        if _v == mba.HARVEST_WEAK:
+                            try:
+                                self.client.close_position(
+                                    bracket["asset"])
+                                append_event(self.journal, {
+                                    "type": "mixed_book_harvested",
+                                    "semantic_id": _sid,
+                                    **_mv})
+                                _mba_closed = True
+                                break
+                            except Exception as _mba_exc:
+                                append_event(self.journal, {
+                                    "type": "mixed_book_harvest_error",
+                                    "semantic_id": _sid,
+                                    "error": str(_mba_exc)})
+                        elif _v == mba.TIGHTEN_WEAK:
+                            # Prefer BE lock on weak army; fail-OPEN keep.
+                            try:
+                                if (isinstance(pos, dict)
+                                        and self.executor.arm_breakeven(
+                                            bracket, pos)):
+                                    changed = True
+                                    append_event(self.journal, {
+                                        "type": "mixed_book_tightened",
+                                        "semantic_id": _sid,
+                                        **_mv})
+                                else:
+                                    append_event(self.journal, {
+                                        "type": "mixed_book_tighten_would",
+                                        "semantic_id": _sid,
+                                        **_mv})
+                            except Exception as _mba_t_exc:
+                                append_event(self.journal, {
+                                    "type": "mixed_book_tighten_error",
+                                    "semantic_id": _sid,
+                                    "error": str(_mba_t_exc)})
+                        elif _v == mba.HOLD:
+                            _hk = str(_mv.get("family") or "")
+                            _hn = time.time()
+                            if (_hn - self._mba_hold_ts.get(_hk, 0.0)
+                                    >= 300.0):
+                                self._mba_hold_ts[_hk] = _hn
+                                append_event(self.journal, {
+                                    "type": "mixed_book_hold",
+                                    "semantic_id": _sid,
+                                    **_mv})
+                    if _mba_closed:
+                        continue
+                # Cluster weak harvest (M3, 2026-11-30): MIXED family with
+                # high κ + weak leg vs proven peer → market-close weak only
+                # (AMD-class). Strong leg untouched. Fail-OPEN on fault.
+                # Kill PROP_CLUSTER_WEAK_HARVEST=0 → legacy.
+                if bool(getattr(
+                        self.config, "cluster_weak_harvest_enabled", True)):
+                    try:
+                        _open_legs = [
+                            b for b in reg.get("brackets", [])
+                            if b.get("status") == "open"]
+                        _cwh = cwh.weak_harvest_verdict(
+                            True, bracket, _open_legs,
+                            now=time.time(),
+                            kappa_min=float(getattr(
+                                self.config,
+                                "cluster_weak_harvest_kappa_min", 0.70)
+                                or 0.70),
+                            mfe_weak_max=float(getattr(
+                                self.config,
+                                "cluster_weak_harvest_mfe_weak_max", 0.15)
+                                or 0.15),
+                            age_min_s=float(getattr(
+                                self.config,
+                                "cluster_weak_harvest_age_min_s", 600.0)
+                                or 600.0),
+                            mae_deep_r=float(getattr(
+                                self.config,
+                                "cluster_weak_harvest_mae_deep_r", -0.40)
+                                or -0.40),
+                            peer_min_mfe_r=float(getattr(
+                                self.config,
+                                "cluster_weak_harvest_peer_min_mfe_r", 0.25)
+                                or 0.25))
+                    except Exception:
+                        _cwh = None
+                    if _cwh is not None:
+                        try:
+                            self.client.close_position(bracket["asset"])
+                            append_event(self.journal, {
+                                "type": "cluster_weak_harvested",
+                                "semantic_id": bracket.get("semantic_id"),
+                                **_cwh})
+                        except Exception as _cwh_exc:
+                            append_event(self.journal, {
+                                "type": "cluster_weak_harvest_error",
+                                "semantic_id": bracket.get("semantic_id"),
+                                "error": str(_cwh_exc)})
                 # Time-stop (E3-W3, 2026-11-19): a bracket older than
                 # giveup_s that never reached mfe_floor_r is a dead hold
                 # (TRX 7h50m at 0.099R) — close at market; the absence
                 # path does the close accounting next tick. Winners and
                 # young brackets exempt; any fault → keep (fail-OPEN).
+                # Park/archer use stricter park_mfe_floor_r (0.50 default).
                 # Kill PROP_TIME_STOP=0 → legacy (no time-stop at all).
                 if bool(getattr(self.config, "time_stop_enabled", True)):
                     try:
@@ -735,7 +1009,10 @@ class Harness:
                                 or 14400.0),
                             mfe_floor_r=float(getattr(
                                 self.config, "time_stop_mfe_floor_r", 0.25)
-                                or 0.25))
+                                or 0.25),
+                            park_mfe_floor_r=float(getattr(
+                                self.config, "time_stop_park_mfe_floor_r",
+                                0.50) or 0.50))
                     except Exception:
                         _tsv = None
                     if _tsv is not None:
@@ -1665,7 +1942,14 @@ class Harness:
                     remaining=self.budget.remaining,
                     headroom=self.drawdown.headroom,
                     hard_zero=self.config.hard_zero_headroom_usd,
-                    r_max=self.config.eval_trend_budget_usd)
+                    r_max=self.config.eval_trend_budget_usd,
+                    formation_unit=(_fm_tag or {}).get("unit"),
+                    edge_gate_enabled=bool(getattr(
+                        self.config, "coh_size_bump_edge_gate_enabled",
+                        True)),
+                    edge_min_coh=float(getattr(
+                        self.config, "coh_size_bump_edge_min_coh", 4.5)
+                        or 4.5))
                 if _bump_mult > 1.0 and risk > _pre_bump:
                     append_event(self.journal, {
                         "type": "coherence_size_bumped",
@@ -1676,6 +1960,7 @@ class Harness:
                         "risk_pre": _pre_bump,
                         "risk_usd": risk,
                         "bump_mult": _bump_mult,
+                        "formation_unit": (_fm_tag or {}).get("unit"),
                         "sleeve": ("tradfi" if str(
                             sig.get("asset") or "").startswith("xyz:")
                             else "crypto"),
@@ -1972,16 +2257,28 @@ class Harness:
                            "atr", "atr_abs", "atr_pct")
                           if sig.get(k) is not None} or None))
         _bc = sig.get("block_class") or "aria_exec"
-        # HL1 would-veto register (bake evidence for HL2): stamped on the
-        # place event whenever a hot cascade opposes the admitted side.
-        # Register-only — HL2 actuation waits for the 48h bake.
+        # HL1 would-veto register — Propr crypto only (MFP uses venue z).
         _hl_wv = None
-        if self.hl_plane is not None:
+        _vt_wv = None
+        _venue_place = str(getattr(self.config, "venue", "propr")
+                           or "propr").lower()
+        if self.hl_plane is not None and _venue_place != "mfp":
             _hl_wv = hlc.veto_check(
                 hlc.asset_lookup(self._hl_cascade_scores(), sig["asset"]),
                 sig["side"],
                 threshold=float(getattr(
                     self.config, "hl_cascade_veto_score", 0.75) or 0.75))
+        elif (bool(getattr(self.config, "venue_trend_z_enabled", True))
+              and _venue_place == "mfp"):
+            try:
+                _vt_wv = vtz.veto_check(
+                    self._venue_trend_row(sig["asset"]),
+                    sig["side"],
+                    threshold=float(getattr(
+                        self.config, "venue_trend_abort_score", 0.75)
+                        or 0.75))
+            except Exception:
+                _vt_wv = None
         append_event(self.journal, {
             "type": "tap_signal", "id": sig["id"], "asset": sig["asset"],
             "side": sig["side"], "risk_usd": risk, "coherence": sig["coherence"],
@@ -1990,6 +2287,7 @@ class Harness:
             "rung_id": _rung["rung_id"], "size_mult": _rung["size_mult"],
             "would_rung": _rung["would_rung"],
             **({"hl_would_veto": _hl_wv} if _hl_wv else {}),
+            **({"venue_trend_would_veto": _vt_wv} if _vt_wv else {}),
             **_fm_fields,
             "ok": res.ok, "reason": res.reason})
         # §7 census — surplus route journaled before KingdomView (v1).
@@ -2069,7 +2367,11 @@ class Harness:
     def _hl_cascade_refresh(self) -> None:
         """Recompute cascade scores from the plane's mark/OI histories.
 
-        Pure read of in-memory deques; fail-OPEN keeps the last cache."""
+        Pure read of in-memory deques; fail-OPEN keeps the last cache.
+        MFP seats skip — OI cascade stays Propr-crypto only."""
+        if str(getattr(self.config, "venue", "propr") or "propr").lower() == "mfp":
+            self._hl_scores = {}
+            return
         try:
             cfg = self.config
             out: dict[str, dict] = {}
@@ -2093,6 +2395,71 @@ class Harness:
 
     def _hl_cascade_scores(self) -> dict[str, dict]:
         return self._hl_scores or {}
+
+    @staticmethod
+    def _venue_mark_from_pos(pos: dict | None) -> float | None:
+        """Best-effort venue mark from a position row. Fail-OPEN → None."""
+        if not isinstance(pos, dict):
+            return None
+        for key in ("markPrice", "mark", "currentPrice", "lastPrice",
+                    "midPrice", "indexPrice"):
+            raw = pos.get(key)
+            if raw is None or raw == "":
+                continue
+            try:
+                v = float(raw)
+            except (TypeError, ValueError):
+                continue
+            if v == v and v > 0:
+                return v
+        return None
+
+    def _push_venue_mark(self, asset: str, mark: float,
+                         now: float | None = None) -> None:
+        """Append (ts, mark) for trend_z. Cap keeps ~3× window samples."""
+        if not asset or mark is None:
+            return
+        try:
+            m = float(mark)
+        except (TypeError, ValueError):
+            return
+        if not (m == m and m > 0):
+            return
+        ts = time.time() if now is None else float(now)
+        w = int(getattr(self.config, "venue_trend_window_n", 10) or 10)
+        cap = max(32, 3 * max(1, w) + 4)
+        hist = self._venue_mark_hist.get(asset)
+        if hist is None:
+            hist = deque(maxlen=cap)
+            self._venue_mark_hist[asset] = hist
+        elif hist.maxlen != cap:
+            hist = deque(hist, maxlen=cap)
+            self._venue_mark_hist[asset] = hist
+        # Skip exact duplicate prints (same mark, <1s) — avoid flat σ.
+        if hist:
+            last_ts, last_m = hist[-1]
+            if abs(m - last_m) < 1e-12 and (ts - last_ts) < 1.0:
+                return
+        hist.append((ts, m))
+
+    def _venue_trend_row(self, asset: str) -> dict | None:
+        """Trend-z row for asset, or None when hist thin / kill / fault."""
+        if not bool(getattr(self.config, "venue_trend_z_enabled", True)):
+            return None
+        hist = self._venue_mark_hist.get(asset)
+        if not hist:
+            return None
+        try:
+            return vtz.trend_z(
+                list(hist),
+                window_n=int(getattr(
+                    self.config, "venue_trend_window_n", 10) or 10),
+                z_min=float(getattr(
+                    self.config, "venue_trend_z_min", 2.0) or 2.0),
+                z_ref=float(getattr(
+                    self.config, "venue_trend_z_ref", 4.0) or 4.0))
+        except Exception:
+            return None
 
     def heartbeat(self) -> None:
         _now = time.time()

@@ -796,6 +796,24 @@ class ProprExecutor:
         if opp_reason:
             return self._reject(sid, opp_reason, **{
                 k: v for k, v in opp_detail.items() if k != "event"})
+        # Mixed-book admission freeze (2026-11-30): refuse adds that
+        # deepen a κ-high β-cancel family. Kill via arbiter OFF or
+        # PROP_MIXED_BOOK_ADMISSION_FREEZE=0.
+        if (bool(getattr(self.config, "mixed_book_arbiter_enabled", True))
+                and bool(getattr(
+                    self.config, "mixed_book_admission_freeze_enabled",
+                    True))):
+            from .brains import mixed_book_arbiter as mba
+            _freeze = mba.admission_freeze_verdict(
+                True, asset, side, open_now,
+                kappa_min=float(getattr(
+                    self.config, "mixed_book_kappa_min", 0.50) or 0.50))
+            if _freeze:
+                append_event(self.journal, {
+                    "type": "mixed_book_add_freeze",
+                    "semantic_id": sid, "asset": asset, "side": side,
+                    "reason": _freeze})
+                return self._reject(sid, _freeze)
         # Crypto co-move: refuse opposite-signed adds vs dominant book β
         # (net signed risk / majority). Alts ride the same factor as
         # majors — BTC/ETH/SOL-only would miss AVAX/SOL/… hedges.
@@ -1389,6 +1407,72 @@ class ProprExecutor:
             "venue_entry": position.get("entryPrice"),
         })
         sid = bracket.get("semantic_id")
+        # NVDA MFP 2026-11-30: adverse fill walked into birth stop
+        # (tradfi 0.50% floor → 0.24% effective) → −$15 in 50s. Widen-only
+        # re-floor against the NEW entry before risk re-commit.
+        if bool(getattr(self.config, "rebase_stop_refloor_enabled", True)):
+            try:
+                _en = float(bracket.get("entry_ref") or 0.0)
+                _old_stop = float(bracket.get("current_stop")
+                                  or bracket.get("stop_price") or 0.0)
+                _side = str(bracket.get("side") or "")
+                _ac = str(getattr(self.config, "asset_class", "all") or "all")
+                if _en > 0 and _old_stop > 0 and _side in ("buy", "sell"):
+                    _new_stop, _floored, _sf = sf.stop_floor_verdict(
+                        _old_stop, _en, _side,
+                        mark=_en,
+                        asset_class=_ac,
+                        atr_mult=float(getattr(
+                            self.config, "stop_floor_atr_mult", 1.0) or 1.0),
+                        crypto_pct=float(getattr(
+                            self.config, "stop_floor_pct_crypto", 0.75)
+                            or 0.75),
+                        tradfi_pct=float(getattr(
+                            self.config, "stop_floor_pct_tradfi", 0.50)
+                            or 0.50),
+                    )
+                    if _floored and _new_stop is not None:
+                        _prev_stop = bracket.get("current_stop") or bracket.get(
+                            "stop_price")
+                        bracket["stop_price"] = str(_new_stop)
+                        bracket["current_stop"] = str(_new_stop)
+                        append_event(self.journal, {
+                            "type": "rebase_stop_refloored",
+                            "semantic_id": sid,
+                            "asset": bracket.get("asset"),
+                            "side": _side,
+                            "entry": _en,
+                            "previous_stop": _prev_stop,
+                            "new_stop": str(_new_stop),
+                            "old_dist": round(abs(_en - _old_stop), 6),
+                            "new_dist": round(abs(_en - float(_new_stop)), 6),
+                            "floor_pct": _sf.get("floor_pct"),
+                        })
+                        # Push venue stop now — waiting for management tick
+                        # leaves the death-band stop live.
+                        try:
+                            _vq = Decimal(str(
+                                position.get("quantity")
+                                or bracket.get("quantity") or "0"))
+                            _pid = str(position.get("positionId") or "")
+                            if _vq > 0:
+                                self._stop_resize(
+                                    bracket, _vq, _pid, str(_new_stop),
+                                    stage="rebase_refloor")
+                        except Exception as _exc:
+                            append_event(self.journal, {
+                                "type": "rebase_stop_refloor_resize_failed",
+                                "semantic_id": sid,
+                                "asset": bracket.get("asset"),
+                                "error": str(_exc)[:160],
+                            })
+            except Exception as _exc:
+                append_event(self.journal, {
+                    "type": "rebase_stop_refloor_error",
+                    "semantic_id": sid,
+                    "asset": bracket.get("asset"),
+                    "error": str(_exc)[:160],
+                })
         try:
             qty = float(bracket.get("quantity") or 0.0)
             new_entry = float(bracket.get("entry_ref") or 0.0)
@@ -1717,6 +1801,32 @@ class ProprExecutor:
         if self.config.profile != "evaluation":
             return BracketResult(ok=False, semantic_id=sid,
                                  reason="reload is eval-profile only")
+        # Mixed-book add freeze on reload (2026-11-30): HOLD/TIGHTEN
+        # doctrine forbids re-spending into a κ-high β-cancel family.
+        # Same chokepoint as place_bracket. Kill PROP_MIXED_BOOK_ARBITER=0
+        # or PROP_MIXED_BOOK_ADMISSION_FREEZE=0.
+        if (bool(getattr(self.config, "mixed_book_arbiter_enabled", True))
+                and bool(getattr(
+                    self.config, "mixed_book_admission_freeze_enabled",
+                    True))):
+            from .brains import mixed_book_arbiter as mba
+            _freeze = mba.admission_freeze_verdict(
+                True,
+                str(bracket.get("asset") or ""),
+                str(bracket.get("side") or ""),
+                self.open_brackets(),
+                kappa_min=float(getattr(
+                    self.config, "mixed_book_kappa_min", 0.50) or 0.50))
+            if _freeze:
+                append_event(self.journal, {
+                    "type": "mixed_book_add_freeze",
+                    "semantic_id": bracket.get("semantic_id"),
+                    "asset": bracket.get("asset"),
+                    "side": bracket.get("side"),
+                    "reason": _freeze,
+                    "site": "reload"})
+                return BracketResult(ok=False, semantic_id=sid,
+                                     reason=_freeze)
         # BTC 30→15 doctrine: once MFE floor armed, prefer bank + stand
         # down re-add while price attacks the floor (not martingale).
         if ep.mfe_floor_standdown_reload(

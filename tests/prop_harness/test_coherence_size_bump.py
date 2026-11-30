@@ -32,16 +32,16 @@ class TestCohSizeBumpMult:
         assert ep.coherence_size_bump_mult("na", "xyz:GOLD") == 1.0
 
     def test_tradfi_threshold_and_mult(self):
-        # below thr → 1.0; at/above → 1.40
+        # Legacy sleeve thr (edge gate OFF). below thr → 1.0; at/above → 1.40
         assert ep.coherence_size_bump_mult(
             3.49, "xyz:GOLD", tradfi_threshold=3.5,
-            tradfi_mult=1.40) == 1.0
+            tradfi_mult=1.40, edge_gate_enabled=False) == 1.0
         assert ep.coherence_size_bump_mult(
             3.5, "xyz:GOLD", tradfi_threshold=3.5,
-            tradfi_mult=1.40) == pytest.approx(1.40)
+            tradfi_mult=1.40, edge_gate_enabled=False) == pytest.approx(1.40)
         assert ep.coherence_size_bump_mult(
             4.65, "xyz:GOLD", tradfi_threshold=3.5,
-            tradfi_mult=1.40) == pytest.approx(1.40)
+            tradfi_mult=1.40, edge_gate_enabled=False) == pytest.approx(1.40)
 
     def test_crypto_threshold_and_mult(self):
         assert ep.coherence_size_bump_mult(
@@ -55,11 +55,11 @@ class TestCohSizeBumpMult:
             crypto_mult=1.25) == pytest.approx(1.25)
 
     def test_sleeve_split_ignores_other_thr(self):
-        # stocks at crypto thr still use tradfi thr
+        # stocks at crypto thr still use tradfi thr (giant / edge≥4.5)
         assert ep.coherence_size_bump_mult(
             7.0, "xyz:SP500", tradfi_threshold=3.5,
             tradfi_mult=1.40, crypto_threshold=7.5,
-            crypto_mult=1.25) == pytest.approx(1.40)
+            crypto_mult=1.25, formation_unit="giant") == pytest.approx(1.40)
         # crypto below 7.5 stays 1.0 even if ≥ stocks thr
         assert ep.coherence_size_bump_mult(
             4.0, "SOL", tradfi_threshold=3.5,
@@ -68,9 +68,39 @@ class TestCohSizeBumpMult:
 
     def test_mult_hard_capped_at_1_5(self):
         assert ep.coherence_size_bump_mult(
-            9.0, "xyz:GOLD", tradfi_mult=2.0) == pytest.approx(1.50)
+            9.0, "xyz:GOLD", tradfi_mult=2.0,
+            formation_unit="giant") == pytest.approx(1.50)
         assert ep.coherence_size_bump_mult(
             9.0, "BTC", crypto_mult=3.0) == pytest.approx(1.50)
+
+    def test_edge_gate_blocks_park_floor_coh(self):
+        # park/archer @ 3.5 was size fuel on the −$364 loser book
+        assert ep.coherence_size_bump_mult(
+            3.5, "xyz:NVDA", tradfi_threshold=3.5, tradfi_mult=1.40,
+            formation_unit="park") == 1.0
+        assert ep.coherence_size_bump_mult(
+            3.5, "xyz:SPCX", tradfi_threshold=3.5, tradfi_mult=1.40,
+            formation_unit="archer") == 1.0
+        assert ep.coherence_size_bump_mult(
+            3.5, "xyz:GOLD", tradfi_threshold=3.5, tradfi_mult=1.40,
+            formation_unit=None) == 1.0  # untagged tradfi
+
+    def test_edge_gate_allows_giant_or_high_coh(self):
+        assert ep.coherence_size_bump_mult(
+            3.5, "xyz:GOLD", tradfi_threshold=3.5, tradfi_mult=1.40,
+            formation_unit="giant") == pytest.approx(1.40)
+        assert ep.coherence_size_bump_mult(
+            4.5, "xyz:NVDA", tradfi_threshold=3.5, tradfi_mult=1.40,
+            formation_unit="park") == pytest.approx(1.40)
+        assert ep.coherence_size_bump_mult(
+            4.5, "xyz:SPCX", tradfi_threshold=3.5, tradfi_mult=1.40,
+            formation_unit="archer") == pytest.approx(1.40)
+
+    def test_edge_gate_kill_restores_legacy(self):
+        assert ep.coherence_size_bump_mult(
+            3.5, "xyz:GOLD", tradfi_threshold=3.5, tradfi_mult=1.40,
+            formation_unit="park",
+            edge_gate_enabled=False) == pytest.approx(1.40)
 
 
 class TestApplyCohSizeBump:
@@ -78,9 +108,18 @@ class TestApplyCohSizeBump:
         out, mult = ep.apply_coherence_size_bump(
             7.0, 3.5, asset="xyz:GOLD",
             tradfi_threshold=3.5, tradfi_mult=1.40,
-            remaining=40.0, headroom=200.0, hard_zero=30.0, r_max=100.0)
+            remaining=40.0, headroom=200.0, hard_zero=30.0, r_max=100.0,
+            formation_unit="giant")
         assert mult == pytest.approx(1.40)
         assert out == pytest.approx(9.8)
+
+    def test_park_floor_not_bumped(self):
+        out, mult = ep.apply_coherence_size_bump(
+            7.0, 3.5, asset="xyz:NVDA",
+            tradfi_threshold=3.5, tradfi_mult=1.40,
+            remaining=40.0, headroom=200.0, hard_zero=30.0, r_max=100.0,
+            formation_unit="park")
+        assert (out, mult) == (7.0, 1.0)
 
     def test_crypto_big_bet_bumped_then_day_clamp(self):
         # 28 * 1.25 = 35; remaining 40 allows it
@@ -143,6 +182,8 @@ class TestCohSizeBumpConfig:
         assert c.coh_size_bump_tradfi_mult == 1.40
         assert c.coh_size_bump_crypto_threshold == 7.5
         assert c.coh_size_bump_crypto_mult == 1.25
+        assert c.coh_size_bump_edge_gate_enabled is True
+        assert c.coh_size_bump_edge_min_coh == 4.5
 
     def test_env_kill(self, monkeypatch):
         monkeypatch.setenv("PROP_ENABLED", "0")
@@ -156,8 +197,12 @@ class TestCohSizeBumpConfig:
         monkeypatch.setenv("PROP_COH_SIZE_BUMP_TRADFI_MULT", "1.5")
         monkeypatch.setenv("PROP_COH_SIZE_BUMP_CRYPTO_THR", "8.0")
         monkeypatch.setenv("PROP_COH_SIZE_BUMP_CRYPTO_MULT", "1.3")
+        monkeypatch.setenv("PROP_COH_SIZE_BUMP_EDGE_GATE", "0")
+        monkeypatch.setenv("PROP_COH_SIZE_BUMP_EDGE_MIN_COH", "5.0")
         c = PropConfig.from_env()
         assert c.coh_size_bump_tradfi_threshold == 4.0
         assert c.coh_size_bump_tradfi_mult == 1.5
         assert c.coh_size_bump_crypto_threshold == 8.0
         assert c.coh_size_bump_crypto_mult == 1.3
+        assert c.coh_size_bump_edge_gate_enabled is False
+        assert c.coh_size_bump_edge_min_coh == 5.0
