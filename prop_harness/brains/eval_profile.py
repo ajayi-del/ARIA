@@ -321,6 +321,14 @@ def tradfi_min_coh_fire_verdict(
 # Kill OFF → (risk, 1.0) bit-for-bit. Day-latched → no bump (latch owns).
 
 
+# Floor coh (park/archer ~3.5) was size fuel on the 2026-11-30 −$364
+# loser book. Edge gate: park/archer bump only at coh≥edge_min; giant/
+# cavalry keep sleeve thresholds. PROP_COH_SIZE_BUMP_EDGE_GATE=0 → legacy.
+_COH_BUMP_EXACT_UNITS = frozenset({"giant", "cavalry"})
+_COH_BUMP_FLOOR_UNITS = frozenset({"park", "archer"})
+DEFAULT_COH_BUMP_EDGE_MIN = 4.5
+
+
 def coherence_size_bump_mult(
         coherence: Any, asset: Any, *,
         enabled: bool = True,
@@ -328,13 +336,25 @@ def coherence_size_bump_mult(
         tradfi_mult: float = 1.40,
         crypto_threshold: float = 7.5,
         crypto_mult: float = 1.25,
-        day_latched: bool = False) -> float:
+        day_latched: bool = False,
+        formation_unit: Any = None,
+        edge_gate_enabled: bool = True,
+        edge_min_coh: float = DEFAULT_COH_BUMP_EDGE_MIN) -> float:
     """Return size mult ≥1.0. Fail-closed → 1.0 on dark/kill/latch."""
     if not enabled or day_latched:
         return 1.0
     coh = _f(coherence)
     if coh is None:
         return 1.0
+    unit = str(formation_unit or "").strip().lower()
+    if edge_gate_enabled:
+        edge_need = _f(edge_min_coh) or DEFAULT_COH_BUMP_EDGE_MIN
+        if unit in _COH_BUMP_FLOOR_UNITS and coh < edge_need:
+            return 1.0
+        if (not unit) and is_tradfi_asset(asset) and coh < edge_need:
+            # Untagged tradfi ≈ park floor class — do not fuel 3.5.
+            return 1.0
+        # giant/cavalry / crypto untagged / coh≥edge: fall through to thr
     if is_tradfi_asset(asset):
         thr = _f(tradfi_threshold)
         mult = _f(tradfi_mult)
@@ -362,7 +382,10 @@ def apply_coherence_size_bump(
         remaining: float | None = None,
         headroom: float | None = None,
         hard_zero: float = 30.0,
-        r_max: float | None = None) -> tuple[float, float]:
+        r_max: float | None = None,
+        formation_unit: Any = None,
+        edge_gate_enabled: bool = True,
+        edge_min_coh: float = DEFAULT_COH_BUMP_EDGE_MIN) -> tuple[float, float]:
     """Apply sleeve coh bump then re-clamp. Returns (risk_out, mult).
 
     Fail-closed: kill / latch / bad inputs → (risk, 1.0). Never raises
@@ -375,7 +398,10 @@ def apply_coherence_size_bump(
         coherence, asset, enabled=enabled,
         tradfi_threshold=tradfi_threshold, tradfi_mult=tradfi_mult,
         crypto_threshold=crypto_threshold, crypto_mult=crypto_mult,
-        day_latched=day_latched)
+        day_latched=day_latched,
+        formation_unit=formation_unit,
+        edge_gate_enabled=edge_gate_enabled,
+        edge_min_coh=edge_min_coh)
     if mult <= 1.0:
         return float(base), 1.0
     out = float(base) * mult
@@ -1729,7 +1755,9 @@ def rebase_entry_from_venue(
     +2.6R → BE/trail armed ~12s after birth; trail 74768 sat under the
     fill → −$4.21. Returns previous entry_ref when rebased, else None.
     Resets mfe_peak_r so phantom signal-R cannot survive. Birth
-    stop_price untouched (protective).
+    stop_price is left here; executor.rebase_entry_from_venue may
+    widen-only re-floor it (PROP_REBASE_STOP_REFLOOR) when the fill
+    walked into the stop (NVDA MFP 2026-11-30 class).
 
     F0b idempotence (2026-11-18): one rebase per bracket (entry_rebased
     latch — partial-close venue drift NEVER re-fires, the ft_crypto 4×
