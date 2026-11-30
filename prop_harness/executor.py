@@ -19,14 +19,21 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Optional
 
-from .bracket import DEFAULT_LADDER, build_bracket, fmt, round_qty, spec_for
+from .bracket import DEFAULT_LADDER, build_bracket, fmt, round_qty, spec_for, tp_price
 from .brains import act_backoff as ab
 from .brains import cost_move_gate as cmg
 from .brains import crypto_comove as ccm
+from .brains import early_tighten_gate as etg
+from .brains import offense_state as ofs
 from .brains import eval_profile as ep
 from .brains import loss_stats as ls
 from .brains import post_win_cooloff as pwc
 from .brains import post_win_respend as pwr
+from .brains import rebound as rb
+from .brains import rebuild as rbd
+from .brains import stop_arbiter as sa
+from .brains import stop_floor as sf
+from .brains import weak_mid as wm
 from .brains.act_backoff import ActBackoff
 from .brains.budget import BudgetBrain
 from .brains.drawdown import DrawdownBrain
@@ -66,6 +73,246 @@ class ProprExecutor:
             latch_after=int(getattr(config, "act_backoff_latch_after", 3)
                             or 3),
         )
+        # L8/L10 latch persistence (CEO audit S4): reload the persisted
+        # 429-latch state (future expiries only) and persist every mutation
+        # via the injected hook. Kill PROP_ACT_BACKOFF_PERSIST=0 → legacy
+        # memory-only bit-for-bit.
+        self.act_backoff_path = config.state_root / "act_backoff.json"
+        if bool(getattr(config, "act_backoff_persist_enabled", True)):
+            _ab_boot = self.act_backoff.load_state(
+                read_json(self.act_backoff_path, None))
+            if _ab_boot.get("keys") or _ab_boot.get("account"):
+                append_event(self.journal, _ab_boot)
+
+            def _persist_act_backoff(state: dict) -> None:
+                atomic_write_json(self.act_backoff_path, state)
+
+            self.act_backoff.on_state_change = _persist_act_backoff
+        # Stop arbiter (Build 1, 2026-11-17): per-position per-tick ballot.
+        # The reconcile loop opens the window (begin_stop_tick) around the
+        # six stop-writer stages and closes it with flush_stop_arbiter —
+        # writers VOTE their floor inside the window, one venue resize
+        # fires. Direct writer calls outside the window (tests, tools)
+        # keep the legacy immediate-resize path. Kill PROP_STOP_ARBITER=0
+        # → _stop_resize never holds a vote, legacy bit-for-bit.
+        self._stop_ballots: dict[str, list[dict]] = {}
+        self._arbiter_open = False
+        self._last_resize_refusal: str | None = None
+        # Fail-stamp map keyed by sid: the registry is re-read from disk
+        # every tick (open_brackets → _registry), so stamps ON the bracket
+        # dict die at tick end unless persisted. Process-local survives.
+        self._arbiter_fails: dict[str, dict] = {}
+        self.lineage_path = config.state_root / "rebuild_lineages.json"
+        # Injected by the Harness (HL mark plane) for the A3 clip-abort and
+        # the B-part rebuild stale/reprice reads. None → those reads abstain.
+        self.mark_fn: Any = None
+        # B-part coherence cache: (asset, side) → freshest tapped signal.
+        # The arm gate reads it; _execute_signal writes it on every signal.
+        self._signal_cache: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def _arbiter_on(self) -> bool:
+        return bool(getattr(self.config, "stop_arbiter_enabled", True))
+
+    def _early_tighten_ok(self, bracket: dict, stage: str) -> bool:
+        """Risk-decreasing age/MFE gate before management raises the stop.
+
+        BTC 7s trail / 22s runner_harvest class. Kill OFF → always True.
+        Fail-OPEN on missing opened_ts/mfe. Journal throttled per bracket.
+        """
+        bypass_stages_raw = str(getattr(
+            self.config, "early_tighten_age_bypass_stages", "live_peak")
+            or "")
+        bypass_stages = tuple(
+            s.strip() for s in bypass_stages_raw.split(",") if s.strip())
+        allowed, detail = etg.early_tighten_allowed(
+            bracket,
+            enabled=bool(getattr(
+                self.config, "early_tighten_gate_enabled", True)),
+            min_age_s=float(getattr(
+                self.config, "early_tighten_min_age_s", 300.0) or 300.0),
+            be_min_mfe_r=float(getattr(
+                self.config, "early_tighten_be_min_mfe_r", 0.5) or 0.5),
+            harvest_min_mfe_r=float(getattr(
+                self.config, "early_tighten_harvest_min_mfe_r", 1.0)
+                or 1.0),
+            age_bypass_mfe_r=float(getattr(
+                self.config, "early_tighten_age_bypass_mfe_r", 1.0)
+                or 0.0),
+            age_bypass_stages=bypass_stages,
+            stage=stage,
+        )
+        if allowed:
+            return True
+        now = time.time()
+        last = float(bracket.get("_early_tighten_log_ts") or 0.0)
+        if now - last >= 60.0:
+            bracket["_early_tighten_log_ts"] = now
+            append_event(self.journal, {
+                "type": "early_tighten_blocked",
+                "semantic_id": bracket.get("semantic_id"),
+                "asset": bracket.get("asset"),
+                "side": bracket.get("side"),
+                **{k: v for k, v in detail.items() if v is not None},
+            })
+        return False
+
+    def _offense_apex(self, state: dict | None, bracket: dict) -> bool:
+        """Sticky-apex ownership for this seat/asset under twin_hot."""
+        if not bool(getattr(self.config, "offense_sticky_apex_enabled", True)):
+            return True
+        v = ofs.sticky_apex_verdict(
+            state, asset=bracket.get("asset"),
+            seat_is_primary=bool(getattr(
+                self.config, "offense_apex_primary", False)),
+            own_mfe_r=bracket.get("mfe_peak_r"),
+            enabled=bool(getattr(self.config, "offense_state_enabled", True)))
+        return bool(v.get("is_apex", True))
+
+
+    def begin_stop_tick(self, bracket: dict) -> None:
+        """Open the per-tick arbiter window for one bracket (reconcile
+        owns the open/flush pair). A stale ballot from a crashed tick is
+        dropped here so its targets never survive into a fresh vote."""
+        if not self._arbiter_on():
+            return
+        self._arbiter_open = True
+        self._stop_ballots.pop(str(bracket.get("semantic_id") or ""), None)
+
+    def _stop_resize(self, bracket: dict, venue_qty, position_id: str,
+                     trigger: str, *, stage: str):
+        """The single seam every stop-writer's venue call flows through.
+
+        Arbiter ON + window open → the stage's floor is VOTED, no venue
+        call, returns "held" (the writer returns False immediately: no
+        journal, no stamps, no current_stop write — the flush owns all
+        three for the winning vote). Anything else → legacy direct
+        resize_protection bit-for-bit."""
+        if self._arbiter_on() and self._arbiter_open:
+            sid = str(bracket.get("semantic_id") or "")
+            ballot = self._stop_ballots.setdefault(sid, [])
+            sa.propose(ballot, stage=stage, target=trigger)
+            return "held"
+        return self.resize_protection(bracket, venue_qty, position_id,
+                                      trigger_override=trigger)
+
+    def flush_stop_arbiter(self, bracket: dict, position: dict) -> bool:
+        """Close the window: max-floor vote wins, dust epsilon vs the
+        last issued floor gates the venue call, AT MOST one resize +
+        one current_stop write. Returns True when the registry row
+        mutated (the reconcile loop must flush). Kill OFF → clears any
+        stray ballot, never touches the venue."""
+        self._arbiter_open = False
+        if not self._arbiter_on():
+            self._stop_ballots.clear()
+            return False
+        sid = str(bracket.get("semantic_id") or "")
+        ballot = self._stop_ballots.pop(sid, None)
+        if not ballot:
+            return False
+        side = bracket.get("side")
+        win = sa.winner(ballot, side)
+        if win is None:
+            return False
+        stages = [p["stage"] for p in ballot]
+        coalesced = [s for s in stages if s != win["stage"]]
+        prev = bracket.get("current_stop") or bracket.get("stop_price")
+        base = {"semantic_id": bracket.get("semantic_id"),
+                "asset": bracket.get("asset"), "side": side,
+                "winner_stage": win["stage"], "target": win["target"],
+                "previous_stop": prev, "stages": stages,
+                "coalesced": coalesced, "n": len(ballot)}
+        # Hard guard: the arbiter NEVER loosens (verdicts are already
+        # tighten-only; this is the belt to their suspenders).
+        if prev is not None and not sa.is_tighter(side, win["target"], prev):
+            append_event(self.journal, {
+                "type": sa.SUPPRESSED, "reason": "not_tighter", **base})
+            return False
+        # Dust epsilon: sub-epsilon floor moves are not worth a venue
+        # round-trip; writers re-vote next tick. stop_arbiter_dust_r > 0
+        # overrides the legacy price-relative frac with a stop-distance-
+        # relative epsilon (frac on a $20k-stop asset swallowed ~0.5R).
+        dust = float(getattr(self.config, "stop_arbiter_dust_frac", 0.0005)
+                     or 0.0)
+        eps_abs: float | None = None
+        dust_r = float(getattr(self.config, "stop_arbiter_dust_r", 0.0)
+                       or 0.0)
+        if dust_r > 0:
+            try:
+                entry = float(bracket.get("entry_ref") or 0)
+                stop0 = float(bracket.get("stop_price") or 0)
+                stop_dist = abs(entry - stop0)
+                if stop_dist > 0:
+                    eps_abs = dust_r * stop_dist
+            except (TypeError, ValueError):
+                eps_abs = None
+        if prev is not None and not sa.past_dust(side, win["target"], prev,
+                                                 dust, eps_abs=eps_abs):
+            append_event(self.journal, {
+                "type": sa.SUPPRESSED, "reason": "dust",
+                "dust_frac": dust,
+                "dust_r": dust_r or None, **base})
+            return False
+        if not isinstance(position, dict):
+            return False
+        try:
+            venue_qty = Decimal(str(position.get("quantity") or "0"))
+        except Exception:
+            return False
+        if venue_qty <= 0:
+            return False
+        # Failure backoff (2026-11-22 storm): a venue-rejected target was
+        # re-attempted every tick for 13h on turbo BTC / ns_metal GOLD.
+        # Same target + fresh failure → wait out the window; a DIFFERENT
+        # (fresh protection) target always retries immediately. 0 = legacy.
+        # Stamps live on self._arbiter_fails: the registry re-reads from
+        # disk every tick, so bracket-dict stamps never survive the tick.
+        backoff = float(getattr(
+            self.config, "stop_arbiter_fail_backoff_s", 300.0) or 0.0)
+        if backoff > 0:
+            fail = self._arbiter_fails.get(sid) or {}
+            now = time.time()
+            if (fail.get("target") == str(win["target"])
+                    and now - float(fail.get("ts") or 0.0) < backoff):
+                if now - float(fail.get("log_ts") or 0.0) >= 60.0:
+                    fail["log_ts"] = now
+                    append_event(self.journal, {
+                        "type": sa.SUPPRESSED, "reason": "fail_backoff",
+                        "backoff_s": backoff, **base})
+                return False
+        ok = self.resize_protection(
+            bracket, venue_qty, str(position.get("positionId") or ""),
+            trigger_override=str(win["target"]))
+        if ok is None:
+            return False  # act-backoff defer — writers re-vote next tick
+        refusal = None if ok else getattr(self, "_last_resize_refusal", None)
+        append_event(self.journal, {
+            "type": sa.COMMIT if ok else sa.FAILED,
+            **({"refusal": refusal} if refusal else {}), **base})
+        if ok:
+            self._arbiter_fails.pop(sid, None)
+        else:
+            self._arbiter_fails[sid] = {
+                "target": str(win["target"]), "ts": time.time(),
+                "reason": refusal}
+        if not ok:
+            return False
+        # Single write. Stamps follow the WINNING floor only (audit
+        # 2026-11-17): a LOSING bank vote never sets bank_protected, and a
+        # losing floor-stage vote never sets mfe_floor_armed — the phantom
+        # flags made mfe_floor_standdown_reload refuse reloads against a
+        # floor the venue never received. bank_protected is also earned
+        # de facto when any winner locks the entry (be proof).
+        bracket["current_stop"] = str(win["target"])
+        locks_entry = ep.stop_locks_entry(side, win["target"],
+                                          bracket.get("entry_ref"))
+        if win["stage"] == "bank" or locks_entry:
+            bracket["bank_protected"] = True
+        if win["stage"] in ("mfe_sharpen", "live_peak", "runner_harvest"):
+            bracket["mfe_floor_armed"] = True
+        if not bracket.get("be_armed") and locks_entry:
+            bracket["be_armed"] = True
+        self.heal_be_armed_stamp(bracket)
+        return True
 
     def _registry(self) -> dict[str, Any]:
         return read_json(self.registry_path, {"brackets": []})
@@ -77,7 +324,14 @@ class ProprExecutor:
         return [b for b in self._registry()["brackets"] if b.get("status") == "open"]
 
     def _respend_latch(self) -> dict[str, Any]:
-        return read_json(self.respend_path, {})
+        latch = read_json(self.respend_path, {})
+        # Read-path TTL prune (2026-11-17): an expired latch must never cap
+        # fresh budgets via a stale respend_committed. Kill
+        # PROP_STATE_TTL_PRUNE=0 → legacy raw read bit-for-bit.
+        if latch and bool(getattr(self.config, "state_ttl_prune_enabled", True)):
+            if not pwr.latch_active(latch, time.time()):
+                return {}
+        return latch
 
     def _save_respend_latch(self, latch: dict[str, Any]) -> None:
         atomic_write_json(self.respend_path, latch)
@@ -89,7 +343,12 @@ class ProprExecutor:
         atomic_write_json(self.comove_flip_path, state)
 
     def _cooloff_latches(self) -> dict[str, Any]:
-        return read_json(self.cooloff_path, {})
+        latches = read_json(self.cooloff_path, {})
+        # Read-path TTL prune (2026-11-17): expired cooloff entries are
+        # dropped on load. Kill PROP_STATE_TTL_PRUNE=0 → legacy raw read.
+        if latches and bool(getattr(self.config, "state_ttl_prune_enabled", True)):
+            return pwc.prune_expired(latches, time.time())
+        return latches
 
     def _save_cooloff_latches(self, latches: dict[str, Any]) -> None:
         atomic_write_json(self.cooloff_path,
@@ -400,21 +659,60 @@ class ProprExecutor:
         append_event(self.journal, payload)
         return BracketResult(ok=False, semantic_id=sid, reason=reason)
 
-    def _loss_veto(self, family: str, side: str) -> dict | None:
+    def _loss_veto(self, asset: str, family: str, side: str) -> dict | None:
         """Consume the probe's loss_veto artifact. Fail-OPEN on stale/
-        missing/corrupt — a dead probe never freezes the fleet."""
+        missing/corrupt — a dead probe never freezes the fleet.
+
+        Asset grain (Build 5): schema≠2 (old/absent) → fail CLOSED to
+        EMPTY (no veto) — a legacy family-keyed artifact must never veto
+        under asset keys. Kill OFF → legacy (family, side) bit-for-bit.
+
+        Grain-miss telemetry (audit 2026-11-17): a fresh artifact whose
+        schema does NOT match this consumer's grain silences veto AND
+        boost with zero trace — emit a throttled loss_veto_grain_miss so
+        the 4-cell publisher-schema × consumer-grain matrix is audible."""
         if not self.config.loss_veto_enabled:
             return None
         artifact = read_json(self.config.loss_veto_artifact)
         if not ls.artifact_fresh(artifact):
             return None
+        if bool(getattr(self.config, "loss_veto_asset_grain_enabled", True)):
+            if not isinstance(artifact, dict) or artifact.get("schema") != 2:
+                self._grain_miss_event(artifact, want="asset")
+                return None
+            return ls.veto_for(artifact.get("stats") or {}, asset, side)
+        if isinstance(artifact, dict) and artifact.get("schema") == 2:
+            self._grain_miss_event(artifact, want="family")
+            return None
         return ls.veto_for(artifact.get("stats") or {}, family, side)
+
+    def _grain_miss_event(self, artifact: Any, *, want: str) -> None:
+        """Throttled (300s) grain-mismatch telemetry — fires at most once
+        per ttl across all entry attempts (the miss is a fleet-level
+        wiring defect, not a per-candidate fact)."""
+        try:
+            now = time.time()
+            last = getattr(self, "_grain_miss_log_ts", 0.0) or 0.0
+            if now - last < 300.0:
+                return
+            self._grain_miss_log_ts = now
+            append_event(self.journal, {
+                "type": "loss_veto_grain_miss",
+                "want_grain": want,
+                "artifact_schema": (artifact or {}).get("schema")
+                if isinstance(artifact, dict) else None,
+                "asset_grain_enabled": bool(getattr(
+                    self.config, "loss_veto_asset_grain_enabled", True)),
+            })
+        except Exception:
+            return
 
     def place_bracket(self, asset: str, side: str, risk_usd: float,
                       entry_ref: float, stop_price: float,
                       ladder=DEFAULT_LADDER, entry_type: str = "market",
                       coherence: float | None = None,
-                      formation: dict | None = None) -> BracketResult:
+                      formation: dict | None = None,
+                      signal_meta: dict | None = None) -> BracketResult:
         ts_ms = int(time.time() * 1000)
         sid = semantic_id("acct1", asset, ts_ms)
 
@@ -442,15 +740,27 @@ class ProprExecutor:
         if open_n >= self.config.max_positions:
             return self._reject(sid, "max_positions reached")
         # Eval slot reserve: probes must not squat the last owner slot(s)
-        # reserved for coh>7. Kill switch off = max_positions-only legacy.
+        # reserved for big bets. Per-class bar (CEO 2026-11-18 item 2):
+        # flat eval_coh_big (7.5) would brick the reserve on tradfi seats
+        # forever — stocks never print >4.24; the tradfi bar is 4.0/3.5.
+        _coh_big = ep.coh_big_for(
+            asset, ts_ms / 1000.0, base=self.config.eval_coh_big,
+            tradfi=getattr(self.config, "eval_coh_big_tradfi", None),
+            tradfi_usopen=getattr(
+                self.config, "eval_coh_big_tradfi_usopen", None))
         reserve_reason = ep.slot_reserve_verdict(
             self.config.profile,
             bool(getattr(self.config, "slot_reserve_enabled", False)),
             coherence, open_n, self.config.max_positions,
             int(getattr(self.config, "slot_reserve_slots", 1) or 1),
-            float(getattr(self.config, "eval_coh_big", 7.0) or 7.0))
+            _coh_big)
         if reserve_reason:
-            return self._reject(sid, reserve_reason)
+            return self._reject(
+                sid, reserve_reason,
+                **ep.slot_reserve_geometry(
+                    coherence, open_n, self.config.max_positions,
+                    int(getattr(self.config, "slot_reserve_slots", 1) or 1),
+                    _coh_big))
         fam = family_of(asset)
         if self.config.family_cap_enabled:
             for held in self.open_brackets():
@@ -549,10 +859,13 @@ class ProprExecutor:
                 self.config, "bank_protect_min_usd", 20.0) or 20.0))
         if rerisk:
             return self._reject(sid, rerisk)
-        veto = self._loss_veto(fam, side)
+        veto = self._loss_veto(asset, fam, side)
         if veto:
+            _vkey = (f"{asset}|{side}" if bool(getattr(
+                self.config, "loss_veto_asset_grain_enabled", True))
+                else f"{fam}|{side}")
             return self._reject(
-                sid, f"loss veto {fam}|{side}: n={veto['n']} "
+                sid, f"loss veto {_vkey}: n={veto['n']} "
                      f"shrunk_exp=${veto['shrunk_expectancy']:.2f}")
         # H2 coh stamp invariant — refuse dishonest / unit-stain coh.
         coh_reason = ep.coh_stamp_verdict(
@@ -591,6 +904,35 @@ class ProprExecutor:
 
         entry = Decimal(str(entry_ref))
         stop = Decimal(str(stop_price))
+        # Widen-only BIRTH stop floor (2026-11-19): max(pct×mark,
+        # atr_mult×ATR). Crypto 0.75% / tradfi 0.50%; ATR dark → pct.
+        # Constant risk_usd shrinks notional. Kill PROP_STOP_FLOOR=0.
+        if bool(getattr(self.config, "stop_floor_enabled", True)):
+            _atr = None
+            if signal_meta:
+                _atr = signal_meta.get("atr") or signal_meta.get("atr_abs")
+            _new_stop, _floored, _sf_detail = sf.stop_floor_verdict(
+                float(stop), float(entry), side,
+                mark=float(entry),
+                atr=_atr,
+                atr_mult=float(getattr(
+                    self.config, "stop_floor_atr_mult", 1.0) or 1.0),
+                asset_class=str(getattr(
+                    self.config, "asset_class", "all") or "all"),
+                crypto_pct=float(getattr(
+                    self.config, "stop_floor_pct_crypto", 0.75) or 0.75),
+                tradfi_pct=float(getattr(
+                    self.config, "stop_floor_pct_tradfi", 0.50) or 0.50),
+            )
+            if _floored:
+                stop = Decimal(str(_new_stop))
+                stop_price = float(stop)
+                append_event(self.journal, {
+                    "type": "stop_floored", "semantic_id": sid,
+                    "asset": asset, "side": side, **{
+                        k: v for k, v in _sf_detail.items()
+                        if k not in ("floored",)},
+                })
         stop_dist = abs(entry - stop)
         if stop_dist <= 0:
             return self._reject(sid, "zero stop distance")
@@ -784,6 +1126,29 @@ class ProprExecutor:
                     coh_entry = None
         except (TypeError, ValueError):
             coh_entry = None
+        # C1 (2026-11-21): seed geometry — stamped at birth, NEVER rebased.
+        # Adds move the blended entry toward the tape; the seed block is the
+        # thesis-proof plane (seed TP1 reach = the trade was tested at the
+        # size it was born with). Kill-off → no seed fields anywhere.
+        seed_block: dict[str, Any] = {}
+        if bool(getattr(self.config, "seed_tracker_enabled", True)):
+            try:
+                rr1 = Decimal(str(ladder[0][0]))
+                tp1 = tp_price(Decimal(str(entry)), Decimal(str(stop)), rr1,
+                               side, Decimal(str(self.config.taker_fee_rate)))
+                seed_block = {
+                    "seed": {
+                        "qty": str(quantity),
+                        "entry_ref": str(entry),
+                        "stop_price": str(stop),
+                        "tp1_price": fmt(tp1),
+                        "seed_r_usd": risk_usd,
+                    },
+                    "seed_tp1_reached": False,
+                    "fill_prices": [str(entry)],
+                }
+            except Exception:
+                seed_block = {}
         reg = self._registry()
         reg["brackets"].append({
             "semantic_id": sid,
@@ -807,9 +1172,16 @@ class ProprExecutor:
             "opened_ts": time.time(),
             "absence_count": 0,
             "status": "open",
+            **seed_block,
             **({"entry_type": maker_meta.get("entry_type"),
                 "entry_fill_s": round(float(maker_meta["fill_s"]), 2)}
                if maker_meta else {}),
+            # WS-A additive stamp (hole d): envelope v2 ids ride the row
+            # so journal joins and re-entry latches see the signal epoch.
+            # Epoch-less legacy rows stay valid (keys absent).
+            **({k: signal_meta[k]
+                for k in ("signal_id", "signal_ts", "epoch")
+                if signal_meta and signal_meta.get(k) is not None}),
         })
         self._save_registry(reg)
         # Accumulate proximate re-spend when a place cleared the latch budget.
@@ -915,7 +1287,8 @@ class ProprExecutor:
                 "venue_realized": venue_realized,
                 "trades_realized": trades_realized,
             })
-            if self.protect_realized_bank(bracket, position):
+            if self.protect_realized_bank(bracket, position,
+                                          defer_to_arbiter=True):
                 pass
             return True
         frac_remaining = float(venue_qty / reg_qty)
@@ -925,6 +1298,14 @@ class ProprExecutor:
         if release > 0 and self.budget.state is not None:
             self.budget.release(release, max(0.0, realized_delta))
             bracket["risk_released"] = already + release
+            # WHY: this shrink path already releases positive partials — the
+            # close site subtracts this accumulator so the signed realized
+            # leg is never double-counted (2026-11-17 Build 3).
+            if bool(getattr(self.config, "budget_realized_enabled", True)):
+                prev_rel = float(bracket.get("budget_realized_released", 0.0)
+                                 or 0.0)
+                bracket["budget_realized_released"] = (
+                    prev_rel + max(0.0, realized_delta))
         # Always stamp booked on shrink (budget gate must not blind
         # bank_protect when budget.state is briefly None).
         bracket["realized_booked"] = booked_src
@@ -946,7 +1327,8 @@ class ProprExecutor:
         bracket["quantity"] = str(venue_qty)
         # Institutional MFE: once a partial bank lands, lock remainder so
         # the bank cannot return (Dayo 75% BTC @ ~$20). Tighten-only.
-        if self.protect_realized_bank(bracket, position):
+        if self.protect_realized_bank(bracket, position,
+                                      defer_to_arbiter=True):
             pass  # registry already dirty; stop stamped inside
         return True
 
@@ -954,10 +1336,21 @@ class ProprExecutor:
         """Rebase signal entry_ref → venue entryPrice (BTC #2 fill gap).
 
         Must run before BE/trail/MFE so R math sees the fill, not the
-        signal. Journaled; resets phantom mfe_peak_r inside the brain."""
+        signal. Journaled; resets phantom mfe_peak_r inside the brain.
+
+        F0b risk re-commit (CEO 2026-11-18 item 6 / E2 gate): a real
+        rebase changes the risk the fill geometry implies (qty × |new
+        entry − birth stop|). |Δrisk| > $1 journals
+        rebase_risk_recommitted; new risk above the place cap journals
+        rebase_risk_cap_breach and flattens the bracket (registry close
+        rides the normal absence path so the pnl stamp chain stays
+        intact). Event spellings are E2 gate criteria — do not rename."""
         if not isinstance(position, dict):
             return False
-        prev = ep.rebase_entry_from_venue(bracket, position)
+        prev = ep.rebase_entry_from_venue(
+            bracket, position,
+            min_rel_diff=float(getattr(
+                self.config, "rebase_min_rel_diff", 5e-4) or 5e-4))
         if prev is None:
             return False
         append_event(self.journal, {
@@ -968,9 +1361,86 @@ class ProprExecutor:
             "entry_ref": bracket.get("entry_ref"),
             "venue_entry": position.get("entryPrice"),
         })
+        sid = bracket.get("semantic_id")
+        try:
+            qty = float(bracket.get("quantity") or 0.0)
+            new_entry = float(bracket.get("entry_ref") or 0.0)
+            stop = float(bracket.get("stop_price")
+                         or bracket.get("current_stop") or 0.0)
+            old_risk = float(bracket.get("risk_usd") or 0.0)
+        except (TypeError, ValueError):
+            return True
+        if qty <= 0 or new_entry <= 0 or stop <= 0:
+            return True
+        new_risk = qty * abs(new_entry - stop)
+        if abs(new_risk - old_risk) <= 1.0:
+            return True
+        _mult = (self.drawdown.mult
+                 if self.drawdown.state is not None else None)
+        append_event(self.journal, {
+            "type": "rebase_risk_recommitted",
+            "semantic_id": sid, "asset": bracket.get("asset"),
+            "old_risk": round(old_risk, 4),
+            "new_risk": round(new_risk, 4),
+            "mult_at_rebase": _mult,
+        })
+        cap = None
+        if self.drawdown.state is not None:
+            cap = ep.risk_ceiling(
+                self.config.profile, self.budget.remaining,
+                self.drawdown.state.headroom,
+                self.config.hard_zero_headroom_usd,
+                self.config.eval_trend_budget_usd)
+            if cap is None:
+                cap = self.budget.risk_cap(self.drawdown.mult)
+        if cap is not None and new_risk > cap:
+            append_event(self.journal, {
+                "type": "rebase_risk_cap_breach",
+                "semantic_id": sid, "asset": bracket.get("asset"),
+                "new_risk": round(new_risk, 4),
+                "cap": round(float(cap), 4),
+                "mult_at_rebase": _mult,
+            })
+            try:
+                self.client.cancel_all_open(base=bracket["asset"])
+                self.client.close_position(bracket["asset"])
+            except Exception as exc:
+                append_event(self.journal, {
+                    "type": "flatten_error", "semantic_id": sid,
+                    "error": str(exc)})
+            return True
+        # E2-W2 (2026-11-19): SOFT stretch (new_risk ≤ cap, so the flatten
+        # above did not fire) beyond tolerance downsizes back to the
+        # committed risk — a venue fill gap must not silently ride 2.83×
+        # the budget (TRX $7→$19.84). Fail-OPEN: reduce error → stay at
+        # new_risk (same as today). Kill PROP_REBASE_DOWNSIZE_ENABLED=0 →
+        # legacy (register only, no actuator).
+        if (bool(getattr(self.config, "rebase_downsize_enabled", True))
+                and old_risk > 0
+                and new_risk > old_risk * (1.0 + float(getattr(
+                    self.config, "rebase_tolerance_frac", 0.20) or 0.20))):
+            _denom = abs(new_entry - stop)
+            _target = old_risk / _denom if _denom > 0 else 0.0
+            _excess = qty - _target
+            if _target > 0 and _excess > 0:
+                try:
+                    self.client.reduce_position(bracket["asset"], _excess)
+                    append_event(self.journal, {
+                        "type": "rebase_risk_downsized",
+                        "semantic_id": sid, "asset": bracket.get("asset"),
+                        "old_risk": round(old_risk, 4),
+                        "new_risk": round(new_risk, 4),
+                        "reduced_qty": round(_excess, 8),
+                        "target_qty": round(_target, 8),
+                    })
+                except Exception as exc:
+                    append_event(self.journal, {
+                        "type": "rebase_downsize_error",
+                        "semantic_id": sid, "error": str(exc)})
         return True
 
-    def protect_realized_bank(self, bracket: dict, position: dict) -> bool:
+    def protect_realized_bank(self, bracket: dict, position: dict,
+                              defer_to_arbiter: bool = False) -> bool:
         """After bank criteria met, lock remainder stop at entry.
 
         Criteria: realized_booked ≥ min OR residual/MFE latch (GOLD 4.62R
@@ -988,6 +1458,8 @@ class ProprExecutor:
         min_bank = float(getattr(
             self.config, "bank_protect_min_usd", 20.0) or 20.0)
         if not ep.bank_protect_criteria_met(bracket, min_bank_usd=min_bank):
+            return False
+        if not self._early_tighten_ok(bracket, "bank"):
             return False
         sid = bracket.get("semantic_id", "")
         target = ep.bank_protect_verdict(
@@ -1018,10 +1490,20 @@ class ProprExecutor:
         venue_qty = Decimal(str(position.get("quantity") or "0"))
         if venue_qty <= 0:
             return False
-        ok = self.resize_protection(
+        # Arbiter discipline (audit 2026-11-17): sync_bracket_size calls us
+        # BEFORE the reconcile loop opens the arbiter window — a direct
+        # resize here would be a SECOND venue call outside the one-resize-
+        # per-tick rule. Callers inside that pre-window path pass
+        # defer_to_arbiter=True: we skip the resize and the in-window
+        # protect_realized_bank call later in the same reconcile iteration
+        # votes the same floor (criteria are state-based and re-derive).
+        # Standalone callers (tests, tools) keep the legacy direct path.
+        if defer_to_arbiter and self._arbiter_on():
+            return False
+        ok = self._stop_resize(
             bracket, venue_qty, str(position.get("positionId") or ""),
-            trigger_override=str(target))
-        if ok is None:
+            str(target), stage="bank")
+        if ok is None or ok == "held":
             return False
         append_event(self.journal, {
             "type": "bank_protected" if ok else "bank_protect_failed",
@@ -1057,14 +1539,16 @@ class ProprExecutor:
                 self.config.profile, bracket,
                 position.get("unrealizedPnl"), self.config.eval_be_arm_r):
             return False
+        if not self._early_tighten_ok(bracket, "breakeven"):
+            return False
         entry = bracket["entry_ref"]
         venue_qty = Decimal(str(position.get("quantity") or "0"))
         if venue_qty <= 0:
             return False
-        ok = self.resize_protection(
+        ok = self._stop_resize(
             bracket, venue_qty, str(position.get("positionId") or ""),
-            trigger_override=entry)
-        if ok is None:
+            str(entry), stage="breakeven")
+        if ok is None or ok == "held":
             return False
         append_event(self.journal, {
             "type": "breakeven_armed" if ok else "breakeven_arm_failed",
@@ -1094,15 +1578,17 @@ class ProprExecutor:
                 self.config.profile, bracket, mark,
                 self.config.eval_be_arm_r):
             return False
+        if not self._early_tighten_ok(bracket, "breakeven_mark"):
+            return False
         sid = bracket.get("semantic_id", "")
         entry = bracket["entry_ref"]
         venue_qty = Decimal(str(position.get("quantity") or "0"))
         if venue_qty <= 0:
             return False
-        ok = self.resize_protection(
+        ok = self._stop_resize(
             bracket, venue_qty, str(position.get("positionId") or ""),
-            trigger_override=entry)
-        if ok is None:
+            str(entry), stage="breakeven_mark")
+        if ok is None or ok == "held":
             return False
         append_event(self.journal, {
             "type": "breakeven_armed_mark" if ok else "breakeven_arm_mark_failed",
@@ -1112,6 +1598,69 @@ class ProprExecutor:
             return False
         bracket["be_armed"] = True
         bracket["current_stop"] = str(entry)
+        return True
+
+    def weak_mid_scratch(self, bracket: dict, position: dict,
+                         mark: float | None) -> bool:
+        """Dead-zone scratch (2026-11-20, Governor LIVE order): aged,
+        never-proved (mfe < cap), never-threatened (mae > −bound),
+        at-entry (|uPnL| ≤ band) stalls vote a scratch floor at
+        entry∓eps — the next pivot retest exits at ~breakeven and frees
+        the slot (CBRS archetype: 4.5h, mfe 0.447R, $20 risk resting).
+
+        Tighten-only via the arbiter; skipped once BE/partials own the
+        row. Stage name stays out of early_tighten_gate's stage sets by
+        design (aged stall ≫ the gate's 300s young-trade window).
+        Kill PROP_WEAK_MID=0 → always False (legacy)."""
+        if not bool(getattr(self.config, "weak_mid_enabled", True)):
+            return False
+        if self.config.profile != "evaluation" or mark is None:
+            return False
+        if not isinstance(position, dict):
+            return False
+        if bracket.get("be_armed") or bracket.get("bank_protected"):
+            return False
+        try:
+            if float(bracket.get("realized_booked") or 0.0) > 0:
+                return False
+        except (TypeError, ValueError):
+            return False
+        cfg = self.config
+        verdict = wm.weak_mid_scratch_verdict(
+            side=bracket.get("side"), entry_ref=bracket.get("entry_ref"),
+            birth_stop=bracket.get("stop_price"), mark=mark,
+            age_s=time.time() - float(bracket.get("opened_ts") or 0.0),
+            mfe_peak_r=bracket.get("mfe_peak_r"),
+            mae_trough_r=bracket.get("mae_trough_r"),
+            rebound_count=bracket.get("rebound_count"),
+            age_min=float(getattr(cfg, "weak_mid_age_s", 3600.0) or 3600.0),
+            band_r=float(getattr(cfg, "weak_mid_band_r", 0.3) or 0.3),
+            mae_bound_r=float(getattr(cfg, "weak_mid_mae_bound_r", 1.0)
+                              or 1.0),
+            mfe_cap_r=float(getattr(cfg, "weak_mid_mfe_cap_r", 0.5) or 0.5),
+            rebound_min=int(getattr(cfg, "weak_mid_rebound_min", 1) or 1),
+            scratch_eps=float(getattr(cfg, "weak_mid_scratch_eps", 0.0005)
+                              or 0.0005))
+        if verdict is None:
+            return False
+        venue_qty = Decimal(str(position.get("quantity") or "0"))
+        if venue_qty <= 0:
+            return False
+        sid = bracket.get("semantic_id", "")
+        ok = self._stop_resize(
+            bracket, venue_qty, str(position.get("positionId") or ""),
+            str(verdict["target"]), stage=wm.STAGE)
+        if ok is None or ok == "held":
+            return False
+        append_event(self.journal, {
+            "type": "weak_mid_scratch" if ok else "weak_mid_scratch_failed",
+            "semantic_id": sid, "asset": bracket.get("asset"),
+            "side": bracket.get("side"),
+            "entry": str(bracket.get("entry_ref")), "mark": mark,
+            **{k: v for k, v in verdict.items() if k != "stage"}})
+        if not ok:
+            return False
+        bracket["current_stop"] = str(verdict["target"])
         return True
 
     def heal_be_armed_stamp(self, bracket: dict) -> bool:
@@ -1151,7 +1700,8 @@ class ProprExecutor:
                     self.config, "bank_protect_min_usd", 20.0) or 20.0)):
             append_event(self.journal, {
                 "type": "mfe_standdown_reload",
-                "semantic_id": sid, "asset": bracket.get("asset"),
+                "semantic_id": bracket.get("semantic_id"),
+                "asset": bracket.get("asset"),
                 "mfe_peak_r": bracket.get("mfe_peak_r"),
                 "risk_usd": bracket.get("risk_usd"),
                 "realized_booked": bracket.get("realized_booked"),
@@ -1159,11 +1709,26 @@ class ProprExecutor:
             })
             return BracketResult(ok=False, semantic_id=sid,
                                  reason="mfe floor standdown")
+        sf1_detail: dict = {}
         verdict = ep.reload_verdict(
             self.config.profile, bracket, coherence, fresh_entry,
             self.config.eval_coh_big, self.config.eval_coh_max,
-            self.config.eval_max_reloads)
+            self.config.eval_max_reloads,
+            min_mfe_r=float(getattr(
+                self.config, "reload_min_mfe_r", 0.5) or 0.0),
+            detail_out=sf1_detail)
         if not verdict:
+            if sf1_detail.get("reason") == "unproven":
+                append_event(self.journal, {
+                    "type": "reload_refused_unproven",
+                    "semantic_id": bracket.get("semantic_id"),
+                    "asset": bracket.get("asset"),
+                    "side": bracket.get("side"),
+                    "mfe_peak_r": sf1_detail.get("mfe_peak_r"),
+                    "min_mfe_r": sf1_detail.get("min_mfe_r"),
+                    "true_be": sf1_detail.get("true_be"),
+                    "risk_usd": bracket.get("risk_usd"),
+                    "true_risk_usd": bracket.get("true_risk_usd")})
             return BracketResult(ok=False, semantic_id=sid,
                                  reason="reload verdict refused")
         risk = ep.reload_size(bracket, float(verdict["frac"]))
@@ -1192,6 +1757,27 @@ class ProprExecutor:
         if quantity < min_qty:
             return BracketResult(ok=False, semantic_id=sid,
                                  reason="reload below venue min qty")
+        # A2 (2026-11-21): reload margin preflight — the same eval cap that
+        # binds place_bracket. Tight stops mint huge qty; at scale the add
+        # either venue-rejects or eats the margin fresh entries need.
+        # Fail-closed: unknown equity/leverage (margin_ok → False) refuses.
+        if bool(getattr(self.config, "reload_margin_preflight_enabled", True)):
+            equity = (float(self.drawdown.state.equity)
+                      if self.drawdown.state else 0.0)
+            held_qty = Decimal(str(bracket.get("quantity") or "0"))
+            projected_notional = float((held_qty + quantity) * entry)
+            cap_frac = float(getattr(self.config, "eval_margin_cap_frac", 0.30)
+                             or 0.30)
+            ok_margin = ep.margin_ok(self.config.profile, projected_notional,
+                                     asset, equity, cap_frac=cap_frac)
+            if ok_margin is False:
+                append_event(self.journal, {
+                    "type": "reload_margin_refused", "semantic_id": sid,
+                    "asset": asset,
+                    "projected_notional": round(projected_notional, 4),
+                    "cap_frac": cap_frac, "equity": equity})
+                return BracketResult(ok=False, semantic_id=sid,
+                                     reason="reload margin preflight refused")
         ts_ms = int(time.time() * 1000)
         order = {
             "accountId": self.client.account_id,
@@ -1208,39 +1794,789 @@ class ProprExecutor:
             "reduceOnly": False,
             "closePosition": False,
         }
-        self.budget.commit(risk)
-        try:
-            placed = self.client.place_orders({"orders": [order]})
-        except Exception as exc:
-            self.budget.release(risk, 0.0)
+        # A3 (2026-11-21): clip guard — an oversized single MARKET IOC add
+        # self-impacts up the ladder. Cap > 0 splits into sequential IOC
+        # children ≤ cap, aborting the rest when mark drifts against the
+        # side > abort_bps from the first child. Cap 0 = legacy single clip.
+        clip_cap = float(getattr(self.config, "reload_clip_max_usd", 0.0) or 0.0)
+        abort_bps = float(getattr(self.config, "reload_abort_bps", 25.0) or 25.0)
+        children: list[Decimal] = [quantity]
+        multi = False
+        if clip_cap > 0.0 and float(quantity * entry) > clip_cap:
+            try:
+                _, decimals = spec_for(asset)
+                child_cap_qty = Decimal(str(clip_cap)) / entry
+                children = []
+                remaining = quantity
+                while remaining > 0:
+                    q = round_qty(min(remaining, child_cap_qty), decimals)
+                    if q <= 0:
+                        if children:
+                            children[-1] = round_qty(children[-1] + remaining,
+                                                     decimals)
+                        else:
+                            children = [quantity]
+                        break
+                    children.append(q)
+                    remaining -= q
+                multi = len(children) > 1
+            except Exception:
+                children = [quantity]
+                multi = False
+        placed_all: list[dict] = []
+        committed_risk = 0.0
+        aborted = False
+        for idx, q in enumerate(children):
+            risk_i = risk * float(q / quantity) if multi else risk
+            self.budget.commit(risk_i)
+            child = dict(order)
+            child["quantity"] = fmt(q)
+            if multi:
+                child["intentId"] = intent_ulid(
+                    self.client.account_id, f"{asset}-reload", ts_ms + idx)
+            try:
+                placed = self.client.place_orders({"orders": [child]})
+            except Exception as exc:
+                self.budget.release(risk_i, 0.0)
+                append_event(self.journal, {
+                    "type": "reload_failed", "semantic_id": sid,
+                    "asset": asset, "error": str(exc),
+                    **({"clip": idx} if multi else {})})
+                if idx == 0:
+                    return BracketResult(ok=False, semantic_id=sid,
+                                         reason=f"reload place failed: {exc}")
+                aborted = True
+                break
+            placed_all.extend(placed)
+            committed_risk += risk_i
+            if multi and idx < len(children) - 1:
+                mark = self._reload_mark(asset)
+                if mark is not None:
+                    base = float(entry)
+                    drift = ((mark - base) / base if side == "buy"
+                             else (base - mark) / base)
+                    if drift > abort_bps / 1e4:
+                        aborted = True
+                        break
+        if multi:
             append_event(self.journal, {
-                "type": "reload_failed", "semantic_id": sid,
-                "asset": asset, "error": str(exc)})
-            return BracketResult(ok=False, semantic_id=sid,
-                                 reason=f"reload place failed: {exc}")
+                "type": "reload_clip_split", "semantic_id": bracket.get(
+                    "semantic_id"),
+                "asset": asset, "children": len(children),
+                "filled_clips": len(placed_all), "aborted": aborted})
+        risk = committed_risk
         bracket["reloads"] = int(bracket.get("reloads", 0)) + 1
         bracket["risk_usd"] = float(bracket["risk_usd"]) + risk
         bracket["risk_released"] = max(
             0.0, float(bracket.get("risk_released", 0.0)) - risk)
         bracket["current_stop"] = str(stop_d)
-        # The next reconcile's growth branch re-places protection at the
-        # grown venue size — place-after-fill keeps the runner never naked.
+        if isinstance(bracket.get("fill_prices"), list):
+            bracket["fill_prices"].append(str(entry))
+        # R2 (Governor relay 2026-11-21): stamped risk_usd is quantity-blind
+        # after reloads; true stop risk = venue qty × |entry − current_stop|.
+        # (TRX specimen: $7.33 stamped vs ~$90 true at the unmoved birth
+        # stop.) Stamped BEFORE the reload_placed event so the journal
+        # carries the fresh number.
+        try:
+            q_now = Decimal(str(bracket.get("quantity") or "0"))
+            e_now = Decimal(str(bracket.get("entry_ref") or "0"))
+            s_now = Decimal(str(bracket.get("current_stop") or "0"))
+            bracket["true_risk_usd"] = round(float(q_now * abs(e_now - s_now)), 6)
+        except Exception:
+            pass
         append_event(self.journal, {
-            "type": "reload_placed", "semantic_id": sid,
+            "type": "reload_placed", "semantic_id": bracket.get(
+                "semantic_id"),
+            "reload_seq": int(bracket.get("reloads", 0)),
             "asset": asset, "side": side, "quantity": str(quantity),
             "risk_usd": risk, "stop": str(stop_d),
+            "true_risk_usd": bracket.get("true_risk_usd"),
             "better_price": bool(verdict["better"]),
-            "orders": len(placed)})
-        return BracketResult(ok=True, semantic_id=sid, orders=placed)
+            "orders": len(placed_all)})
+        # A1: synchronous post-fill resize — the venue stop still covers the
+        # OLD qty until the next reconcile growth branch; close the window
+        # here. Failure defers to that branch (existing backstop).
+        self._reload_sync_resize(bracket, asset)
+        # A0: reload bookkeeping must survive the loop — open_brackets()
+        # re-reads the registry file every call, so mutate-without-save lost
+        # reloads/risk lines across loops (TRX 2026-11-21: 7 reloads landed
+        # past eval_max_reloads=1 because the counter never persisted).
+        self._persist_bracket(bracket)
+        return BracketResult(ok=True, semantic_id=sid, orders=placed_all)
+
+    def _reload_mark(self, asset: str) -> float | None:
+        fn = getattr(self, "mark_fn", None)
+        if not callable(fn):
+            return None
+        try:
+            m = fn(asset)
+            return float(m) if m else None
+        except Exception:
+            return None
+
+    def _reload_sync_resize(self, bracket: dict, asset: str) -> None:
+        """A1: one position read + resize_protection at venue qty right
+        after a reload fill. Read failure → defer event; the reconcile
+        growth branch (sync_bracket_size) is the untouched backstop."""
+        if not bool(getattr(self.config, "reload_sync_resize_enabled", True)):
+            return
+        sid = bracket.get("semantic_id", "")
+        try:
+            pos = self.client.get_positions(status="open", base=asset)
+            if not pos:
+                raise RuntimeError("no open position after reload fill")
+            venue_qty = Decimal(str(pos[0].get("quantity") or "0"))
+            pid = str(pos[0].get("positionId") or pos[0].get("id") or "")
+        except Exception as exc:
+            append_event(self.journal, {
+                "type": "reload_sync_resize_deferred", "semantic_id": sid,
+                "asset": asset, "error": str(exc)})
+            return
+        ok = self.resize_protection(bracket, venue_qty, pid)
+        if ok is None:
+            append_event(self.journal, {
+                "type": "reload_sync_resize_deferred", "semantic_id": sid,
+                "asset": asset, "reason": "act_backoff"})
+            return
+        if ok:
+            bracket["quantity"] = str(venue_qty)
+            append_event(self.journal, {
+                "type": "reload_sync_resized", "semantic_id": sid,
+                "asset": asset, "venue_qty": str(venue_qty)})
+        else:
+            append_event(self.journal, {
+                "type": "reload_sync_resize_failed", "semantic_id": sid,
+                "asset": asset})
+
+    def _persist_bracket(self, bracket: dict) -> None:
+        """Save one mutated bracket row back to the registry file.
+        Reload/rebuild paths mutate the row mid-loop; without this the next
+        open_brackets() re-read discards the mutation. The harness
+        scheduler is single-threaded — read-modify-write here is
+        race-free."""
+        try:
+            reg = self._registry()
+            rows = reg.get("brackets", [])
+            sid = bracket.get("semantic_id")
+            for idx, row in enumerate(rows):
+                if row.get("semantic_id") == sid:
+                    rows[idx] = bracket
+                    self._save_registry(reg)
+                    return
+        except Exception as exc:
+            append_event(self.journal, {
+                "type": "registry_persist_failed",
+                "semantic_id": bracket.get("semantic_id"),
+                "error": str(exc)})
+
+    # ---- Part B: BE-rebuild conveyor -------------------------------------
+    # The cybernetic loop: scratch (classify) → cooloff (backoff) → arm
+    # (evidence-gated) → watch (stale/ttl/reprice/flip) → adopt (fill pays
+    # admission) → scratch again. Every transition journals its reason so
+    # the war council can grade conveyor EV per lineage. Feedback laws:
+    # steamroller backoff doubles cooloff on consecutive sub-floor
+    # re-scratches; PROVEN class halves risk; day-cap retires the level;
+    # stale-cancel returns to sensing; a fresh better price takes the slot;
+    # an opposite-side signal is a thesis flip — the lineage closes.
+
+    def _lineages(self) -> dict[str, Any]:
+        return read_json(self.lineage_path, {"lineages": []})
+
+    def _save_lineages(self, data: dict[str, Any]) -> None:
+        atomic_write_json(self.lineage_path, data)
+
+    def _journal_wait(self, ln: dict, reason: str, now: float,
+                      **extra) -> None:
+        """Journal an arm-gate deferral only when the reason CHANGES —
+        the 15s tick must not spam one line per poll while a lineage
+        waits out a budget/coherence drought."""
+        if ln.get("wait_reason") == reason:
+            return
+        ln["wait_reason"] = reason
+        append_event(self.journal, {
+            "type": "rebuild_arm_waiting", "lineage_id": ln.get("lineage_id"),
+            "asset": ln.get("asset"), "side": ln.get("side"),
+            "reason": reason, "ts": now, **extra})
+
+    def note_bracket_scratch(self, bracket: dict, exit_px: Any,
+                             now: float) -> None:
+        """B1/C2: classify a closed_external bracket for the conveyor.
+
+        Class IN (|exit − entry| ≤ band AND grown) births or re-feeds the
+        lineage; class OUT is silent (a full-loss stop exits at the stop,
+        far outside the band — the conveyor has no interest)."""
+        if not bool(getattr(self.config, "rebuild_enabled", True)):
+            return
+        verdict = rbd.scratch_verdict(
+            bracket, exit_px,
+            float(getattr(self.config, "rebuild_be_band_pct", 0.002)))
+        if verdict is None:
+            return
+        klass = rbd.scratch_class(bracket)
+        level = rbd.rebuild_level(bracket, exit_px)
+        sid = bracket.get("semantic_id")
+        if level is None:
+            append_event(self.journal, {
+                "type": "rebuild_scratch_classified", "semantic_id": sid,
+                "asset": bracket.get("asset"), "side": bracket.get("side"),
+                "classed_in": True, "armed": False, "klass": klass,
+                "reason": "no_fill_ledger", **verdict})
+            return
+        data = self._lineages()
+        lid = (bracket.get("lineage_id")
+               or rbd.lineage_id(bracket.get("asset"), bracket.get("side"),
+                                bracket.get("opened_ts")))
+        lineage = next((l for l in data.get("lineages", [])
+                        if l.get("lineage_id") == lid), None)
+        base = float(getattr(self.config, "rebuild_cooloff_s", 300.0))
+        day = time.strftime("%Y-%m-%d", time.gmtime(now))
+        if lineage is None:
+            lineage = rbd.new_lineage(bracket, level, exit_px, klass,
+                                     now + base, now)
+            lineage["lineage_id"] = lid
+            data.setdefault("lineages", []).append(lineage)
+        else:
+            # Re-scratch of a rebuild-born bracket: steamroller backoff
+            # counter — untested (sub-0.5R seed MFE) doubles the cooloff,
+            # proven resets it (the level paid; give it the base retry).
+            if lineage.get("status") == "armed":
+                # Newest defended level takes the slot — never leave the
+                # superseded resting order live on the venue.
+                self._cancel_lineage_order(lineage, "rescratch_supersede")
+            lineage.setdefault("scratches", []).append({
+                "ts": now, "day": day, "exit_px": rbd._f(exit_px),
+                "class": klass,
+                "seed_mfe_r": rbd._f(bracket.get("seed_mfe_r"))})
+            if klass == "untested":
+                lineage["consecutive_sub_floor"] = int(
+                    lineage.get("consecutive_sub_floor", 0) or 0) + 1
+            else:
+                lineage["consecutive_sub_floor"] = 0
+            lineage["level"] = level
+            lineage["scratch_class"] = klass
+            lineage["true_risk_usd"] = rbd._f(bracket.get("true_risk_usd"))
+            lineage["scratch_notional"] = (
+                (rbd._f(bracket.get("quantity")) or 0.0)
+                * (rbd._f(exit_px) or 0.0))
+            cooloff = rbd.cooloff_s(
+                base, int(lineage.get("consecutive_sub_floor", 0) or 0))
+            lineage["cooloff_until"] = now + cooloff
+            lineage["status"] = "cooloff"
+            lineage.pop("wait_reason", None)
+        retired = rbd.lineage_retired(
+            lineage, now,
+            int(getattr(self.config, "rebuild_max_scratches_per_day", 3)))
+        maxed = rbd.max_rebuilds_reached(
+            lineage, int(getattr(self.config, "rebuild_max_per_lineage", 2)))
+        if retired or maxed:
+            lineage["status"] = "retired"
+            append_event(self.journal, {
+                "type": "lineage_retired", "lineage_id": lid,
+                "asset": lineage.get("asset"), "side": lineage.get("side"),
+                "reason": ("day_scratch_cap" if retired
+                           else "max_rebuilds"),
+                "scratches_today": len([
+                    s for s in lineage.get("scratches", [])
+                    if isinstance(s, dict) and s.get("day") == day]),
+                "rebuilds_used": lineage.get("rebuilds_used", 0)})
+        self._save_lineages(data)
+        append_event(self.journal, {
+            "type": "rebuild_scratch_classified", "semantic_id": sid,
+            "lineage_id": lid, "asset": bracket.get("asset"),
+            "side": bracket.get("side"), "classed_in": True,
+            "armed": lineage.get("status") != "retired",
+            "klass": klass, "level": level,
+            "cooloff_until": lineage.get("cooloff_until"),
+            "consecutive_sub_floor": lineage.get("consecutive_sub_floor"),
+            "scratches": len(lineage.get("scratches", [])),
+            "rebuilds_used": lineage.get("rebuilds_used", 0), **verdict})
+
+    def _arm_lineage(self, ln: dict, now: float) -> bool:
+        """Arm gate: fresh coherent signal + fee budget + day budget +
+        margin, then ONE resting GTC maker limit at the lineage level.
+        Arm is FREE (no budget commit) — the fill pays admission."""
+        asset, side = ln.get("asset"), ln.get("side")
+        if rbd.lineage_retired(
+                ln, now,
+                int(getattr(self.config, "rebuild_max_scratches_per_day", 3))
+                ) or rbd.max_rebuilds_reached(
+                ln, int(getattr(self.config, "rebuild_max_per_lineage", 2))):
+            ln["status"] = "retired"
+            append_event(self.journal, {
+                "type": "lineage_retired", "lineage_id": ln.get("lineage_id"),
+                "asset": asset, "side": side, "reason": "cap_at_arm"})
+            return True
+        sig = self._signal_cache.get((asset, side))
+        ttl = float(getattr(self.config, "rebuild_signal_ttl_s", 900.0))
+        if not sig or (now - float(sig.get("ts", 0.0))) > ttl:
+            self._journal_wait(ln, "no_fresh_signal", now)
+            return False
+        coh = sig.get("coh")
+        coh_big = ep.coh_big_for(
+            asset, now, base=float(getattr(self.config, "eval_coh_big", 7.0)
+                                   or 7.0),
+            tradfi=getattr(self.config, "eval_coh_big_tradfi", None),
+            tradfi_usopen=getattr(
+                self.config, "eval_coh_big_tradfi_usopen", None))
+        if coh is None or float(coh) < float(coh_big):
+            self._journal_wait(ln, "coherence_below_big", now,
+                               coh=coh, coh_big=coh_big)
+            return False
+        risk = float(ln.get("birth_risk_usd") or 0.0)
+        if ln.get("scratch_class") == "proven":
+            risk *= float(getattr(self.config, "rebuild_proven_risk_frac",
+                                  0.5))
+        if risk <= 0:
+            ln["status"] = "cancelled"
+            append_event(self.journal, {
+                "type": "rebuild_cancelled", "lineage_id": ln.get("lineage_id"),
+                "asset": asset, "side": side, "reason": "zero_risk"})
+            return True
+        try:
+            remaining = float(self.budget.remaining)
+        except Exception:
+            remaining = None
+        if remaining is None or float(remaining) < risk:
+            self._journal_wait(ln, "budget", now,
+                               remaining=remaining, risk=risk)
+            return False
+        try:
+            level_d = Decimal(str(ln["level"]))
+            stop_d = Decimal(str(ln["birth_stop"]))
+            dist = abs(level_d - stop_d)
+            if dist <= 0:
+                raise ValueError("degenerate level/stop")
+            min_qty, decimals = spec_for(asset)
+            qty = round_qty(Decimal(str(risk)) / dist, decimals)
+            if qty < min_qty:
+                raise ValueError(f"qty {qty} below min {min_qty}")
+        except Exception as exc:
+            ln["status"] = "cancelled"
+            append_event(self.journal, {
+                "type": "rebuild_cancelled", "lineage_id": ln.get("lineage_id"),
+                "asset": asset, "side": side,
+                "reason": "degenerate_geometry", "error": str(exc)})
+            return True
+        rebuild_notional = float(qty * level_d)
+        if not rbd.arm_fee_ok(
+                float(ln.get("scratch_notional") or 0.0), rebuild_notional,
+                ln.get("true_risk_usd"),
+                float(self.config.taker_fee_rate),
+                float(getattr(self.config, "rebuild_fee_budget_frac", 0.25))):
+            ln["status"] = "cancelled"
+            append_event(self.journal, {
+                "type": "rebuild_cancelled", "lineage_id": ln.get("lineage_id"),
+                "asset": asset, "side": side, "reason": "fee_budget",
+                "scratch_notional": ln.get("scratch_notional"),
+                "rebuild_notional": round(rebuild_notional, 6),
+                "true_risk_usd": ln.get("true_risk_usd")})
+            return True
+        equity = float(self.drawdown.state.equity) if self.drawdown.state else 0.0
+        if ep.margin_ok(self.config.profile, rebuild_notional, asset, equity,
+                        float(getattr(self.config, "eval_margin_cap_frac", 0.30)
+                              or 0.30)) is False:
+            self._journal_wait(ln, "margin", now,
+                               notional=round(rebuild_notional, 6),
+                               equity=equity)
+            return False
+        ts_ms = int(now * 1000)
+        order = {
+            "accountId": self.client.account_id,
+            "intentId": intent_ulid(self.client.account_id,
+                                    f"{asset}-rebuild", ts_ms),
+            "exchange": "hyperliquid",
+            "positionSide": "long" if side == "buy" else "short",
+            "productType": "perp",
+            "asset": asset, "base": asset, "quote": self.config.quote,
+            "type": "limit", "side": side, "timeInForce": "GTC",
+            "quantity": fmt(qty), "price": fmt(level_d),
+            "reduceOnly": False, "closePosition": False,
+        }
+        try:
+            placed = self.client.place_orders({"orders": [order]})
+        except ProprAPIError as exc:
+            # Venue reject: push the cooloff — never retry-spam a 4xx.
+            ln["cooloff_until"] = now + float(
+                getattr(self.config, "rebuild_cooloff_s", 300.0))
+            append_event(self.journal, {
+                "type": "rebuild_arm_failed", "lineage_id": ln.get("lineage_id"),
+                "asset": asset, "side": side, "error": str(exc),
+                "status_code": exc.status_code})
+            return True
+        except ProprUnknownState as exc:
+            found = None
+            try:
+                found = self.client.find_by_intent(order["intentId"])
+            except Exception:
+                pass
+            if not found:
+                ln["cooloff_until"] = now + float(
+                    getattr(self.config, "rebuild_cooloff_s", 300.0))
+                append_event(self.journal, {
+                    "type": "rebuild_arm_failed",
+                    "lineage_id": ln.get("lineage_id"), "asset": asset,
+                    "side": side, "error": f"UNKNOWN then absent: {exc}"})
+                return True
+            placed = [found]
+        ln["status"] = "armed"
+        ln["armed_ts"] = now
+        ln["order_id"] = (placed[0] or {}).get("orderId")
+        ln["intent_id"] = order["intentId"]
+        ln["qty"] = str(qty)
+        ln["risk_usd"] = risk
+        ln.pop("wait_reason", None)
+        append_event(self.journal, {
+            "type": "rebuild_armed", "lineage_id": ln.get("lineage_id"),
+            "asset": asset, "side": side, "level": str(level_d),
+            "birth_stop": str(stop_d), "quantity": str(qty),
+            "risk_usd": risk, "klass": ln.get("scratch_class"),
+            "coherence": coh, "rebuilds_used": ln.get("rebuilds_used", 0),
+            "order_id": ln.get("order_id")})
+        return True
+
+    def _cancel_lineage_order(self, ln: dict, reason: str) -> bool:
+        oid = ln.get("order_id")
+        if oid:
+            try:
+                self.client.cancel_order(oid)
+            except Exception as exc:
+                append_event(self.journal, {
+                    "type": "rebuild_cancel_failed",
+                    "lineage_id": ln.get("lineage_id"),
+                    "asset": ln.get("asset"), "reason": reason,
+                    "error": str(exc)})
+                return False
+        return True
+
+    def _tick_armed(self, ln: dict, now: float) -> bool:
+        """Watch loop for a resting order: staleness → cancel + re-cooloff;
+        TTL → cancel + re-cooloff; order gone with no position → cancel the
+        lineage (a venue-side fill with a live position is the reconcile
+        adoption path's job, which runs BEFORE this tick)."""
+        asset = ln.get("asset")
+        base = float(getattr(self.config, "rebuild_cooloff_s", 300.0))
+        mark = self._reload_mark(asset)
+        if mark is not None and rbd.level_crossed(
+                str(ln.get("side") or ""), mark, ln.get("level")):
+            # Knife guard: the level traded through unfilled — the defense
+            # is disproven. Cancel; do NOT re-cooloff (no re-arm at a
+            # broken level without a fresh scratch proving a new one).
+            if self._cancel_lineage_order(ln, "level_crossed"):
+                ln["status"] = "cancelled"
+                append_event(self.journal, {
+                    "type": "rebuild_cancelled",
+                    "lineage_id": ln.get("lineage_id"), "asset": asset,
+                    "side": ln.get("side"), "reason": "level_crossed",
+                    "mark": mark, "level": ln.get("level")})
+            return True
+        if mark is not None and rbd.stale(
+                mark, ln.get("level"),
+                float(getattr(self.config, "rebuild_stale_pct", 0.015))):
+            if self._cancel_lineage_order(ln, "stale"):
+                ln["status"] = "cooloff"
+                ln["cooloff_until"] = now + base
+                append_event(self.journal, {
+                    "type": "rebuild_cancelled",
+                    "lineage_id": ln.get("lineage_id"), "asset": asset,
+                    "side": ln.get("side"), "reason": "stale",
+                    "mark": mark, "level": ln.get("level")})
+            return True
+        if now - float(ln.get("armed_ts") or now) > float(
+                getattr(self.config, "rebuild_ttl_s", 14400.0)):
+            if self._cancel_lineage_order(ln, "ttl"):
+                ln["status"] = "cooloff"
+                ln["cooloff_until"] = now + base
+                append_event(self.journal, {
+                    "type": "rebuild_cancelled",
+                    "lineage_id": ln.get("lineage_id"), "asset": asset,
+                    "side": ln.get("side"), "reason": "ttl"})
+            return True
+        try:
+            orders = self.client.get_open_orders(base=asset)
+        except Exception:
+            return False  # read failure → hold the free leg
+        oid = ln.get("order_id")
+        if oid and any(o.get("orderId") == oid for o in orders):
+            return False
+        try:
+            pos = self.client.get_positions(status="open", base=asset)
+        except Exception:
+            pos = None
+        if pos:
+            return False  # adoption path owns the fill this reconcile
+        ln["status"] = "cancelled"
+        append_event(self.journal, {
+            "type": "rebuild_cancelled", "lineage_id": ln.get("lineage_id"),
+            "asset": asset, "side": ln.get("side"), "reason": "order_gone"})
+        return True
+
+    def tick_rebuilds(self, now: float | None = None) -> None:
+        """Conveyor tick (reconcile cadence). Runs even with the kill
+        switch OFF so armed venue orders are cancelled honestly."""
+        now = time.time() if now is None else now
+        data = self._lineages()
+        rows = data.get("lineages", [])
+        if not rows:
+            return
+        enabled = bool(getattr(self.config, "rebuild_enabled", True))
+        changed = False
+        for ln in rows:
+            status = ln.get("status")
+            if not enabled:
+                if status == "armed":
+                    if self._cancel_lineage_order(ln, "kill_switch"):
+                        ln["status"] = "cancelled"
+                        append_event(self.journal, {
+                            "type": "rebuild_cancelled",
+                            "lineage_id": ln.get("lineage_id"),
+                            "asset": ln.get("asset"), "side": ln.get("side"),
+                            "reason": "kill_switch"})
+                    changed = True
+                continue
+            if status == "cooloff":
+                if now < float(ln.get("cooloff_until") or 0.0):
+                    continue
+                if self._arm_lineage(ln, now):
+                    changed = True
+            elif status == "armed":
+                if self._tick_armed(ln, now):
+                    changed = True
+        if changed:
+            self._save_lineages(data)
+
+    def adopt_rebuild_fills(self, positions_list: list[dict]) -> None:
+        """B4: an armed lineage's resting limit filled venue-side. Adopt
+        the position as a fresh bracket at the rebuild geometry — the FILL
+        pays admission (budget commit happens here, never at arm) and
+        never-naked outranks everything (protection legs ride the same
+        pass; failure flattens)."""
+        if not bool(getattr(self.config, "rebuild_enabled", True)):
+            return
+        data = self._lineages()
+        armed = [l for l in data.get("lineages", [])
+                 if l.get("status") == "armed"]
+        if not armed:
+            return
+        open_assets = {b["asset"] for b in self.open_brackets()}
+        changed = False
+        now = time.time()
+        for pos in positions_list:
+            asset = pos.get("asset")
+            if not asset or asset in open_assets:
+                continue
+            ln = next((l for l in armed if l.get("asset") == asset), None)
+            if ln is None:
+                continue
+            pos_side = str(pos.get("positionSide") or pos.get("side")
+                           or "").lower()
+            want = "long" if ln.get("side") == "buy" else "short"
+            if pos_side and pos_side not in (want, ln.get("side")):
+                continue
+            side = str(ln["side"])
+            sid = semantic_id(str(self.client.account_id), asset,
+                              int(now * 1000))
+            try:
+                level_d = Decimal(str(ln["level"]))
+                stop_d = Decimal(str(ln["birth_stop"]))
+                venue_qty = Decimal(str(pos.get("quantity") or "0"))
+                if venue_qty <= 0:
+                    raise ValueError("zero venue qty")
+                pid = str(pos.get("positionId") or pos.get("id") or "")
+            except Exception as exc:
+                append_event(self.journal, {
+                    "type": "rebuild_adopt_skipped",
+                    "lineage_id": ln.get("lineage_id"), "asset": asset,
+                    "reason": "bad_geometry", "error": str(exc)})
+                continue
+            risk = float(ln.get("risk_usd") or ln.get("birth_risk_usd")
+                         or 0.0)
+            self.budget.commit(risk)
+            try:
+                body = build_bracket(
+                    account_id=self.client.account_id, asset=asset,
+                    side=side, quantity=str(venue_qty), entry_ref=str(level_d),
+                    stop_price=str(stop_d), ts_ms=int(now * 1000),
+                    quote=self.config.quote, entry_type="limit",
+                    ladder=DEFAULT_LADDER,
+                    fee_rate=str(self.config.taker_fee_rate))
+                legs = body["orders"][1:]
+                if pid:
+                    for leg in legs:
+                        leg["positionId"] = pid
+                placed = self.client.place_orders(
+                    {"orders": legs, "orderGroupId": body["orderGroupId"]})
+            except Exception as exc:
+                try:
+                    self.client.close_position(asset)
+                except Exception:
+                    pass
+                self.budget.release(risk, 0.0)
+                append_event(self.journal, {
+                    "type": "rebuild_adopt_protection_failed",
+                    "lineage_id": ln.get("lineage_id"), "asset": asset,
+                    "side": side, "error": str(exc)})
+                continue
+            entry_ref = str(pos.get("entryPrice") or level_d)
+            seed_block: dict[str, Any] = {}
+            if bool(getattr(self.config, "seed_tracker_enabled", True)):
+                try:
+                    rr1 = Decimal(str(DEFAULT_LADDER[0][0]))
+                    tp1 = tp_price(level_d, stop_d, rr1, side,
+                                   Decimal(str(self.config.taker_fee_rate)))
+                    seed_block = {
+                        "seed": {"qty": str(venue_qty),
+                                 "entry_ref": str(level_d),
+                                 "stop_price": str(stop_d),
+                                 "tp1_price": fmt(tp1),
+                                 "seed_r_usd": risk},
+                        "seed_tp1_reached": False,
+                        "fill_prices": [str(level_d)],
+                    }
+                except Exception:
+                    seed_block = {}
+            reg = self._registry()
+            reg["brackets"].append({
+                "semantic_id": sid,
+                "group_id": body["orderGroupId"],
+                "asset": asset, "side": side, "family": ln.get("family"),
+                "quantity": str(venue_qty), "risk_usd": risk,
+                "entry_ref": entry_ref, "stop_price": str(stop_d),
+                "current_stop": str(stop_d), "be_armed": False,
+                "reloads": 0,
+                "coherence_at_entry": (self._signal_cache.get(
+                    (asset, side)) or {}).get("coh"),
+                "lineage_id": ln.get("lineage_id"),
+                "order_ids": [o.get("orderId") for o in placed],
+                "intents": [o["intentId"] for o in body["orders"][1:]],
+                "opened_ts": now, "absence_count": 0, "status": "open",
+                **seed_block,
+            })
+            self._save_registry(reg)
+            ln["status"] = "filled"
+            ln["rebuilds_used"] = int(ln.get("rebuilds_used", 0) or 0) + 1
+            ln["filled_ts"] = now
+            changed = True
+            append_event(self.journal, {
+                "type": "rebuild_adopted", "semantic_id": sid,
+                "lineage_id": ln.get("lineage_id"), "asset": asset,
+                "side": side, "level": str(level_d),
+                "birth_stop": str(stop_d), "quantity": str(venue_qty),
+                "risk_usd": risk,
+                "rebuilds_used": ln.get("rebuilds_used"),
+                "scratches": len(ln.get("scratches", []))})
+        if changed:
+            self._save_lineages(data)
+
+    def rebuild_on_signal(self, asset: str, side: str, coherence: Any,
+                          entry_px: Any) -> None:
+        """Signal-plane splice: (1) ALWAYS refresh the coherence cache —
+        the arm gate's evidence feed; (2) an armed same-side lineage
+        reprices to a strictly better fresh level (the tap and the
+        conveyor never fight); (3) an opposite-side signal is a thesis
+        flip — cancel + close the lineage."""
+        if not bool(getattr(self.config, "rebuild_enabled", True)):
+            return
+        now = time.time()
+
+        def _f(v):
+            try:
+                x = float(v)
+                return x if x == x else None
+            except (TypeError, ValueError):
+                return None
+
+        coh, px = _f(coherence), _f(entry_px)
+        if px is not None:
+            self._signal_cache[(asset, side)] = {
+                "ts": now, "coh": coh, "entry_px": px}
+        data = self._lineages()
+        rows = [l for l in data.get("lineages", [])
+                if l.get("asset") == asset
+                and l.get("status") in ("armed", "cooloff")]
+        if not rows:
+            return
+        changed = False
+        for ln in rows:
+            if ln.get("side") == side:
+                if (ln.get("status") == "armed" and px is not None
+                        and rbd.better_than_level(side, px, ln.get("level"))):
+                    old = ln.get("level")
+                    if self._cancel_lineage_order(ln, "reprice"):
+                        ln["level"] = px
+                        ln["status"] = "cooloff"
+                        ln["cooloff_until"] = now
+                        ln.pop("wait_reason", None)
+                        append_event(self.journal, {
+                            "type": "rebuild_repriced",
+                            "lineage_id": ln.get("lineage_id"), "asset": asset,
+                            "side": side, "old_level": old, "new_level": px,
+                            "coherence": coh})
+                        changed = True
+            else:
+                if ln.get("status") == "armed":
+                    self._cancel_lineage_order(ln, "thesis_flip")
+                ln["status"] = "cancelled"
+                append_event(self.journal, {
+                    "type": "rebuild_thesis_flip",
+                    "lineage_id": ln.get("lineage_id"), "asset": asset,
+                    "side": ln.get("side"), "flip_side": side,
+                    "coherence": coh})
+                changed = True
+        if changed:
+            self._save_lineages(data)
+
+    def sweep_stop_twins(self, bracket: dict) -> None:
+        """A4: one position = one stop. Cancel stop_market twins on the
+        bracket's asset, keeping the trigger == current_stop (else the
+        newest). Parse-ambiguous rows skip — never cancel blind."""
+        if not bool(getattr(self.config, "stop_twin_sweep_enabled", True)):
+            return
+        asset = bracket.get("asset")
+        try:
+            orders = self.client.get_open_orders(base=asset)
+        except Exception:
+            return
+        stops = [o for o in orders
+                 if o.get("type") == "stop_market" and o.get("orderId")]
+        if len(stops) <= 1:
+            return
+        cur = bracket.get("current_stop") or bracket.get("stop_price")
+        if cur is None:
+            return  # ambiguous keeper — skip
+        cur = str(cur)
+        exact = [o for o in stops if str(o.get("triggerPrice") or "") == cur]
+        keeper = exact[0] if exact else stops[-1]
+        cancelled: list[str] = []
+        for o in stops:
+            oid = o.get("orderId")
+            if oid == keeper.get("orderId"):
+                continue
+            try:
+                self.client.cancel_order(oid)
+                cancelled.append(oid)
+            except Exception:
+                pass
+        if cancelled:
+            append_event(self.journal, {
+                "type": "stop_twin_swept",
+                "semantic_id": bracket.get("semantic_id"),
+                "asset": asset, "kept": keeper.get("orderId"),
+                "cancelled": cancelled})
 
     def trail_bracket(self, bracket: dict, position: dict,
-                      mark: float | None) -> bool:
+                      mark: float | None,
+                      state: dict | None = None) -> bool:
         """HL-mark trailing (spec §3.8 build 2): rungs breakeven+fees @1R,
         lock 1R @2R, tighten-only. Shared mfe_peak_r ≥ eval_be_arm_r floor
         before any rung (BTC #2 birth-trail class). mark=None (stale/
         absent HL) -> no-op, the uPnL breakeven arm stays the only trigger
         — fail-open bit-for-bit. The mark drives the trigger ONLY; risk
-        math never sees it. Call after rebase_entry_from_venue."""
+        math never sees it. Call after rebase_entry_from_venue.
+
+        Offense compose (ATS-198): after early_tighten, optionally require
+        Mid MFE proof via offense_state.trail_after_mfe_ok. Kill
+        PROP_OFFENSE_TRAIL_AFTER_MFE=0 → legacy. Never edits early_tighten.
+        """
         if self.config.profile != "evaluation" or mark is None:
             return False
         if not isinstance(position, dict):
@@ -1253,14 +2589,36 @@ class ProprExecutor:
                              or 0.5))
         if target is None:
             return False
+        if not self._early_tighten_ok(bracket, "trail"):
+            return False
+        if (bool(getattr(self.config, "offense_state_enabled", True))
+                and bool(getattr(
+                    self.config, "offense_trail_after_mfe_enabled", True))):
+            _ok_t, _det = ofs.trail_after_mfe_ok(
+                bracket, state,
+                enabled=True,
+                arm_r=float(getattr(self.config, "eval_be_arm_r", 0.5)
+                            or 0.5))
+            if not _ok_t:
+                now = time.time()
+                last = float(bracket.get("_offense_trail_log_ts") or 0.0)
+                if now - last >= 60.0:
+                    bracket["_offense_trail_log_ts"] = now
+                    append_event(self.journal, {
+                        "type": "offense_trail_blocked",
+                        "semantic_id": sid,
+                        "asset": bracket.get("asset"),
+                        **{k: v for k, v in _det.items() if v is not None},
+                    })
+                return False
         venue_qty = Decimal(str(position.get("quantity") or "0"))
         if venue_qty <= 0:
             return False
-        ok = self.resize_protection(
+        ok = self._stop_resize(
             bracket, venue_qty, str(position.get("positionId") or ""),
-            trigger_override=str(target))
-        if ok is None:
-            return False  # backoff defer — no trail_failed spam
+            str(target), stage="trail")
+        if ok is None or ok == "held":
+            return False  # backoff defer / arbiter hold — no spam
         append_event(self.journal, {
             "type": "trail_tightened" if ok else "trail_failed",
             "semantic_id": sid, "asset": bracket.get("asset"),
@@ -1281,6 +2639,54 @@ class ProprExecutor:
         # H1 heal: biconditional be_armed ↔ stop_locks_entry (false-neg).
         self.heal_be_armed_stamp(bracket)
         return True
+
+    def track_excursions(self, bracket: dict, mark: float | None) -> bool:
+        """Per-tick MFE peak + MAE trough ratchet (2026-11-17).
+
+        WHY: the M3 shield-q measurement needs the close journal to carry
+        mfe_peak_r AND mae_trough_r; the trough is lower-only, first mark
+        seeds it. Kill OFF → False, bracket untouched (legacy bit-for-bit).
+        True when the bracket mutated (registry must flush)."""
+        if not bool(getattr(self.config, "mae_tracker_enabled", True)):
+            return False
+        if mark is None or bracket.get("status") != "open":
+            return False
+        prev_peak = bracket.get("mfe_peak_r")
+        prev_trough = bracket.get("mae_trough_r")
+        ep.ratchet_mfe_peak_r(bracket, mark)
+        ep.ratchet_mae_trough_r(bracket, mark)
+        return (bracket.get("mfe_peak_r") != prev_peak
+                or bracket.get("mae_trough_r") != prev_trough)
+
+    def track_rebound(self, bracket: dict, mark: float | None) -> bool:
+        """Underwater-recovery cycle tracker (2026-11-17).
+
+        WHY: coins that dip and recover repeatedly are showing defended
+        levels; the cycle count rides the registry row into the close
+        journal so the cohort planes (loss_veto / edge_boost) can price
+        mean-reversion resilience. Kill OFF → False, bracket untouched.
+        True when the bracket mutated (registry must flush)."""
+        if not bool(getattr(self.config, "rebound_tracker_enabled", True)):
+            return False
+        if mark is None or bracket.get("status") != "open":
+            return False
+        mutated, recovered = rb.track_rebound(
+            bracket, mark,
+            arm_r=float(getattr(self.config, "rebound_arm_r", 0.5) or 0.5),
+            recover_r=float(getattr(
+                self.config, "rebound_recover_r", 0.0) or 0.0))
+        if recovered:
+            append_event(self.journal, {
+                "type": "rebound_recovered",
+                "semantic_id": bracket.get("semantic_id"),
+                "asset": bracket.get("asset"),
+                "side": bracket.get("side"),
+                "rebound_count": bracket.get("rebound_count"),
+                "mark": mark,
+                "mfe_peak_r": bracket.get("mfe_peak_r"),
+                "mae_trough_r": bracket.get("mae_trough_r"),
+            })
+        return mutated
 
     def sharpen_mfe_bracket(self, bracket: dict, position: dict,
                             mark: float | None) -> bool:
@@ -1314,6 +2720,36 @@ class ProprExecutor:
         if target is None:
             ep.ratchet_mfe_peak_r(bracket, mark)
             return False
+        if not self._early_tighten_ok(bracket, "mfe_sharpen"):
+            return False
+        # Rebound suppression (2026-11-17): a rebound-qualified bracket
+        # currently UNDERWATER may not be sharpened past entry into the
+        # dip it historically recovers from. Decline-only — never loosens.
+        # Kill PROP_REBOUND_SHARPEN_GUARD=0 → legacy sharpen bit-for-bit.
+        if (bool(getattr(self.config, "rebound_sharpen_guard_enabled", True))
+                and rb.sharpen_suppressed(
+                    bracket, mark, target,
+                    min_count=int(getattr(
+                        self.config, "rebound_min_count", 2) or 2))):
+            # Throttled (audit 2026-11-17): this fires every tick while a
+            # qualified bracket sits underwater with a past-entry target —
+            # ~240 events/hr/bracket unthrottled.
+            now = time.time()
+            ttl = float(getattr(
+                self.config, "rebound_suppress_log_ttl_s", 300.0) or 300.0)
+            last = bracket.get("_rebound_suppress_log_ts") or 0.0
+            if now - float(last) >= ttl:
+                bracket["_rebound_suppress_log_ts"] = now
+                append_event(self.journal, {
+                    "type": "rebound_sharpen_suppressed",
+                    "semantic_id": bracket.get("semantic_id"),
+                    "asset": bracket.get("asset"),
+                    "side": bracket.get("side"),
+                    "mark": mark, "target": str(target),
+                    "previous_stop": bracket.get("current_stop"),
+                    "rebound_count": bracket.get("rebound_count"),
+                })
+            return False
         sid = bracket.get("semantic_id", "")
         venue_qty = Decimal(str(position.get("quantity") or "0"))
         if venue_qty <= 0:
@@ -1324,11 +2760,11 @@ class ProprExecutor:
         frac = banked_frac if banked else base_frac
         floor_label, floor_residual = ep.mfe_floor_dollars(
             bracket, floor_frac=frac, min_floor_usd=min_floor)
-        ok = self.resize_protection(
+        ok = self._stop_resize(
             bracket, venue_qty, str(position.get("positionId") or ""),
-            trigger_override=str(target))
-        if ok is None:
-            return False  # backoff defer — no mfe_sharpen_failed spam
+            str(target), stage="mfe_sharpen")
+        if ok is None or ok == "held":
+            return False  # backoff defer / arbiter hold — no failed spam
         append_event(self.journal, {
             "type": "mfe_sharpened" if ok else "mfe_sharpen_failed",
             "semantic_id": sid, "asset": bracket.get("asset"),
@@ -1359,13 +2795,11 @@ class ProprExecutor:
 
     def lock_live_peak(self, bracket: dict, position: dict,
                        mark: float | None) -> bool:
-        """Live-USD peak lock (PROP_LIVE_PEAK_LOCK, Governor 2026-11-15).
+        """Live-USD + R-rung peak lock (PROP_LIVE_PEAK_LOCK).
 
-        The birth-R exit stack is quantity-blind: after tap_reload grows
-        the position, mfe_peak_r stays frozen below the rungs while the
-        REAL peak USD (venue uPnL) is multiples of birth risk. This locks
-        rung-fractions of the live peak off the CURRENT venue quantity.
-        Kill OFF (default) → always False, zero state writes."""
+        USD rungs catch reload-grown runners (LTC class). ATS-201 R-rungs
+        (PROP_LIVE_PEAK_LOCK_RUNGS_R) awaken Mid tickets whose peak$ never
+        cleared the $30 USD floor. Kill OFF → always False, zero state."""
         if not bool(getattr(self.config, "live_peak_lock_enabled", False)):
             return False
         if self.config.profile != "evaluation" or mark is None:
@@ -1382,27 +2816,90 @@ class ProprExecutor:
                 return False  # dust qty — resize no-ops; stay silent
         except Exception:
             return False
+        from .brains import bank_mfe_policy as bmp
+        # MFP per-position unrealizedPnl plane is dark — literal "0" on
+        # every leg. Exact-zero read floors every lock at
+        # floor_through_mark (NBIS class). Pass None so mark-implied
+        # fallback engages. Propr keeps bit-for-bit (0.0 is a real read).
+        live_upnl_raw = position.get("unrealizedPnl")
+        live_upnl = live_upnl_raw
+        if str(getattr(self.config, "venue", "propr") or "").lower() == "mfp":
+            try:
+                if live_upnl is not None and float(live_upnl) == 0.0:
+                    live_upnl = None
+            except (TypeError, ValueError):
+                pass
+        rungs_r_raw = getattr(self.config, "live_peak_lock_rungs_r", "") or ""
+        rungs_r = bmp.parse_rungs_r(rungs_r_raw) if str(rungs_r_raw).strip() else None
+        # Quant seal (2026-11-30): residual_floor must reach the verdict
+        # (was dead — always False → Mid/park peak$ < min_floor → FTM).
+        detail: dict = {}
         target = ep.live_peak_lock_verdict(
             self.config.profile, bracket, mark, venue_qty,
-            position.get("unrealizedPnl"),
+            live_upnl,
             enabled=True,
+            rungs_r=rungs_r,
             min_floor_usd=float(getattr(
-                self.config, "live_peak_lock_min_floor_usd", 20.0) or 20.0))
+                self.config, "live_peak_lock_min_floor_usd", 20.0) or 20.0),
+            upnl_waiver_enabled=bool(getattr(
+                self.config, "live_peak_lock_upnl_waiver", True)),
+            residual_floor=bool(getattr(
+                self.config, "live_peak_lock_residual_floor", False)),
+            detail_out=detail)
         if target is None:
+            # Measure register: would-be R/USD arm blocked by through-mark
+            # or below-rung — throttle so journals stay readable.
+            if detail.get("lock_frac") is not None or detail.get("path"):
+                now = time.time()
+                last = float(bracket.get("_live_peak_would_log_ts") or 0.0)
+                if now - last >= 60.0:
+                    bracket["_live_peak_would_log_ts"] = now
+                    append_event(self.journal, {
+                        "type": "live_peak_would_lock",
+                        "semantic_id": sid,
+                        "asset": bracket.get("asset"),
+                        "mark": mark,
+                        "reason": detail.get("reason") or "no_target",
+                        "path": detail.get("path"),
+                        "lock_frac": detail.get("lock_frac"),
+                        "mfe_peak_r": detail.get("mfe_peak_r") or bracket.get(
+                            "mfe_peak_r"),
+                        "peak_usd_r": detail.get("peak_usd_r"),
+                        "peak_usd_live": detail.get("peak_usd_live")
+                        or bracket.get("mfe_peak_usd_live"),
+                        "floor_usd": detail.get("floor_usd"),
+                        "live_upnl_raw": live_upnl_raw,
+                        "live_upnl_used": live_upnl,
+                        "live_upnl": live_upnl_raw,
+                        "residual_floor": detail.get("residual_floor"),
+                    })
             return False
-        ok = self.resize_protection(
+        if not self._early_tighten_ok(bracket, "live_peak"):
+            return False
+        ok = self._stop_resize(
             bracket, venue_qty, str(position.get("positionId") or ""),
-            trigger_override=str(target))
-        if ok is None:
-            return False  # backoff defer — no live_peak_lock_failed spam
+            str(target), stage="live_peak")
+        if ok is None or ok == "held":
+            return False  # backoff defer / arbiter hold — no failed spam
         append_event(self.journal, {
             "type": "live_peak_locked" if ok else "live_peak_lock_failed",
             "semantic_id": sid, "asset": bracket.get("asset"),
             "mark": mark, "target": str(target),
             "previous_stop": bracket.get("current_stop"),
             "mfe_peak_usd_live": bracket.get("mfe_peak_usd_live"),
-            "live_upnl": position.get("unrealizedPnl"),
+            "live_upnl_raw": live_upnl_raw,
+            "live_upnl_used": live_upnl,
+            "live_upnl": live_upnl_raw,
             "venue_qty": str(venue_qty),
+            "path": detail.get("path"),
+            "lock_frac": detail.get("lock_frac"),
+            "mfe_peak_r": detail.get("mfe_peak_r") or bracket.get(
+                "mfe_peak_r"),
+            "peak_usd_r": detail.get("peak_usd_r"),
+            "floor_usd": detail.get("floor_usd"),
+            "floor_orig_usd": detail.get("floor_orig_usd"),
+            "residual_floor": detail.get("residual_floor"),
+            "waived": detail.get("reason") == "upnl_frac_waiver",
         })
         if not ok:
             return False
@@ -1414,6 +2911,73 @@ class ProprExecutor:
             bracket["be_armed"] = True
         self.heal_be_armed_stamp(bracket)
         return True
+
+    def harvest_offense_partial(
+            self, bracket: dict, position: dict,
+            state: dict | None = None) -> bool:
+        """State-gated R-rung qty partial (ATS-197 right-tail bank).
+
+        Additive — does not edit Bank-MFE peak/partial stop writers.
+        Kill PROP_OFFENSE_PARTIAL=0 / PROP_OFFENSE_STATE=0 → no-op.
+        Sticky apex stands neighbour down under twin_hot.
+        """
+        if not (bool(getattr(self.config, "offense_state_enabled", True))
+                and bool(getattr(self.config, "offense_partial_enabled", True))):
+            return False
+        if self.config.profile != "evaluation":
+            return False
+        if not isinstance(position, dict) or not isinstance(bracket, dict):
+            return False
+        is_apex = self._offense_apex(state, bracket)
+        plan = ofs.r_partial_verdict(
+            bracket, state,
+            enabled=True,
+            rungs=getattr(self.config, "offense_partial_rungs_r", ""),
+            is_apex_seat=is_apex,
+            sticky_apex_enabled=bool(getattr(
+                self.config, "offense_sticky_apex_enabled", True)),
+            runner_floor_frac=float(getattr(
+                self.config, "offense_runner_floor_frac", 0.5)),
+            birth_frac_enabled=bool(getattr(
+                self.config, "offense_partial_birth_frac_enabled", True)))
+        if plan is None:
+            return False
+        reduce_qty = float(plan["reduce_qty"])
+        if reduce_qty <= 0:
+            return False
+        sid = bracket.get("semantic_id", "")
+        try:
+            self.client.reduce_position(bracket["asset"], reduce_qty)
+        except Exception as exc:
+            append_event(self.journal, {
+                "type": "offense_partial_failed",
+                "semantic_id": sid, "asset": bracket.get("asset"),
+                "trigger_r": plan["trigger_r"], "frac": plan["frac"],
+                "reduce_qty": reduce_qty, "error": str(exc)[:160],
+            })
+            return False
+        paid = list(bracket.get("offense_partial_rungs") or [])
+        paid.append(float(plan["trigger_r"]))
+        bracket["offense_partial_rungs"] = paid
+        if plan.get("birth_qty"):
+            bracket["birth_qty"] = plan["birth_qty"]
+        append_event(self.journal, {
+            "type": "offense_partial_banked",
+            "semantic_id": sid, "asset": bracket.get("asset"),
+            "side": bracket.get("side"),
+            "trigger_r": plan["trigger_r"], "frac": plan["frac"],
+            "reduce_qty": reduce_qty,
+            "mfe_peak_r": plan.get("mfe_peak_r"),
+            "birth_qty": plan.get("birth_qty"),
+            "qty_after": plan.get("qty_after"),
+            "runner_frac_after": plan.get("runner_frac_after"),
+            "rung_id": plan.get("rung_id"),
+            "phase": plan.get("phase"),
+            "scrape_day": plan.get("scrape_day"),
+            "apex": is_apex,
+        })
+        return True
+
 
     def harvest_runner_bank_floor(self, bracket: dict, position: dict,
                                   mark: float | None) -> bool:
@@ -1430,6 +2994,8 @@ class ProprExecutor:
                 self.config, "bank_protect_min_usd", 20.0) or 20.0))
         if target is None:
             return False
+        if not self._early_tighten_ok(bracket, "runner_harvest"):
+            return False
         sid = bracket.get("semantic_id", "")
         venue_qty = Decimal(str(position.get("quantity") or "0"))
         if venue_qty <= 0:
@@ -1440,11 +3006,11 @@ class ProprExecutor:
                 return False  # dust qty — resize no-ops; stay silent
         except Exception:
             return False
-        ok = self.resize_protection(
+        ok = self._stop_resize(
             bracket, venue_qty, str(position.get("positionId") or ""),
-            trigger_override=str(target))
-        if ok is None:
-            return False  # backoff defer — no runner_bank_harvest_failed spam
+            str(target), stage="runner_harvest")
+        if ok is None or ok == "held":
+            return False  # backoff defer / arbiter hold — no failed spam
         append_event(self.journal, {
             "type": "runner_bank_harvested" if ok else "runner_bank_harvest_failed",
             "semantic_id": sid, "asset": bracket.get("asset"),
@@ -1479,6 +3045,7 @@ class ProprExecutor:
         bkey = ab.resize_key(str(sid or ""))
 
         def _fail(stage: str, exc: Exception) -> bool:
+            self._last_resize_refusal = f"{stage}:{exc}"
             if ab.is_rate_limited(exc) and bkey:
                 payload = self.act_backoff.note_rate_limit(bkey)
                 if payload:
@@ -1490,11 +3057,14 @@ class ProprExecutor:
                 "asset": asset, "stage": stage, "error": str(exc)})
             return False
 
+        self._last_resize_refusal = None
         # Flat / dust — nothing to protect (avoids qty≤0 venue rejects).
         try:
             if Decimal(str(venue_qty)) <= 0:
+                self._last_resize_refusal = "venue_qty_zero"
                 return False
         except Exception:
+            self._last_resize_refusal = "venue_qty_parse"
             return False
 
         # 429 act-backoff: skip place while account/key cooling.
@@ -1513,6 +3083,8 @@ class ProprExecutor:
             _, decimals = spec_for(asset)
             qty = round_qty(Decimal(venue_qty), decimals)
             if qty <= 0:
+                self._last_resize_refusal = (
+                    f"round_qty_zero:{venue_qty}@{decimals}dp")
                 return False
             stop_src = trigger_override or prev_stop or bracket["stop_price"]
             trigger = fmt(Decimal(str(stop_src)))
