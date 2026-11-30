@@ -1801,6 +1801,32 @@ class ProprExecutor:
         if self.config.profile != "evaluation":
             return BracketResult(ok=False, semantic_id=sid,
                                  reason="reload is eval-profile only")
+        # Mixed-book add freeze on reload (2026-11-30): HOLD/TIGHTEN
+        # doctrine forbids re-spending into a κ-high β-cancel family.
+        # Same chokepoint as place_bracket. Kill PROP_MIXED_BOOK_ARBITER=0
+        # or PROP_MIXED_BOOK_ADMISSION_FREEZE=0.
+        if (bool(getattr(self.config, "mixed_book_arbiter_enabled", True))
+                and bool(getattr(
+                    self.config, "mixed_book_admission_freeze_enabled",
+                    True))):
+            from .brains import mixed_book_arbiter as mba
+            _freeze = mba.admission_freeze_verdict(
+                True,
+                str(bracket.get("asset") or ""),
+                str(bracket.get("side") or ""),
+                self.open_brackets(),
+                kappa_min=float(getattr(
+                    self.config, "mixed_book_kappa_min", 0.50) or 0.50))
+            if _freeze:
+                append_event(self.journal, {
+                    "type": "mixed_book_add_freeze",
+                    "semantic_id": bracket.get("semantic_id"),
+                    "asset": bracket.get("asset"),
+                    "side": bracket.get("side"),
+                    "reason": _freeze,
+                    "site": "reload"})
+                return BracketResult(ok=False, semantic_id=sid,
+                                     reason=_freeze)
         # BTC 30→15 doctrine: once MFE floor armed, prefer bank + stand
         # down re-add while price attacks the floor (not martingale).
         if ep.mfe_floor_standdown_reload(

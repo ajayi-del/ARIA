@@ -33,12 +33,16 @@ from prop_harness.brains.mixed_book_arbiter import (
     W_COH,
     W_MAE,
     W_MFE,
+    W_RUNG,
+    account_rung_threshold_mult,
     admission_freeze_verdict,
     dominance_score,
+    mfe_rung_tier,
     mixed_book_verdict,
     net_book_pnl_at_be,
     side_dominance,
 )
+from prop_harness.brains import mixed_book_learn as mbl
 
 
 NOW = 1_700_010_000.0  # fixed clock for deterministic tests
@@ -73,10 +77,10 @@ class TestDominanceScore:
         assert d == pytest.approx(0.0)
 
     def test_full_marks(self):
-        """coh=10, mfe=2.0R, age=3600s, mae=0 → score = sum of weights = 1.0."""
+        """coh=10, mfe=2.0R (tier 3), age=3600s, mae=0 → positive weights sum."""
         leg = _leg(coh=10.0, mfe_r=2.0, mae_r=0.0, age_s=3600.0)
         d = dominance_score(leg, now=NOW)
-        assert d == pytest.approx(W_COH + W_MFE + W_AGE)  # 0.80
+        assert d == pytest.approx(W_COH + W_MFE + W_RUNG + W_AGE)
 
     def test_bad_mae_penalizes(self):
         """Deep MAE subtracts from dominance."""
@@ -85,7 +89,7 @@ class TestDominanceScore:
         d_clean = dominance_score(clean, now=NOW)
         d_dirty = dominance_score(dirty, now=NOW)
         assert d_clean > d_dirty
-        assert d_clean - d_dirty == pytest.approx(W_MAE)  # 0.20 penalty
+        assert d_clean - d_dirty == pytest.approx(W_MAE)
 
     def test_coherence_dominates(self):
         """Higher coherence leg scores higher, all else equal."""
@@ -103,8 +107,9 @@ class TestDominanceScore:
         """Scores clamp: coh capped at 10, mfe at 2.0R, mae at 1.0R."""
         over = _leg(coh=15.0, mfe_r=5.0, mae_r=-3.0, age_s=10000.0)
         d = dominance_score(over, now=NOW)
-        # coh=10/10×0.4=0.4, mfe=2/2×0.3=0.3, age=1.0×0.1=0.1, mae=1.0×0.2=-0.2
-        assert d == pytest.approx(0.4 + 0.3 + 0.1 - 0.2)
+        # coh=1×0.35, mfe=1×0.25, rung=1×0.15, age=1×0.10, mae=1×0.15
+        assert d == pytest.approx(
+            W_COH + W_MFE + W_RUNG + W_AGE - W_MAE)
 
     def test_negative_score_possible(self):
         """Zero coh + zero mfe + deep MAE → negative."""
@@ -461,3 +466,101 @@ class TestRealClasses:
         assert result["whipsaw_cost"] > 0
         # The tax is real — concentration > diversification here
         assert result["worst_case_pnl"] < 0
+
+
+# ════════════════════════════════════════════════════════════════════════
+# T8 — position rungs × account rungs (quant coupling)
+# ════════════════════════════════════════════════════════════════════════
+
+
+class TestRungCoupling:
+    def test_mfe_rung_tiers(self):
+        assert mfe_rung_tier(0.0) == 0
+        assert mfe_rung_tier(0.49) == 0
+        assert mfe_rung_tier(0.5) == 1
+        assert mfe_rung_tier(1.0) == 2
+        assert mfe_rung_tier(2.0) == 3
+
+    def test_runner_beats_unproven_on_rung_term(self):
+        unproven = _leg(coh=4.0, mfe_r=0.1)
+        runner = _leg(coh=4.0, mfe_r=1.2)
+        assert dominance_score(runner, now=NOW) > dominance_score(
+            unproven, now=NOW)
+
+    def test_account_rung_scrape_lowers_delta_bar(self):
+        d0, k0 = account_rung_threshold_mult("R0")
+        d3, k3 = account_rung_threshold_mult("R3")
+        assert d0 < 1.0 and k0 < 1.0
+        assert d3 > 1.0
+
+    def test_schelling_harvest_runner_vs_unproven(self):
+        """Runner+ strong / pre-Mid weak → HARVEST even on soft Δ."""
+        strong = _leg(asset="xyz:INTC", side="buy", coh=4.0, mfe_r=1.2,
+                      mae_r=-0.05, risk=10.0, age_s=1200.0)
+        weak = _leg(asset="xyz:AMD", side="sell", coh=3.8, mfe_r=0.05,
+                    mae_r=-0.1, risk=10.0, age_s=1000.0)
+        # Soft delta_min so continuous D alone would HOLD
+        vs = mixed_book_verdict(
+            True, [strong, weak], now=NOW, delta_min=0.50,
+            account_rung="R1")
+        assert len(vs) == 1
+        assert vs[0]["verdict"] == HARVEST_WEAK
+        assert vs[0]["strong_rung_tier"] >= 2
+        assert vs[0]["weak_rung_tier"] == 0
+
+    def test_r3_patience_keeps_hold_on_soft_delta_both_mid(self):
+        buy = _leg(asset="xyz:INTC", side="buy", coh=5.0, mfe_r=0.6,
+                   mae_r=-0.1, risk=10.0, age_s=1200.0)
+        sell = _leg(asset="xyz:AMD", side="sell", coh=4.8, mfe_r=0.55,
+                    mae_r=-0.1, risk=10.0, age_s=1100.0)
+        vs = mixed_book_verdict(
+            True, [buy, sell], now=NOW, delta_min=0.50,
+            account_rung="R3")
+        assert len(vs) == 1
+        assert vs[0]["verdict"] == HOLD
+
+
+# ════════════════════════════════════════════════════════════════════════
+# T9 — learning / self-improvement
+# ════════════════════════════════════════════════════════════════════════
+
+
+class TestMixedBookLearn:
+    def test_kill_returns_priors(self):
+        p = mbl.resolve_params(
+            {"n": 100, "delta_min": 0.05}, enabled=False)
+        assert p["delta_min"] == pytest.approx(DEFAULT_DELTA_MIN)
+        assert p["_meta"]["learned"] is False
+
+    def test_low_n_fail_closed_to_prior(self):
+        p = mbl.resolve_params(
+            {"n": 3, "delta_min": 0.05}, min_n=8, enabled=True)
+        assert p["delta_min"] == pytest.approx(DEFAULT_DELTA_MIN)
+        assert p["_meta"]["learned"] is False
+
+    def test_shrink_binds_at_min_n(self):
+        art = mbl.build_artifact([
+            {"verdict": HARVEST_WEAK, "label": "harvest_correct",
+             "score": 2.0, "delta": 0.10, "kappa": 0.9},
+            {"verdict": HOLD, "label": "hold_whipsaw",
+             "score": -3.0, "delta": 0.08, "kappa": 0.85},
+        ] * 5)
+        assert art["n"] >= 8
+        p = mbl.resolve_params(art, min_n=8, enabled=True)
+        assert p["_meta"]["learned"] is True
+        # Hat pulled Δ down toward missed-harvest / correct-harvest band
+        assert p["delta_min"] < DEFAULT_DELTA_MIN + 1e-9
+
+    def test_grade_schelling_hold_whipsaw_heavier(self):
+        ep = {"verdict": HOLD, "delta": 0.12, "kappa": 1.0,
+              "strong_rung_tier": 2, "weak_rung_tier": 0}
+        g = mbl.grade_episode(ep, whipsaw_cost=4.0)
+        assert g["schelling"] is True
+        assert g["score"] == pytest.approx(-4.0 * 1.5)
+
+    def test_grade_harvest_correct(self):
+        ep = {"verdict": HARVEST_WEAK, "delta": 0.2, "kappa": 1.0,
+              "strong_rung_tier": 2, "weak_rung_tier": 0}
+        g = mbl.grade_episode(ep, strong_pnl=5.0, weak_pnl=-1.0)
+        assert g["label"] == "harvest_correct"
+        assert g["score"] == pytest.approx(6.0 * 1.25)

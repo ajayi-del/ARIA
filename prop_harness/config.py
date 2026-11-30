@@ -281,6 +281,11 @@ class PropConfig:
     mixed_book_d_floor: float = 0.20
     mixed_book_age_min_s: float = 300.0
     mixed_book_admission_freeze_enabled: bool = True
+    # Empirical-Bayes self-improvement on (κ,Δ,D_floor,weights). Artifact
+    # at state_root/mixed_book_learn.json. PROP_MIXED_BOOK_LEARN=0 = priors.
+    mixed_book_learn_enabled: bool = True
+    mixed_book_learn_min_n: int = 8
+    mixed_book_learn_k: float = 20.0
     cost_risk_max_frac: float = 0.10
     # Crypto co-move / single-β gate (Dayo 2026-11-10): refuse opposite-
     # signed crypto adds vs the live book's dominant direction (net signed
@@ -982,6 +987,9 @@ class PropConfig:
             mixed_book_age_min_s=f("MIXED_BOOK_AGE_MIN_S", 300.0),
             mixed_book_admission_freeze_enabled=b(
                 "MIXED_BOOK_ADMISSION_FREEZE", True),
+            mixed_book_learn_enabled=b("MIXED_BOOK_LEARN", True),
+            mixed_book_learn_min_n=i("MIXED_BOOK_LEARN_MIN_N", 8),
+            mixed_book_learn_k=f("MIXED_BOOK_LEARN_K", 20.0),
             cost_risk_max_frac=f("COST_RISK_MAX_FRAC", 0.10),
             crypto_comove_enabled=b("CRYPTO_COMOVE_GATE", True),
             crypto_comove_min_legs=i("CRYPTO_COMOVE_MIN_LEGS", 1),

@@ -37,6 +37,7 @@ from .brains import cluster_weak_harvest as cwh
 from .brains import coh_retreat as cr
 from .brains import venue_trend_z as vtz
 from .brains import mixed_book_arbiter as mba
+from .brains import mixed_book_learn as mbl
 from .brains import offense_state as ofs
 from .brains.budget import BudgetBrain
 from .brains.drawdown import DrawdownBrain
@@ -827,27 +828,65 @@ class Harness:
                                 "error": str(_cr_exc)})
                 # Mixed-book arbiter (2026-11-30): κ-high family both
                 # sides → harvest/tighten WEAK army by dominance score.
-                # Kill PROP_MIXED_BOOK_ARBITER=0 → off.
+                # Account rung modulates Δ/κ; learn artifact may retune
+                # priors (n≥min_n). Kill PROP_MIXED_BOOK_ARBITER=0 → off.
                 if bool(getattr(
                         self.config, "mixed_book_arbiter_enabled", True)):
                     try:
                         _open_legs = [
                             b for b in reg.get("brackets", [])
                             if b.get("status") == "open"]
+                        _mba_lp = mbl.resolve_params(
+                            read_json(
+                                self.config.state_root
+                                / "mixed_book_learn.json", None),
+                            enabled=bool(getattr(
+                                self.config, "mixed_book_learn_enabled",
+                                True)),
+                            min_n=int(getattr(
+                                self.config, "mixed_book_learn_min_n", 8)
+                                or 8),
+                            k=float(getattr(
+                                self.config, "mixed_book_learn_k", 20.0)
+                                or 20.0),
+                            priors={
+                                "kappa_min": float(getattr(
+                                    self.config, "mixed_book_kappa_min",
+                                    0.50) or 0.50),
+                                "delta_min": float(getattr(
+                                    self.config, "mixed_book_delta_min",
+                                    0.15) or 0.15),
+                                "d_floor": float(getattr(
+                                    self.config, "mixed_book_d_floor",
+                                    0.20) or 0.20),
+                                "age_min_s": float(getattr(
+                                    self.config, "mixed_book_age_min_s",
+                                    300.0) or 300.0),
+                                "w_coh": mba.W_COH,
+                                "w_mfe": mba.W_MFE,
+                                "w_rung": mba.W_RUNG,
+                                "w_age": mba.W_AGE,
+                                "w_mae": mba.W_MAE,
+                            })
+                        _arung = None
+                        try:
+                            _arung = (ofs.normalize_state(
+                                self._offense_state_now()) or {}).get(
+                                "rung_id")
+                        except Exception:
+                            _arung = None
                         _mba_vs = mba.mixed_book_verdict(
                             True, _open_legs, now=time.time(),
-                            kappa_min=float(getattr(
-                                self.config, "mixed_book_kappa_min", 0.50)
-                                or 0.50),
-                            delta_min=float(getattr(
-                                self.config, "mixed_book_delta_min", 0.15)
-                                or 0.15),
-                            d_floor=float(getattr(
-                                self.config, "mixed_book_d_floor", 0.20)
-                                or 0.20),
-                            age_min_s=float(getattr(
-                                self.config, "mixed_book_age_min_s", 300.0)
-                                or 300.0))
+                            kappa_min=float(_mba_lp["kappa_min"]),
+                            delta_min=float(_mba_lp["delta_min"]),
+                            d_floor=float(_mba_lp["d_floor"]),
+                            age_min_s=float(_mba_lp["age_min_s"]),
+                            account_rung=_arung,
+                            w_coh=float(_mba_lp["w_coh"]),
+                            w_mfe=float(_mba_lp["w_mfe"]),
+                            w_rung=float(_mba_lp["w_rung"]),
+                            w_age=float(_mba_lp["w_age"]),
+                            w_mae=float(_mba_lp["w_mae"]))
                     except Exception:
                         _mba_vs = []
                     _sid = bracket.get("semantic_id")

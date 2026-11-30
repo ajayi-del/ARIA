@@ -35,17 +35,34 @@ Schelling: The focal point for the resolution is the STRONGER signal —
 Given a mixed family book B = {legs}, partition into B⁺ (buy-side) and B⁻ (sell-side).
 
 Dominance score per leg i:
-  D(i) = w_coh × coh(i)/10 + w_mfe × min(mfe_r(i), 2)/2 + w_age × min(age(i), 3600)/3600 − w_mae × min(|mae_r(i)|, 1)
+  D(i) = w_coh × coh(i)/10
+       + w_mfe × min(mfe_r(i), 2)/2
+       + w_rung × tier(mfe_r(i))/3          # Mid/Runner/Extended proof
+       + w_age × min(age(i), 3600)/3600
+       − w_mae × min(|mae_r(i)|, 1)
 
   where the weights encode the multi-criteria hierarchy:
-    w_coh  = 0.40  # coherence is the edge
-    w_mfe  = 0.30  # proved momentum
+    w_coh  = 0.35  # coherence is the edge
+    w_mfe  = 0.25  # continuous proved momentum
+    w_rung = 0.15  # discrete MFE ladder (bank_mfe Mid@0.5 / Runner@1.0)
     w_age  = 0.10  # tenure = earned stay
-    w_mae  = 0.20  # adverse excursion = vulnerability
+    w_mae  = 0.15  # adverse excursion = vulnerability
+
+  Position-rung tier (same triggers as bank_mfe / offense partials):
+    tier 0: mfe < 0.5R   (unproven — tributary)
+    tier 1: mfe ≥ 0.5R   (Mid proof — bankable)
+    tier 2: mfe ≥ 1.0R   (Runner proof — Schelling focal)
+    tier 3: mfe ≥ 2.0R   (Extended — full force)
 
 Aggregate side dominance:
   D_buy  = Σ risk(i) × D(i) for i ∈ B⁺  / Σ risk(i) for i ∈ B⁺
   D_sell = Σ risk(i) × D(i) for i ∈ B⁻  / Σ risk(i) for i ∈ B⁻
+
+Account/HB rung (offense_state R0–R5) modulates RESOLUTION thresholds —
+not D itself (D is thesis quality; account rung is risk budget posture):
+  R0/R1 scrape/locked → Δ_min × 0.70, κ_min × 0.90  (harvest sooner; free risk)
+  R2 cautious         → 1.00× (prior)
+  R3+ / would R4–R5   → Δ_min × 1.15, κ_min × 1.05  (patience for genuine hedge)
 
 Resolution:
   κ = kappa_struct(R_buy, R_sell)      # equal-risk identity [0, 1]
@@ -54,6 +71,7 @@ Resolution:
   HARVEST_WEAK iff κ ≥ κ_min AND Δ ≥ Δ_min
   → Close ALL legs on the weaker side (the surrendering army)
   → The dominant side keeps its position and receives full force
+  → Quant focal: Runner-proven strong vs pre-Mid weak = pure Schelling point
 
   TIGHTEN_WEAK iff κ ≥ κ_min AND Δ < Δ_min but weak_D < D_floor
   → Move weak legs to breakeven (stop the bleeding, free the slot)
@@ -61,10 +79,15 @@ Resolution:
 
   HOLD iff κ < κ_min OR both sides proving (D_buy ≈ D_sell, Δ < Δ_min)
   → This is a genuine hedge (regime uncertainty); hold but DO NOT add.
+  → Both sides Mid+ = HOLD is rational; one Mid+ / one unproven is NOT
+
+Learning (mixed_book_learn): empirical-Bayes shrink of (κ_min, Δ_min,
+D_floor, weights) from graded episodes; bind only at n≥min_n. Kill
+PROP_MIXED_BOOK_LEARN=0 → priors only.
 
 The key insight: when the system whipsaws, it is because we HOLD when we
-should HARVEST, or we ADD when we should HOLD. The state machine below
-ensures the transition is based on evidence (MFE/MAE/coh), never on hope.
+should HARVEST, or we ADD when we should HOLD. Rungs make the evidence
+legible — Mid/Runner is proof, account R0 is urgency.
 
 Kill: PROP_MIXED_BOOK_ARBITER=0 → off (legacy). Pure verdict; IO in caller.
 """
@@ -82,10 +105,16 @@ from prop_harness.families import family_of
 
 
 # ── Weights for the dominance scoring function ──────────────────────
-W_COH = 0.40
-W_MFE = 0.30
+W_COH = 0.35
+W_MFE = 0.25
+W_RUNG = 0.15
 W_AGE = 0.10
-W_MAE = 0.20
+W_MAE = 0.15
+
+# Position MFE rungs — aligned with bank_mfe_policy / offense partials.
+MFE_MID_R = 0.50
+MFE_RUNNER_R = 1.00
+MFE_EXTENDED_R = 2.00
 
 # ── Thresholds ──────────────────────────────────────────────────────
 DEFAULT_KAPPA_MIN = 0.50       # κ ≥ 0.5 = meaningfully mixed
@@ -110,20 +139,49 @@ def _f(x: Any) -> float | None:
     return v
 
 
+def mfe_rung_tier(mfe_r: Any) -> int:
+    """Discrete proof tier from mfe_peak_r. 0=unproven … 3=extended."""
+    m = _f(mfe_r)
+    if m is None or m < MFE_MID_R:
+        return 0
+    if m < MFE_RUNNER_R:
+        return 1
+    if m < MFE_EXTENDED_R:
+        return 2
+    return 3
+
+
+def account_rung_threshold_mult(account_rung: Any) -> tuple[float, float]:
+    """(delta_mult, kappa_mult) from HB/offense rung posture.
+
+    Scrape/locked → harvest sooner (free risk). Headroom → patience.
+    Unknown/None → (1, 1) fail-OPEN to prior thresholds.
+    """
+    rid = str(account_rung or "").strip().upper()
+    if rid in ("R0", "R1"):
+        return 0.70, 0.90
+    if rid == "R2":
+        return 1.00, 1.00
+    if rid in ("R3", "R4", "R5"):
+        return 1.15, 1.05
+    return 1.00, 1.00
+
+
 def dominance_score(
         leg: dict,
         *,
         now: float | None = None,
         w_coh: float = W_COH,
         w_mfe: float = W_MFE,
+        w_rung: float = W_RUNG,
         w_age: float = W_AGE,
         w_mae: float = W_MAE,
 ) -> float:
-    """Multi-criteria dominance score ∈ [−w_mae, 1.0].
+    """Multi-criteria dominance score.
 
-    Higher = stronger thesis (better signal, proved movement, earned stay,
-    less adverse excursion). Missing evidence → 0 for that component
-    (fail-closed: absence ≠ strength).
+    Higher = stronger thesis (signal, continuous MFE, discrete rung proof,
+    tenure, less adverse excursion). Missing evidence → 0 for that
+    component (fail-closed: absence ≠ strength).
     """
     coh = _f(leg.get("coherence_at_entry"))
     if coh is None:
@@ -132,6 +190,7 @@ def dominance_score(
 
     mfe = _f(leg.get("mfe_peak_r"))
     mfe_term = w_mfe * (min(max(float(mfe or 0), 0), 2.0) / 2.0)
+    rung_term = w_rung * (mfe_rung_tier(mfe) / 3.0)
 
     import time as _time
     ts = _f(now)
@@ -145,7 +204,7 @@ def dominance_score(
     mae_abs = min(abs(float(mae or 0)), 1.0)
     mae_term = w_mae * mae_abs
 
-    return coh_term + mfe_term + age_term - mae_term
+    return coh_term + mfe_term + rung_term + age_term - mae_term
 
 
 def side_dominance(
@@ -153,6 +212,11 @@ def side_dominance(
         side: str,
         *,
         now: float | None = None,
+        w_coh: float = W_COH,
+        w_mfe: float = W_MFE,
+        w_rung: float = W_RUNG,
+        w_age: float = W_AGE,
+        w_mae: float = W_MAE,
 ) -> tuple[float, float, int]:
     """Risk-weighted dominance of one side. Returns (D, total_risk, n_legs)."""
     num = 0.0
@@ -166,7 +230,10 @@ def side_dominance(
         r = _f(leg.get("risk_usd"))
         if r is None or r <= 0:
             r = 1.0
-        d = dominance_score(leg, now=now)
+        d = dominance_score(
+            leg, now=now,
+            w_coh=w_coh, w_mfe=w_mfe, w_rung=w_rung,
+            w_age=w_age, w_mae=w_mae)
         num += r * d
         den += r
         n += 1
@@ -184,18 +251,30 @@ def mixed_book_verdict(
         delta_min: float = DEFAULT_DELTA_MIN,
         d_floor: float = DEFAULT_D_FLOOR,
         age_min_s: float = DEFAULT_AGE_MIN_S,
+        account_rung: Any = None,
+        w_coh: float = W_COH,
+        w_mfe: float = W_MFE,
+        w_rung: float = W_RUNG,
+        w_age: float = W_AGE,
+        w_mae: float = W_MAE,
 ) -> list[dict[str, Any]]:
     """Per-family mixed-book verdicts across the open book.
 
     Returns a list of verdict dicts, each carrying:
       family, verdict, weak_side, strong_side, kappa, delta,
-      d_buy, d_sell, weak_legs (semantic_ids), ...
+      d_buy, d_sell, weak_legs (semantic_ids), rung fields, ...
 
     Empty list = no mixed books or all below threshold (legacy behavior).
     Kill: enabled=False → [].
     """
     if not enabled or not open_brackets:
         return []
+
+    d_mult, k_mult = account_rung_threshold_mult(account_rung)
+    kappa_eff = float(kappa_min) * float(k_mult)
+    delta_eff = float(delta_min) * float(d_mult)
+    w_kwargs = dict(
+        w_coh=w_coh, w_mfe=w_mfe, w_rung=w_rung, w_age=w_age, w_mae=w_mae)
 
     # Group by family
     families: dict[str, list[dict]] = {}
@@ -219,11 +298,13 @@ def mixed_book_verdict(
 
         r_buy, r_sell = family_signed_risk(fam, open_brackets)
         kappa = kappa_struct(r_buy, r_sell)
-        if kappa + 1e-12 < float(kappa_min):
+        if kappa + 1e-12 < kappa_eff:
             continue  # one side dominates by size — not a true mixed book
 
-        d_buy, risk_buy, n_buy = side_dominance(legs, "buy", now=now)
-        d_sell, risk_sell, n_sell = side_dominance(legs, "sell", now=now)
+        d_buy, risk_buy, n_buy = side_dominance(
+            legs, "buy", now=now, **w_kwargs)
+        d_sell, risk_sell, n_sell = side_dominance(
+            legs, "sell", now=now, **w_kwargs)
         delta = abs(d_buy - d_sell)
 
         # Age gate: youngest leg must be old enough to have evidence
@@ -244,14 +325,32 @@ def mixed_book_verdict(
         strong_side = "buy" if d_buy >= d_sell else "sell"
         weak_side = "sell" if strong_side == "buy" else "buy"
         weak_legs_data = buy_legs if weak_side == "buy" else sell_legs
+        strong_legs_data = sell_legs if weak_side == "buy" else buy_legs
         weak_sids = [x.get("semantic_id") for x in weak_legs_data]
 
-        if delta >= float(delta_min):
+        # Side rung proof = max tier on that side (Schelling focal).
+        strong_tier = max(
+            (mfe_rung_tier(x.get("mfe_peak_r")) for x in strong_legs_data),
+            default=0)
+        weak_tier = max(
+            (mfe_rung_tier(x.get("mfe_peak_r")) for x in weak_legs_data),
+            default=0)
+
+        if delta >= delta_eff:
             verdict = HARVEST_WEAK
         elif (d_buy if weak_side == "buy" else d_sell) < float(d_floor):
             verdict = TIGHTEN_WEAK
         else:
             verdict = HOLD
+        # Rung override: Runner+ strong vs pre-Mid weak → harvest even if
+        # Δ soft / weak merely under D_floor (Schelling: proved army vs
+        # unproven tributary — TIGHTEN under-acts). κ gate already passed.
+        # R3+ patience may keep HOLD/TIGHTEN when both Mid+; here weak is
+        # pre-Mid so override still fires unless account is R3+.
+        if (verdict in (HOLD, TIGHTEN_WEAK)
+                and strong_tier >= 2 and weak_tier == 0
+                and str(account_rung or "").upper() not in ("R3", "R4", "R5")):
+            verdict = HARVEST_WEAK
 
         results.append({
             "family": fam,
@@ -267,6 +366,11 @@ def mixed_book_verdict(
             "n_buy": n_buy,
             "n_sell": n_sell,
             "weak_legs": weak_sids,
+            "strong_rung_tier": strong_tier,
+            "weak_rung_tier": weak_tier,
+            "account_rung": str(account_rung or "") or None,
+            "kappa_eff": round(kappa_eff, 4),
+            "delta_eff": round(delta_eff, 4),
         })
 
     return results
