@@ -252,6 +252,16 @@ class PropConfig:
     # (theme family, direction); round-trip taker cost must stay under
     # cost_risk_max_frac of planned risk (rejects tight-stop oversizing).
     family_cap_enabled: bool = True
+    # Family opposite earned-flip (2026-11-30): shared ARIA two-way spray
+    # → β-cancel (INTC/AMD). Not blind refuse — allow iff
+    # coh >= λ*book_coh + δ + κ*γ (κ = same-PnL/equal-risk alpha).
+    # PROP_FAMILY_OPPOSITE=0 = legacy hedge-legal.
+    family_opposite_enabled: bool = True
+    family_opposite_coh_lambda: float = 1.15
+    family_opposite_coh_delta: float = 0.50
+    family_opposite_kappa_boost: float = 1.00
+    family_opposite_coh_floor: float = 2.0
+    family_opposite_upnl_min: float = 1.0
     cost_risk_max_frac: float = 0.10
     # Crypto co-move / single-β gate (Dayo 2026-11-10): refuse opposite-
     # signed crypto adds vs the live book's dominant direction (net signed
@@ -898,6 +908,12 @@ class PropConfig:
                 "LOSS_VETO_MIN_ABS_PNL_USD", 10.0),
             protection_resize_enabled=b("PROTECTION_RESIZE_ENABLED", True),
             family_cap_enabled=b("FAMILY_CAP_ENABLED", True),
+            family_opposite_enabled=b("FAMILY_OPPOSITE", True),
+            family_opposite_coh_lambda=f("FAMILY_OPP_COH_LAMBDA", 1.15),
+            family_opposite_coh_delta=f("FAMILY_OPP_COH_DELTA", 0.50),
+            family_opposite_kappa_boost=f("FAMILY_OPP_KAPPA_BOOST", 1.00),
+            family_opposite_coh_floor=f("FAMILY_OPP_COH_FLOOR", 2.0),
+            family_opposite_upnl_min=f("FAMILY_OPP_UPNL_MIN", 1.0),
             cost_risk_max_frac=f("COST_RISK_MAX_FRAC", 0.10),
             crypto_comove_enabled=b("CRYPTO_COMOVE_GATE", True),
             crypto_comove_min_legs=i("CRYPTO_COMOVE_MIN_LEGS", 1),
