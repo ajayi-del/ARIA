@@ -42,7 +42,13 @@ from .config import PropConfig
 from .families import family_of
 from .ids import intent_ulid, semantic_id
 from .io.journal import append_event, atomic_write_json, read_json
+from .io.mfp_client import MfpAPIError, MfpUnknownState
 from .io.propr_client import ProprAPIError, ProprClient, ProprUnknownState
+
+# Venue-error unions: MFP raises its own classes; every client-facing
+# catch must see both or a venue reject escapes budget release / journal.
+_VENUE_API_ERROR = (ProprAPIError, MfpAPIError)
+_VENUE_UNKNOWN = (ProprUnknownState, MfpUnknownState)
 
 
 @dataclass
@@ -495,7 +501,7 @@ class ProprExecutor:
         try:
             p1 = self.client.place_orders(
                 {"orders": [entry_order], "orderGroupId": group_id})
-        except ProprAPIError as exc:
+        except _VENUE_API_ERROR as exc:
             self.budget.release(risk_usd, 0.0)
             append_event(self.journal, {
                 "type": "bracket_place_rejected", "semantic_id": sid,
@@ -503,7 +509,7 @@ class ProprExecutor:
                 "error": str(exc), "status_code": exc.status_code,
             })
             return None, {"reason": f"place rejected: {exc}"}
-        except ProprUnknownState as exc:
+        except _VENUE_UNKNOWN as exc:
             found = _find(entry_intent)
             append_event(self.journal, {
                 "type": "bracket_unknown", "semantic_id": sid,
@@ -555,7 +561,7 @@ class ProprExecutor:
                 fee_rate=str(self.config.taker_fee_rate))
             try:
                 placed = self.client.place_orders(fb_body)
-            except ProprAPIError as exc:
+            except _VENUE_API_ERROR as exc:
                 self.budget.release(risk_usd, 0.0)
                 append_event(self.journal, {
                     "type": "bracket_place_rejected", "semantic_id": sid,
@@ -563,7 +569,7 @@ class ProprExecutor:
                     "error": str(exc), "status_code": exc.status_code,
                 })
                 return None, {"reason": f"place rejected: {exc}"}
-            except ProprUnknownState as exc:
+            except _VENUE_UNKNOWN as exc:
                 fb_intent = fb_body["orders"][0]["intentId"]
                 found = _find(fb_intent)
                 append_event(self.journal, {
@@ -610,7 +616,7 @@ class ProprExecutor:
         try:
             p2 = self.client.place_orders(
                 {"orders": legs, "orderGroupId": group_id})
-        except ProprAPIError as exc:
+        except _VENUE_API_ERROR as exc:
             # Position is naked — fail CLOSED: flatten, release, journal.
             try:
                 self.client.close_position(asset)
@@ -624,7 +630,7 @@ class ProprExecutor:
             })
             return None, {
                 "reason": f"maker_entry_protection_failed: {exc}"}
-        except ProprUnknownState as exc:
+        except _VENUE_UNKNOWN as exc:
             sl_intent = legs[0]["intentId"]
             found = _find(sl_intent)
             if not found:
@@ -1134,7 +1140,7 @@ class ProprExecutor:
             self.budget.commit(risk_usd)
             try:
                 placed = self.client.place_orders(body)
-            except ProprAPIError as exc:
+            except _VENUE_API_ERROR as exc:
                 # 4xx reject (429/geometry): the batch does NOT exist venue-side.
                 # Release the committed risk or the phantom latches the day budget.
                 self.budget.release(risk_usd, 0.0)
@@ -1145,7 +1151,7 @@ class ProprExecutor:
                 })
                 return BracketResult(ok=False, semantic_id=sid,
                                      reason=f"place rejected: {exc}")
-            except ProprUnknownState as exc:
+            except _VENUE_UNKNOWN as exc:
                 # 5xx/timeout: the batch may exist venue-side. Reconcile by intentId.
                 entry_intent = intent_ulid(self.client.account_id, f"{asset}-entry", ts_ms)
                 found = None
@@ -2331,7 +2337,7 @@ class ProprExecutor:
         }
         try:
             placed = self.client.place_orders({"orders": [order]})
-        except ProprAPIError as exc:
+        except _VENUE_API_ERROR as exc:
             # Venue reject: push the cooloff — never retry-spam a 4xx.
             ln["cooloff_until"] = now + float(
                 getattr(self.config, "rebuild_cooloff_s", 300.0))
@@ -2340,7 +2346,7 @@ class ProprExecutor:
                 "asset": asset, "side": side, "error": str(exc),
                 "status_code": exc.status_code})
             return True
-        except ProprUnknownState as exc:
+        except _VENUE_UNKNOWN as exc:
             found = None
             try:
                 found = self.client.find_by_intent(order["intentId"])
