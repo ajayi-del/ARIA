@@ -36,6 +36,7 @@ from .brains import time_stop as ts_mod
 from .brains import cluster_weak_harvest as cwh
 from .brains import coh_retreat as cr
 from .brains import venue_trend_z as vtz
+from .brains import mixed_book_arbiter as mba
 from .brains import offense_state as ofs
 from .brains.budget import BudgetBrain
 from .brains.drawdown import DrawdownBrain
@@ -295,6 +296,7 @@ class Harness:
         # trend_z has sample room; oldest dropped. Fail-OPEN when thin.
         self._venue_mark_hist: dict[str, deque] = {}
         self._venue_trend_abort_ts: dict[str, float] = {}
+        self._mba_hold_ts: dict[str, float] = {}
         self._next: dict[str, float] = {}
         self._boot_replay_event: dict | None = None
         # Tradfi owner hot-cursor (Graph 7): rewind once at construct so the
@@ -823,6 +825,85 @@ class Harness:
                                 "type": "coh_retreat_error",
                                 "semantic_id": bracket.get("semantic_id"),
                                 "error": str(_cr_exc)})
+                # Mixed-book arbiter (2026-11-30): κ-high family both
+                # sides → harvest/tighten WEAK army by dominance score.
+                # Kill PROP_MIXED_BOOK_ARBITER=0 → off.
+                if bool(getattr(
+                        self.config, "mixed_book_arbiter_enabled", True)):
+                    try:
+                        _open_legs = [
+                            b for b in reg.get("brackets", [])
+                            if b.get("status") == "open"]
+                        _mba_vs = mba.mixed_book_verdict(
+                            True, _open_legs, now=time.time(),
+                            kappa_min=float(getattr(
+                                self.config, "mixed_book_kappa_min", 0.50)
+                                or 0.50),
+                            delta_min=float(getattr(
+                                self.config, "mixed_book_delta_min", 0.15)
+                                or 0.15),
+                            d_floor=float(getattr(
+                                self.config, "mixed_book_d_floor", 0.20)
+                                or 0.20),
+                            age_min_s=float(getattr(
+                                self.config, "mixed_book_age_min_s", 300.0)
+                                or 300.0))
+                    except Exception:
+                        _mba_vs = []
+                    _sid = bracket.get("semantic_id")
+                    _mba_closed = False
+                    for _mv in (_mba_vs or []):
+                        if _sid not in (_mv.get("weak_legs") or []):
+                            continue
+                        _v = _mv.get("verdict")
+                        if _v == mba.HARVEST_WEAK:
+                            try:
+                                self.client.close_position(
+                                    bracket["asset"])
+                                append_event(self.journal, {
+                                    "type": "mixed_book_harvested",
+                                    "semantic_id": _sid,
+                                    **_mv})
+                                _mba_closed = True
+                                break
+                            except Exception as _mba_exc:
+                                append_event(self.journal, {
+                                    "type": "mixed_book_harvest_error",
+                                    "semantic_id": _sid,
+                                    "error": str(_mba_exc)})
+                        elif _v == mba.TIGHTEN_WEAK:
+                            # Prefer BE lock on weak army; fail-OPEN keep.
+                            try:
+                                if (isinstance(pos, dict)
+                                        and self.executor.arm_breakeven(
+                                            bracket, pos)):
+                                    changed = True
+                                    append_event(self.journal, {
+                                        "type": "mixed_book_tightened",
+                                        "semantic_id": _sid,
+                                        **_mv})
+                                else:
+                                    append_event(self.journal, {
+                                        "type": "mixed_book_tighten_would",
+                                        "semantic_id": _sid,
+                                        **_mv})
+                            except Exception as _mba_t_exc:
+                                append_event(self.journal, {
+                                    "type": "mixed_book_tighten_error",
+                                    "semantic_id": _sid,
+                                    "error": str(_mba_t_exc)})
+                        elif _v == mba.HOLD:
+                            _hk = str(_mv.get("family") or "")
+                            _hn = time.time()
+                            if (_hn - self._mba_hold_ts.get(_hk, 0.0)
+                                    >= 300.0):
+                                self._mba_hold_ts[_hk] = _hn
+                                append_event(self.journal, {
+                                    "type": "mixed_book_hold",
+                                    "semantic_id": _sid,
+                                    **_mv})
+                    if _mba_closed:
+                        continue
                 # Cluster weak harvest (M3, 2026-11-30): MIXED family with
                 # high κ + weak leg vs proven peer → market-close weak only
                 # (AMD-class). Strong leg untouched. Fail-OPEN on fault.

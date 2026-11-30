@@ -272,6 +272,15 @@ class PropConfig:
     cluster_weak_harvest_age_min_s: float = 600.0
     cluster_weak_harvest_mae_deep_r: float = -0.40
     cluster_weak_harvest_peer_min_mfe_r: float = 0.25
+    # Mixed-book arbiter (2026-11-30): κ-high family both sides → harvest
+    # / tighten weak army by dominance (coh×mfe×age−mae). Admission freeze
+    # refuses adds that deepen a mixed book. PROP_MIXED_BOOK_ARBITER=0 = off.
+    mixed_book_arbiter_enabled: bool = True
+    mixed_book_kappa_min: float = 0.50
+    mixed_book_delta_min: float = 0.15
+    mixed_book_d_floor: float = 0.20
+    mixed_book_age_min_s: float = 300.0
+    mixed_book_admission_freeze_enabled: bool = True
     cost_risk_max_frac: float = 0.10
     # Crypto co-move / single-β gate (Dayo 2026-11-10): refuse opposite-
     # signed crypto adds vs the live book's dominant direction (net signed
@@ -966,6 +975,13 @@ class PropConfig:
                 "CLUSTER_WEAK_HARVEST_MAE_DEEP_R", -0.40),
             cluster_weak_harvest_peer_min_mfe_r=f(
                 "CLUSTER_WEAK_HARVEST_PEER_MIN_MFE_R", 0.25),
+            mixed_book_arbiter_enabled=b("MIXED_BOOK_ARBITER", True),
+            mixed_book_kappa_min=f("MIXED_BOOK_KAPPA_MIN", 0.50),
+            mixed_book_delta_min=f("MIXED_BOOK_DELTA_MIN", 0.15),
+            mixed_book_d_floor=f("MIXED_BOOK_D_FLOOR", 0.20),
+            mixed_book_age_min_s=f("MIXED_BOOK_AGE_MIN_S", 300.0),
+            mixed_book_admission_freeze_enabled=b(
+                "MIXED_BOOK_ADMISSION_FREEZE", True),
             cost_risk_max_frac=f("COST_RISK_MAX_FRAC", 0.10),
             crypto_comove_enabled=b("CRYPTO_COMOVE_GATE", True),
             crypto_comove_min_legs=i("CRYPTO_COMOVE_MIN_LEGS", 1),

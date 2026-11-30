@@ -796,6 +796,24 @@ class ProprExecutor:
         if opp_reason:
             return self._reject(sid, opp_reason, **{
                 k: v for k, v in opp_detail.items() if k != "event"})
+        # Mixed-book admission freeze (2026-11-30): refuse adds that
+        # deepen a κ-high β-cancel family. Kill via arbiter OFF or
+        # PROP_MIXED_BOOK_ADMISSION_FREEZE=0.
+        if (bool(getattr(self.config, "mixed_book_arbiter_enabled", True))
+                and bool(getattr(
+                    self.config, "mixed_book_admission_freeze_enabled",
+                    True))):
+            from .brains import mixed_book_arbiter as mba
+            _freeze = mba.admission_freeze_verdict(
+                True, asset, side, open_now,
+                kappa_min=float(getattr(
+                    self.config, "mixed_book_kappa_min", 0.50) or 0.50))
+            if _freeze:
+                append_event(self.journal, {
+                    "type": "mixed_book_add_freeze",
+                    "semantic_id": sid, "asset": asset, "side": side,
+                    "reason": _freeze})
+                return self._reject(sid, _freeze)
         # Crypto co-move: refuse opposite-signed adds vs dominant book β
         # (net signed risk / majority). Alts ride the same factor as
         # majors — BTC/ETH/SOL-only would miss AVAX/SOL/… hedges.
