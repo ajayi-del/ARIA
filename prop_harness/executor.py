@@ -1848,6 +1848,57 @@ class ProprExecutor:
         bracket["current_stop"] = trigger
         return True
 
+    def arm_family_flip_trail(self, bracket: dict, position: dict,
+                              trigger: float) -> bool:
+        """§0.C T1 / Battle B: lock stop at lock_frac×peak R trigger.
+
+        Family-flip verdict already gated age≥300 + mfe≥0.20 + ≥2 opp
+        shorts — skips early_tighten BE floor (0.5R) that would darken
+        the 0.20–0.32R hill. Tighten-only vs current_stop.
+        """
+        if self.config.profile != "evaluation":
+            return False
+        if not isinstance(position, dict):
+            return False
+        try:
+            trig_f = float(trigger)
+        except (TypeError, ValueError):
+            return False
+        if trig_f <= 0 or trig_f != trig_f:
+            return False
+        sid = bracket.get("semantic_id", "")
+        venue_qty = Decimal(str(position.get("quantity") or "0"))
+        if venue_qty <= 0:
+            return False
+        try:
+            cur = float(bracket.get("current_stop") or 0)
+        except (TypeError, ValueError):
+            cur = 0.0
+        side = str(bracket.get("side") or "").lower()
+        if cur > 0:
+            if side in ("buy", "long") and trig_f < cur:
+                return False
+            if side in ("sell", "short") and trig_f > cur:
+                return False
+        ok = self._stop_resize(
+            bracket, venue_qty, str(position.get("positionId") or ""),
+            str(trig_f), stage="family_flip_trail")
+        if ok is None or ok == "held":
+            return False
+        append_event(self.journal, {
+            "type": ("family_flip_trail_armed" if ok
+                     else "family_flip_trail_arm_failed"),
+            "semantic_id": sid, "asset": bracket.get("asset"),
+            "side": bracket.get("side"),
+            "trigger": str(trig_f),
+            "previous_stop": bracket.get("current_stop"),
+        })
+        if not ok:
+            return False
+        bracket["current_stop"] = str(trig_f)
+        bracket["family_flip_trail_armed"] = True
+        return True
+
     def weak_mid_scratch(self, bracket: dict, position: dict,
                          mark: float | None) -> bool:
         """Dead-zone scratch (2026-11-20, Governor LIVE order): aged,

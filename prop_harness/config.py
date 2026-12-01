@@ -510,6 +510,25 @@ class PropConfig:
     coh_retreat_mae_deep_r: float = -0.40
     coh_retreat_mfe_weak_max: float = 0.25
     coh_retreat_age_min_s: float = 600.0
+    # Cross-family rotation harvest (2026-12-01 GO): §0/§0.D axioms —
+    # giveback-gated CLOSE (Y=0.15) / MAE Z=−0.25; TRAIL lock_frac×peak at
+    # mfe≥0.20 with ≥2 opp shorts + age≥300s. Never raw mfe-alone close.
+    # PROP_FAMILY_FLIP_LONG_HARVEST=0 or PROP_MFP_CLOSE_LONG_FAMILY_FLIP=0 → off.
+    family_flip_long_harvest_enabled: bool = True
+    family_flip_long_trail_enabled: bool = True
+    family_flip_mfe_close_min: float = 0.20
+    family_flip_mae_fire: float = -0.25
+    family_flip_mfe_mae_min: float = 0.10
+    family_flip_mfe_trail_min: float = 0.20
+    family_flip_min_opp_shorts: int = 2
+    family_flip_giveback_min_r: float = 0.15
+    family_flip_age_min_s: float = 300.0
+    family_flip_trail_lock_frac: float = 0.50
+    # Reload after family_flip T2 bank (§0.C). PROP_OPPOSITE_RELOAD=0 → off.
+    opposite_reload_enabled: bool = True
+    opposite_reload_min_age_s: float = 300.0
+    opposite_reload_atr_mult: float = 0.25
+    opposite_reload_coh_min: float = 3.5
     # Coh size bump edge gate: park/archer / untagged tradfi need coh≥4.5.
     # PROP_COH_SIZE_BUMP_EDGE_GATE=0 → legacy bump at sleeve thr (3.5/7.5).
     coh_size_bump_edge_gate_enabled: bool = True
@@ -1171,6 +1190,28 @@ class PropConfig:
             coh_retreat_mae_deep_r=f("COH_RETREAT_MAE_DEEP_R", -0.40),
             coh_retreat_mfe_weak_max=f("COH_RETREAT_MFE_WEAK_MAX", 0.25),
             coh_retreat_age_min_s=f("COH_RETREAT_AGE_MIN_S", 600.0),
+            family_flip_long_harvest_enabled=(
+                b("FAMILY_FLIP_LONG_HARVEST", True)
+                and b("MFP_CLOSE_LONG_FAMILY_FLIP", True)),
+            family_flip_long_trail_enabled=b(
+                "FAMILY_FLIP_LONG_TRAIL", True),
+            family_flip_mfe_close_min=f(
+                "FAMILY_FLIP_MFE_CLOSE_MIN", 0.20),
+            family_flip_mae_fire=f("FAMILY_FLIP_MAE_FIRE", -0.25),
+            family_flip_mfe_mae_min=f("FAMILY_FLIP_MFE_MAE_MIN", 0.10),
+            family_flip_mfe_trail_min=f(
+                "FAMILY_FLIP_MFE_TRAIL_MIN", 0.20),
+            family_flip_min_opp_shorts=i(
+                "FAMILY_FLIP_MIN_OPP_SHORTS", 2),
+            family_flip_giveback_min_r=f(
+                "FAMILY_FLIP_GIVEBACK_MIN_R", 0.15),
+            family_flip_age_min_s=f("FAMILY_FLIP_AGE_MIN_S", 300.0),
+            family_flip_trail_lock_frac=f(
+                "FAMILY_FLIP_TRAIL_LOCK_FRAC", 0.50),
+            opposite_reload_enabled=b("OPPOSITE_RELOAD", True),
+            opposite_reload_min_age_s=f("OPPOSITE_RELOAD_MIN_AGE_S", 300.0),
+            opposite_reload_atr_mult=f("OPPOSITE_RELOAD_ATR_MULT", 0.25),
+            opposite_reload_coh_min=f("OPPOSITE_RELOAD_COH_MIN", 3.5),
             coh_size_bump_edge_gate_enabled=b(
                 "COH_SIZE_BUMP_EDGE_GATE", True),
             coh_size_bump_edge_min_coh=f(
