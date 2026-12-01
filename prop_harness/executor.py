@@ -1486,6 +1486,7 @@ class ProprExecutor:
                     prev_rel + max(0.0, realized_delta))
         bracket["realized_booked"] = booked_src
         bracket["quantity"] = str(venue_qty)
+        self._resync_take_limits(bracket, venue_qty)
         # Institutional MFE: once a partial bank lands, lock remainder so
         # the bank cannot return (Dayo 75% BTC @ ~$20). Tighten-only.
         if self.protect_realized_bank(bracket, position,
@@ -3345,6 +3346,94 @@ class ProprExecutor:
             bracket["be_armed"] = True
         self.heal_be_armed_stamp(bracket)
         return True
+
+    _TAKE_LEG_TYPES = frozenset({
+        "take_profit_limit", "take_profit", "take_limit",
+    })
+
+    @staticmethod
+    def _take_leg_trigger_px(order: dict) -> float:
+        for key in ("triggerPrice", "price"):
+            raw = order.get(key)
+            if raw is None or raw == "":
+                continue
+            try:
+                return float(raw)
+            except (TypeError, ValueError):
+                continue
+        return 0.0
+
+    def _resync_take_limits(self, bracket: dict, venue_qty: Decimal) -> None:
+        """After a venue shrink, cancel farthest resting TP legs until total
+        take qty <= venue position size. Fail-open on scan/cancel errors."""
+        asset = bracket.get("asset")
+        sid = bracket.get("semantic_id", "")
+        side = str(bracket.get("side") or "")
+        is_mfp = (
+            str(getattr(self.config, "venue", "propr") or "").lower() == "mfp"
+        )
+        try:
+            open_orders = self.client.get_open_orders(base=asset)
+        except Exception as exc:
+            if is_mfp:
+                append_event(self.journal, {
+                    "type": "tp_oversize_resync_scan_error",
+                    "semantic_id": sid, "asset": asset, "error": str(exc),
+                })
+            return
+        take_legs = [
+            o for o in open_orders
+            if str(o.get("type") or "") in self._TAKE_LEG_TYPES
+        ]
+        if not is_mfp and not take_legs:
+            return
+        if not take_legs:
+            return
+        try:
+            qty_sum = sum(
+                Decimal(str(o.get("quantity") or "0")) for o in take_legs)
+        except Exception:
+            return
+        if qty_sum <= venue_qty:
+            return
+        before_sum = qty_sum
+        # Long exit TPs are sells — farthest = highest trigger; short =
+        # buys — farthest = lowest trigger.
+        take_legs.sort(
+            key=self._take_leg_trigger_px,
+            reverse=(side == "buy"),
+        )
+        cancelled: list[str] = []
+        for leg in take_legs:
+            if qty_sum <= venue_qty:
+                break
+            oid = leg.get("orderId")
+            if not oid:
+                continue
+            leg_qty: Decimal
+            try:
+                leg_qty = Decimal(str(leg.get("quantity") or "0"))
+            except Exception:
+                leg_qty = Decimal(0)
+            try:
+                self.client.cancel_order(oid)
+                cancelled.append(str(oid))
+                qty_sum -= leg_qty
+            except Exception as exc:
+                append_event(self.journal, {
+                    "type": "tp_oversize_resync_cancel_error",
+                    "semantic_id": sid, "asset": asset,
+                    "order_id": oid, "error": str(exc),
+                })
+        append_event(self.journal, {
+            "type": "tp_oversize_resync",
+            "semantic_id": sid,
+            "asset": asset,
+            "venue_qty": str(venue_qty),
+            "take_qty_before": str(before_sum),
+            "take_qty_after": str(max(qty_sum, Decimal(0))),
+            "cancelled": cancelled,
+        })
 
     def resize_protection(self, bracket: dict, venue_qty: Decimal,
                           position_id: str, trigger_override: str | None = None

@@ -1727,9 +1727,9 @@ class TestTpResurrection:
 
 
 class TestTpOversizeSync:
-    """F3 (ATS-354 TRX flip): venue-side shrinks must re-split TP legs —
-    birth-sized non-RO TPs on a shrunk position are the naked-opener
-    class. Hooked into sync_bracket_size after the stop resize."""
+    """F3 (ATS-354 TRX flip): venue-side shrinks must trim oversize resting
+    TP legs — birth-sized non-RO TPs on a shrunk position are the
+    naked-opener class. Hooked into sync_bracket_size after stop resize."""
 
     def _bracket(self):
         return {"asset": "ETH", "side": "sell", "semantic_id": "s1",
@@ -1743,27 +1743,28 @@ class TestTpOversizeSync:
                 "positionSide": "short", "realizedPnl": 8.3,
                 "positionId": "p1"}
 
-    def test_oversize_tp_resplit_on_venue_shrink(self, tmp_path):
+    def test_oversize_tp_cancelled_on_venue_shrink(self, tmp_path):
         client = _TdClient(
             positions=[self._position()],
             legs=[{"orderId": "sl1", "type": "stop_market",
                    "triggerPrice": "1644.95", "quantity": "0.224"},
                   {"orderId": "tp1", "type": "take_profit_limit",
                    "price": "1600.0", "triggerPrice": "1600.0",
-                   "quantity": "0.15"}])
+                   "quantity": "0.08"},
+                  {"orderId": "tp2", "type": "take_profit_limit",
+                   "price": "1590.0", "triggerPrice": "1590.0",
+                   "quantity": "0.08"}])
         ex = _mfp_exec(tmp_path, client, mfp_resize_settle_s=0.0)
         assert ex.sync_bracket_size(self._bracket(), self._position()) \
             is True
-        # resize body + releg body
-        assert len(client.bodies) == 2
-        releg = client.bodies[1]["orders"]
-        assert all(o["type"] == "take_profit_limit" for o in releg)
-        # stop NOT touched by the releg (just resized), old TP cancelled
-        assert "sl1" not in [c for c in client.cancelled[1:]]
-        assert "tp1" in client.cancelled
-        assert sum(Decimal(o["quantity"]) for o in releg) <= Decimal(
-            "0.112") + Decimal("0.001")
-        assert '"tp_source":"venue"' in _journal(tmp_path)
+        assert len(client.bodies) == 1  # resize only — no TP re-place
+        # farthest short TP (lowest trigger) cancelled first
+        assert "tp2" in client.cancelled
+        assert "tp1" not in client.cancelled
+        j = _journal(tmp_path)
+        assert '"type":"tp_oversize_resync"' in j
+        assert '"take_qty_before":"0.16"' in j
+        assert '"take_qty_after":"0.08"' in j
 
     def test_matched_tp_coverage_skips_releg(self, tmp_path):
         client = _TdClient(
