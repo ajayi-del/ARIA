@@ -66,15 +66,28 @@ LEVERAGE: dict[str, float] = {"stock": 5.0, "crypto": 3.0, "index": 5.0,
 # Dark-catalog fallback = the venue's most common max (64/91 mapped markets).
 _DEFAULT_MAX_LEV = 2.0
 
-# propr type -> mfp type (take_profit_limit legs become take_limit triggers)
+# propr type -> mfp type.
+# Docs 2026-12-01 (trading-with-api): protective TP is type=take_profit
+# with reduce_only:true. take_limit is an OPENING conditional (trigger+
+# limit) — mapping take_profit_limit→take_limit stripped reduce_only
+# (venue rejects RO on take_limit) and let "TP" legs fill as openers
+# (CRWV Sell Take Limit on a short; COIN/MSTR System Close class).
+# Kill: MyFundedPerpsClient(protective_tp=False) restores take_limit.
 _TYPE_MAP = {
     "market": "market",
     "limit": "limit",
     "stop_market": "stop_market",
-    "take_profit_limit": "take_limit",
+    "take_profit_limit": "take_profit",  # protective (was take_limit)
     "take_profit": "take_profit",
 }
-_TYPE_RMAP = {"take_limit": "take_profit_limit", "take_profit": "take_profit"}
+_TYPE_MAP_LEGACY_TP = {
+    **_TYPE_MAP,
+    "take_profit_limit": "take_limit",  # pre-2026-12-01 bare-leg mapping
+}
+_TYPE_RMAP = {
+    "take_limit": "take_profit_limit",
+    "take_profit": "take_profit_limit",  # round-trip protective TP
+}
 
 _WRITE_GAP_S = 0.55      # venue rule: orders >=0.5s apart
 _QUOTE_STALE_S = 30.0    # mark guard: reference_time older than this -> None
@@ -118,7 +131,7 @@ def _asset_class(asset: str) -> str:
 
 class MyFundedPerpsClient:
     def __init__(self, api_key: str, base_url: str = BASE_URL, timeout: int = 30,
-                 flatten_at_birth: bool = True):
+                 flatten_at_birth: bool = True, protective_tp: bool = True):
         if not api_key:
             raise ValueError("PROP_API_KEY required (MFP fp_live_ key)")
         self.base_url = base_url.rstrip("/")
@@ -128,6 +141,9 @@ class MyFundedPerpsClient:
         # any post-entry leg rejects, flatten the entry rather than leave a
         # naked position at the venue. False → legacy (raise, entry sticks).
         self.flatten_at_birth = flatten_at_birth
+        # Docs-correct protective TP (take_profit+reduce_only). False →
+        # legacy take_limit bare legs (exit-allocation / opener class).
+        self.protective_tp = bool(protective_tp)
         # Same breaker contract as ProprClient: while this climbs the
         # harness must not add risk.
         self.consecutive_failures = 0
@@ -345,7 +361,8 @@ class MyFundedPerpsClient:
     def _translate_leg(self, o: dict) -> dict:
         asset = o.get("asset") or o.get("base")
         mid = market_id_for(asset)
-        ptype = _TYPE_MAP.get(str(o.get("type")))
+        type_map = _TYPE_MAP if self.protective_tp else _TYPE_MAP_LEGACY_TP
+        ptype = type_map.get(str(o.get("type")))
         if not ptype:
             raise MfpAPIError(400, "untranslatable_type",
                               f"no MFP mapping for order type {o.get('type')!r}")
@@ -359,13 +376,18 @@ class MyFundedPerpsClient:
             "margin_mode": ("isolated" if asset.startswith("xyz:")
                             else "cross"),
         }
-        # Venue schema quirks (live-probed 2026-11-28, cost ~$30 flattened):
-        # target_position_id is REJECTED on stop_market ("is not supported")
-        # and reduce_only is REJECTED on take_limit — market+side+account
-        # scope the leg to the one open position per market, so both fields
-        # are redundant on MFP. stop_market keeps reduce_only (accepted).
-        if ptype == "stop_market":
-            body["reduce_only"] = bool(o.get("reduceOnly"))
+        # Venue schema quirks (live-probed 2026-11-28 + docs 2026-12-01):
+        # target_position_id REJECTED on stop_market; reduce_only REJECTED
+        # on take_limit (opening conditional). stop_market + take_profit
+        # ACCEPT reduce_only — required for protective exits.
+        if ptype in ("stop_market", "take_profit"):
+            # take_profit docs: reduce_only:true required. Prefer the
+            # bracket flag; default True for protective_tp path.
+            if ptype == "take_profit":
+                body["reduce_only"] = True if self.protective_tp \
+                    else bool(o.get("reduceOnly"))
+            else:
+                body["reduce_only"] = bool(o.get("reduceOnly"))
         if o.get("intentId"):
             body["client_order_id"] = o["intentId"]
         body["type"] = ptype
@@ -394,6 +416,24 @@ class MyFundedPerpsClient:
                                       "quote stale/unfillable")
             body["expected_price"] = float(px)
         return body
+
+    def replace_exit_orders(
+            self, position_id: str, *, expected_position_size: float,
+            expected_orders: list[dict], operations: list[dict]) -> dict:
+        """Atomic TP/SL batch — PUT /v1/positions/{id}/exit-orders.
+
+        Docs 2026-12-01: stale-snapshot-guarded place/modify/cancel for
+        position exits. Preferred over cancel+re-place for SL resize
+        (avoids exit-allocation + naked window)."""
+        payload = {
+            "expected_position_size": float(expected_position_size),
+            "expected_orders": list(expected_orders),
+            "operations": list(operations),
+        }
+        return self._request(
+            "PUT", f"/v1/positions/{position_id}/exit-orders",
+            payload=payload,
+            idempotency_key=f"exit_{position_id}_{int(time.time() * 1000)}")
 
     def place_orders(self, body: dict) -> list[dict]:
         """Translate a propr-shaped batch. Entry legs (reduceOnly False) go

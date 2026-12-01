@@ -241,7 +241,9 @@ class Harness:
             self.client = MyFundedPerpsClient(
                 api_key=config.api_key, base_url=_mfp_url,
                 flatten_at_birth=bool(getattr(
-                    config, "mfp_flatten_at_birth", True)))
+                    config, "mfp_flatten_at_birth", True)),
+                protective_tp=bool(getattr(
+                    config, "mfp_protective_tp", True)))
         else:
             self.client = ProprClient(api_key=config.api_key,
                                      base_url=config.api_url)

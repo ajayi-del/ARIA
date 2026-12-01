@@ -328,6 +328,25 @@ class TestExecutorSplice:
         rows = _journal_rows(tmp_path)
         assert any(r.get("type") == "early_tighten_blocked" for r in rows)
 
+    def test_near_class_be_bypasses_age_at_075r(self, tmp_path):
+        """NEAR 2026-12-01: 0.86R peak under 300s age → full giveback.
+        Config default now bypasses BE/live_peak at ≥0.75R; trail stays
+        age-bound."""
+        ex = _exec(tmp_path)
+        bracket = {
+            "semantic_id": "prop-acct1-NEAR-1",
+            "asset": "NEAR", "side": "buy",
+            "entry_ref": "2.50", "stop_price": "2.40",
+            "current_stop": "2.40",
+            "opened_ts": time.time() - 90.0,
+            "mfe_peak_r": 0.86,
+            "status": "open",
+        }
+        assert ex._early_tighten_ok(bracket, "breakeven") is True
+        assert ex._early_tighten_ok(bracket, "breakeven_mark") is True
+        assert ex._early_tighten_ok(bracket, "live_peak") is True
+        assert ex._early_tighten_ok(bracket, "trail") is False
+
     def test_config_defaults_doctrine(self):
         cfg = PropConfig()
         assert cfg.stop_floor_enabled is True
@@ -337,8 +356,10 @@ class TestExecutorSplice:
         assert cfg.early_tighten_min_age_s == 300.0
         assert cfg.early_tighten_be_min_mfe_r == 0.5
         assert cfg.early_tighten_harvest_min_mfe_r == 1.0
-        assert cfg.early_tighten_age_bypass_mfe_r == 1.0
-        assert cfg.early_tighten_age_bypass_stages == "live_peak"
+        # NEAR 2026-12-01: 0.75R Mid-proof + BE stages (was 1.0/live_peak).
+        assert cfg.early_tighten_age_bypass_mfe_r == 0.75
+        assert cfg.early_tighten_age_bypass_stages == (
+            "live_peak,breakeven,breakeven_mark")
 
     def test_config_bypass_knobs_bind(self, monkeypatch, tmp_path):
         monkeypatch.setenv("PROP_STATE_ROOT", str(tmp_path))
@@ -347,8 +368,9 @@ class TestExecutorSplice:
         monkeypatch.delenv("PROP_EARLY_TIGHTEN_AGE_BYPASS_STAGES",
                            raising=False)
         cfg = PropConfig.from_env()
-        assert cfg.early_tighten_age_bypass_mfe_r == 1.0
-        assert cfg.early_tighten_age_bypass_stages == "live_peak"
+        assert cfg.early_tighten_age_bypass_mfe_r == 0.75
+        assert cfg.early_tighten_age_bypass_stages == (
+            "live_peak,breakeven,breakeven_mark")
         monkeypatch.setenv("PROP_EARLY_TIGHTEN_AGE_BYPASS_MFE_R", "0")
         monkeypatch.setenv("PROP_EARLY_TIGHTEN_AGE_BYPASS_STAGES", "")
         cfg = PropConfig.from_env()

@@ -123,14 +123,37 @@ class TestBracketTranslation:
         # (400 invalid_order) — never sent; market+side+account scope the leg
         assert "target_position_id" not in sl
         tps = [w["payload"] for w in writes[2:]]
-        assert all(t["type"] == "take_limit" for t in tps)
-        # take_limit rejects reduce_only too (same probe) — bare legs
-        assert all("reduce_only" not in t for t in tps)
+        # Docs 2026-12-01: protective TP = take_profit + reduce_only
+        # (take_limit is an OPENING conditional — CRWV/COIN opener class).
+        assert all(t["type"] == "take_profit" for t in tps)
+        assert all(t.get("reduce_only") is True for t in tps)
         assert all("target_position_id" not in t for t in tps)
         sizes = sorted(t["size"] for t in tps)
         assert abs(sum(t["size"] for t in tps) - 1.5) < 1e-9
         assert placed[0]["orderId"] == "ord1"
         assert placed[1]["status"] == "pending"  # armed -> pending
+
+    def test_legacy_take_limit_kill(self):
+        """PROP_MFP_PROTECTIVE_TP=0 restores bare take_limit (pre-docs)."""
+        body = _bracket_body()
+        quote_resp = {"data": {"mid": 100.0, "time": time.time() * 1000}}
+        order_resp = {"data": {"id": "ord1", "client_order_id": "x",
+                               "market_id": "binance|CRWVUSDT", "coin": "CRWV",
+                               "type": "market", "side": "buy", "size": 1.5,
+                               "status": "filled"}}
+        leg_resp = {"data": {"id": "ord2", "market_id": "binance|CRWVUSDT",
+                             "coin": "CRWV", "type": "stop_market",
+                             "side": "sell", "size": 1.5, "status": "armed"}}
+        c = _FakeMfp([quote_resp, order_resp] + [leg_resp] * 4)
+        c.protective_tp = False
+        c.account_id = "acct10k"
+        c._max_leverage = {"binance|CRWVUSDT": 2.0}
+        c.place_orders(body)
+        tps = [x["payload"] for x in c.calls
+               if x["method"] == "POST" and x["path"] == "/v1/orders"
+               and x["payload"].get("type") in ("take_limit", "take_profit")]
+        assert tps and all(t["type"] == "take_limit" for t in tps)
+        assert all("reduce_only" not in t for t in tps)
 
     def test_crypto_cross_margin(self):
         body = _bracket_body(asset="BTC", side="sell")
@@ -677,7 +700,7 @@ class TestResizeCancelFirst:
         assert client.cancelled == ["old-stop"]
         assert len(client.bodies) == 2  # new (422) + restore
         restore = client.bodies[1]["orders"][0]
-        assert restore["triggerPrice"] == "1990.0"  # old trigger restored
+        assert float(restore["triggerPrice"]) == 1990.0  # old trigger restored
         journal = (tmp_path / "journal" / "events.jsonl").read_text()
         assert "place_failed" in journal
         assert '"restored":1' in journal
@@ -881,6 +904,8 @@ class TestResizeKnobLoaders:
             cfg = PropConfig.from_env()
             assert cfg.mfp_cancel_before_replace is True
             assert cfg.mfp_resize_settle_s == 2.0
+            assert cfg.mfp_exit_orders_resize is True
+            assert cfg.mfp_protective_tp is True
         finally:
             os.environ.pop("PROP_ENABLED", None)
 
