@@ -12,10 +12,15 @@ every row lacks risk_usd, fall back to counts. long→buy, short→sell.
 flat sleeves are ignored for unanimity (empty own book still lets
 peers count).
 
+METALS are excluded from net-side voting and never blocked as
+candidates (2026-12-01 audit): GOLD/SILVER buys are the §12.2 risk-off
+hedge under BTC/ETH cascade. Counting them with NVDA/BTC buy unanimity
+falsely arms anti_lock against the hedge §12.2 wants open.
+
 If ≥ min_sleeves (default 3) directional fresh sleeves all net the same
 side → warn. If warn AND block_enabled AND the candidate matches that
 side → refuse anti_lock_same_side. Opposite candidates are legal
-(they *break* the lock).
+(they *break* the lock). Metal candidates always pass.
 
 Fail-OPEN: missing/garbage view, stale peers, all-flat books never
 bind. Crisis override is OFF (no harness risk_off plane yet).
@@ -30,6 +35,8 @@ from __future__ import annotations
 import time
 from typing import Any
 
+from prop_harness.families import family_of
+
 STALE_S = 120.0
 DEFAULT_MIN_SLEEVES = 3
 
@@ -38,6 +45,9 @@ WARN_EVENT = "anti_lock_warn"
 
 _BUY = frozenset({"buy", "long"})
 _SELL = frozenset({"sell", "short"})
+_METAL_BARE = frozenset({
+    "GOLD", "SILVER", "PAXG", "PLATINUM", "PALLADIUM", "ALUMINIUM", "COPPER",
+})
 
 
 def _f(x: Any) -> float | None:
@@ -57,6 +67,37 @@ def _norm_side(side: Any) -> str | None:
     if s in _SELL:
         return "sell"
     return None
+
+
+def _bare(asset: Any) -> str:
+    a = str(asset or "").strip()
+    up = a.upper()
+    if up.startswith("XYZ:"):
+        up = up[4:]
+    for suf in ("-USDT", "-USD", "USDT", "USD"):
+        if up.endswith(suf) and up != suf:
+            up = up[: -len(suf)]
+            break
+    return up
+
+
+def is_metal_asset(asset: Any) -> bool:
+    """True for metal family / bare metal names (hedge cohort)."""
+    a = str(asset or "").strip()
+    if not a:
+        return False
+    fam = str(family_of(a) or "")
+    if fam == "metal" or fam.startswith("metal"):
+        return True
+    bare = _bare(a)
+    if bare in _METAL_BARE:
+        return True
+    # family_of("GOLD") is solo:GOLD — retry xyz: form
+    if fam.startswith("solo:"):
+        fam2 = str(family_of(f"xyz:{bare}") or "")
+        if fam2 == "metal" or fam2.startswith("metal"):
+            return True
+    return False
 
 
 def _empty_census(own_sleeve: str, min_sleeves: int) -> dict[str, Any]:
@@ -89,6 +130,10 @@ def sleeve_net_side(entry: dict | None) -> str:
     any_risk = False
     for row in exposure:
         if not isinstance(row, dict) or row.get("intent"):
+            continue
+        # Metals never vote — §12.2 risk-off hedges must not reinforce
+        # risk-on unanimity (NVDA+BTC+GOLD buy → false anti_lock).
+        if is_metal_asset(row.get("asset")):
             continue
         side = _norm_side(row.get("side"))
         if side is None:
@@ -187,13 +232,15 @@ def anti_lock_verdict(enabled: bool,
                       candidate_side: Any,
                       now: float | None = None,
                       stale_s: float = STALE_S,
-                      min_sleeves: int = DEFAULT_MIN_SLEEVES
+                      min_sleeves: int = DEFAULT_MIN_SLEEVES,
+                      candidate_asset: Any = None,
                       ) -> tuple[str | None, dict[str, Any]]:
     """Admission consult. (reason|None, detail).
 
     enabled=False → (None, {disabled: True}). Otherwise detail carries
     the census fields + warn. reason is anti_lock_same_side only when
     warn AND block_enabled AND candidate_side matches unanimous_side.
+    Metal candidates never block (hedge exemption).
     """
     if not enabled:
         return None, {"disabled": True}
@@ -203,6 +250,10 @@ def anti_lock_verdict(enabled: bool,
     detail = dict(census)
     detail["candidate_side"] = cand
     detail["block_enabled"] = bool(block_enabled)
+    detail["candidate_asset"] = str(candidate_asset or "") or None
+    detail["metal_exempt"] = bool(is_metal_asset(candidate_asset))
+    if detail["metal_exempt"]:
+        return None, detail
     if (census["warn"] and block_enabled and cand is not None
             and cand == census["unanimous_side"]):
         return REASON, detail

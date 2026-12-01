@@ -723,7 +723,10 @@ class Harness:
                 append_event(self.journal, {
                     "type": "algedonic_latch", "band": state.band, "equity": equity,
                 })
-                if self.config.disable_flattens:
+                # S0 2026-12-01: polarity was inverted — default
+                # disable_flattens=False never flattened LOCKED/BREACHED;
+                # PROP_DISABLE_FLATTENS=1 wrongly *enabled* flatten.
+                if not self.config.disable_flattens:
                     self.executor.flatten_all(f"algedonic {state.band}")
 
     def reconcile(self) -> None:
@@ -924,12 +927,12 @@ class Harness:
                     # vs the last issued floor gates the single venue call.
                     if self.executor.flush_stop_arbiter(bracket, pos):
                         changed = True
-                # HL3 would-abort register — Propr crypto ONLY. MFP keeps
-                # HL cascade dark (OI plane never scores xyz:); venue-mark
-                # trend z owns abort/retreat sense there (below).
-                _venue = str(getattr(self.config, "venue", "propr")
-                             or "propr").lower()
-                if self.hl_plane is not None and _venue != "mfp":
+                # HL3 would-abort register — LIVE on all venues when the
+                # cascade plane is up (2026-12-01 cascade-live-on-MFP).
+                # xyz: assets miss the lookup → None (fail-OPEN); crypto
+                # on mfp_crypto gets the same abort sense as Propr.
+                # Venue-mark trend z still runs below as MFP add-on.
+                if self.hl_plane is not None:
                     _hlab = hlc.abort_check(
                         hlc.asset_lookup(self._hl_cascade_scores(),
                                          bracket.get("asset")),
@@ -1211,6 +1214,9 @@ class Harness:
                                 "type": "cluster_weak_harvested",
                                 "semantic_id": bracket.get("semantic_id"),
                                 **_cwh})
+                            # S5 2026-12-01: skip sibling reapers on this
+                            # tick (time_stop must not double-close).
+                            continue
                         except Exception as _cwh_exc:
                             append_event(self.journal, {
                                 "type": "cluster_weak_harvest_error",
@@ -1287,8 +1293,8 @@ class Harness:
                 # from a single journal row — our-stop misfire (closer
                 # orderId present, stop == entry) vs venue force-close
                 # (no closer) vs mark-plane divergence (entry gap).
+                closer = None
                 try:
-                    closer = None
                     _opened = float(bracket.get("opened_ts", 0.0))
                     for _t in reversed(close_trades or []):
                         if not isinstance(_t, dict):
@@ -1341,15 +1347,35 @@ class Harness:
                     account_id=str(getattr(
                         self.client, "account_id", "") or "") or None,
                 )
-                # B1: classify the close for the BE-rebuild conveyor. Exit
-                # price proxy = HL mark now (absence detection lags the fill
-                # by ≤45s; the 0.2% band absorbs that). The band IS the
-                # classifier — a full stop exits far outside it.
+                # B1: classify the close for the BE-rebuild conveyor.
+                # Exit proxy preference (P0 2026-12-01 MFP): close fill →
+                # seat mark_fn (venue quotes) → HL mark. hl_marks is None
+                # on MFP; using it alone left exit_px=None forever and
+                # killed the BE conveyor (scratch_verdict always None).
+                _scratch_px = None
+                try:
+                    _raw = (closer or {}).get("price")
+                    if _raw is not None and _raw != "":
+                        _scratch_px = float(_raw)
+                except (TypeError, ValueError):
+                    _scratch_px = None
+                if _scratch_px is None:
+                    _mfn = getattr(self, "_mark_fn", None) or getattr(
+                        self.executor, "mark_fn", None)
+                    if callable(_mfn):
+                        try:
+                            _scratch_px = _mfn(bracket["asset"])
+                        except Exception:
+                            _scratch_px = None
+                if (_scratch_px is None
+                        and self.hl_marks is not None):
+                    try:
+                        _scratch_px = self.hl_marks.mark(
+                            bracket["asset"])
+                    except Exception:
+                        _scratch_px = None
                 self.executor.note_bracket_scratch(
-                    bracket,
-                    (self.hl_marks.mark(bracket["asset"])
-                     if self.hl_marks is not None else None),
-                    time.time())
+                    bracket, _scratch_px, time.time())
                 remaining_risk = bracket["risk_usd"] - float(
                     bracket.get("risk_released", 0.0))
                 # Signed realized leg (Build 3): pass the real close pnl,
@@ -2023,10 +2049,26 @@ class Harness:
                         "asset": sig["asset"], "side": sig["side"],
                         "coherence": sig.get("coherence"), **_brk_d})
                 return "resolved"
-        # Founding §12.3 / §12.1 / §12.2 LIVE company fascia (2026-12-01):
-        # anti-lock same-side refuse, index∪tech basket, cascade harvest
-        # anti-thesis refuse. Kills: PROP_ANTI_LOCK / PROP_INDEX_BASKET_GATE
-        # / PROP_HARVEST_FASCIA. Fail-OPEN on dark book_view / cascade.
+        # Founding §12.2 → §12.3 → §12.1 LIVE company fascia (2026-12-01):
+        # crisis-first order — harvest_fascia BEFORE anti_lock so metal
+        # risk-off hedges under BTC/ETH cascade are not killed by
+        # same-side lock (audit polymath). Then anti-lock, then index
+        # basket. Kills: PROP_HARVEST_FASCIA / PROP_ANTI_LOCK /
+        # PROP_INDEX_BASKET_GATE. Fail-OPEN on dark book_view / cascade.
+        if bool(getattr(self.config, "harvest_fascia_enabled", True)):
+            _harv = csh.harvest_admission_verdict(
+                True, sig.get("asset") or "", sig.get("side"),
+                str(getattr(self.config, "asset_class", "all") or "all"),
+                self._hl_cascade_scores() if hasattr(
+                    self, "_hl_cascade_scores") else None,
+                float(getattr(
+                    self.config, "harvest_fascia_floor", 0.75) or 0.75))
+            if _harv:
+                append_event(self.journal, {
+                    "type": "harvest_fascia_block", "id": sig["id"],
+                    "asset": sig.get("asset"), "side": sig.get("side"),
+                    "coherence": sig.get("coherence"), "reason": _harv})
+                return "resolved"
         if bool(getattr(self.config, "book_view_enabled", True)):
             _hv_view = read_json(self.config.book_view_artifact, {}) or {}
             _hv_sleeve = str(self.client.account_id or "acct1")
@@ -2038,7 +2080,8 @@ class Harness:
                     _hv_view, _hv_sleeve, sig.get("side"),
                     now=_now,
                     min_sleeves=int(getattr(
-                        self.config, "anti_lock_min_sleeves", 3) or 3))
+                        self.config, "anti_lock_min_sleeves", 3) or 3),
+                    candidate_asset=sig.get("asset"))
                 if _al_d.get("warn") and (_now - self._anti_lock_warn_ts
                                           >= 300.0):
                     self._anti_lock_warn_ts = _now
@@ -2065,20 +2108,6 @@ class Harness:
                         "coherence": sig.get("coherence"),
                         "reason": _ibc})
                     return "resolved"
-        if bool(getattr(self.config, "harvest_fascia_enabled", True)):
-            _harv = csh.harvest_admission_verdict(
-                True, sig.get("asset") or "", sig.get("side"),
-                str(getattr(self.config, "asset_class", "all") or "all"),
-                self._hl_cascade_scores() if hasattr(
-                    self, "_hl_cascade_scores") else None,
-                float(getattr(
-                    self.config, "harvest_fascia_floor", 0.75) or 0.75))
-            if _harv:
-                append_event(self.journal, {
-                    "type": "harvest_fascia_block", "id": sig["id"],
-                    "asset": sig.get("asset"), "side": sig.get("side"),
-                    "coherence": sig.get("coherence"), "reason": _harv})
-                return "resolved"
         # Formation tag (draft board, telemetry): would-be unit + edge point
         # ride the tap/registry/close events so the war council can grade
         # each rank before new money moves. Never gates, never sizes.
@@ -2541,19 +2570,20 @@ class Harness:
                            "atr", "atr_abs", "atr_pct")
                           if sig.get(k) is not None} or None))
         _bc = sig.get("block_class") or "aria_exec"
-        # HL1 would-veto register — Propr crypto only (MFP uses venue z).
+        # HL1 would-veto + MFP venue-trend would-veto — BOTH LIVE on MFP
+        # (cascade plane + venue z). xyz: HL lookup fails open; crypto hits.
         _hl_wv = None
         _vt_wv = None
         _venue_place = str(getattr(self.config, "venue", "propr")
                            or "propr").lower()
-        if self.hl_plane is not None and _venue_place != "mfp":
+        if self.hl_plane is not None:
             _hl_wv = hlc.veto_check(
                 hlc.asset_lookup(self._hl_cascade_scores(), sig["asset"]),
                 sig["side"],
                 threshold=float(getattr(
                     self.config, "hl_cascade_veto_score", 0.75) or 0.75))
-        elif (bool(getattr(self.config, "venue_trend_z_enabled", True))
-              and _venue_place == "mfp"):
+        if (bool(getattr(self.config, "venue_trend_z_enabled", True))
+                and _venue_place == "mfp"):
             try:
                 _vt_wv = vtz.veto_check(
                     self._venue_trend_row(sig["asset"]),
@@ -2618,6 +2648,30 @@ class Harness:
                     "realized_usd": _prev_realized,
                 })
 
+    def _hl_plane_tick(self) -> None:
+        """Tick HL cascade OI/mark plane + refresh scores.
+
+        WHY (2026-12-01): MFP seats set hl_marks=None so hl_poll never
+        ran — cascade scores stayed empty and harvest fascia was dark
+        despite LIVE knobs. Plane tick is venue-agnostic; place veto
+        journals still use the score cache on every venue.
+        """
+        if self.hl_plane is None:
+            return
+        _now = time.time()
+        if _now - self._hl_plane_ts < float(getattr(
+                self.config, "hl_plane_poll_s", 30.0) or 30.0):
+            return
+        self._hl_plane_ts = _now
+        try:
+            self.hl_plane.tick(_now)  # never raises
+        except Exception as exc:
+            if _now - getattr(self, "_hl_plane_err_ts", 0.0) > 300:
+                self._hl_plane_err_ts = _now
+                append_event(self.journal, {
+                    "type": "hl_plane_error", "error": str(exc)})
+        self._hl_cascade_refresh()
+
     def hl_poll(self) -> None:
         """Refresh the HL reference plane. Fail-OPEN: errors keep the last
         marks (staleness gate abstains consumers) and journal throttled —
@@ -2633,28 +2687,15 @@ class Harness:
                 self._hl_err_ts = time.time()
                 append_event(self.journal, {
                     "type": "hl_marks_error", "error": str(exc)})
-        # HL1 cascade plane tick on its own cadence + score refresh.
-        if self.hl_plane is not None:
-            _now = time.time()
-            if _now - self._hl_plane_ts >= float(getattr(
-                    self.config, "hl_plane_poll_s", 30.0) or 30.0):
-                self._hl_plane_ts = _now
-                try:
-                    self.hl_plane.tick(_now)  # never raises
-                except Exception as exc:
-                    if _now - getattr(self, "_hl_plane_err_ts", 0.0) > 300:
-                        self._hl_plane_err_ts = _now
-                        append_event(self.journal, {
-                            "type": "hl_plane_error", "error": str(exc)})
-                self._hl_cascade_refresh()
+        self._hl_plane_tick()
 
     def _hl_cascade_refresh(self) -> None:
         """Recompute cascade scores from the plane's mark/OI histories.
 
         Pure read of in-memory deques; fail-OPEN keeps the last cache.
-        Place veto/abort stay Propr-only (call sites gate venue!=mfp).
-        Scores still refresh on MFP so §12.2 harvest_fascia can refuse
-        equity-long / metal-short anti-thesis under BTC/ETH stress
+        Place veto/abort + harvest_fascia all read this cache on every
+        venue (2026-12-01 cascade-live-on-MFP). xyz: lookups miss →
+        fail-OPEN; crypto on mfp_crypto gets the same sense as Propr.
         (CEO P0 2026-12-01 — zeroing the cache made the LIVE knob a
         dead wire on the executing army)."""
         if self.hl_plane is None:
@@ -3030,6 +3071,16 @@ class Harness:
                         and self._due("hl_marks", self.config.hl_marks_poll_s)):
                     phase = "hl_marks"
                     self.hl_poll()
+                elif (self.hl_plane is not None
+                        and self.hl_marks is None
+                        and self._due("hl_plane",
+                                      float(getattr(self.config,
+                                                    "hl_plane_poll_s", 30.0)
+                                            or 30.0))):
+                    # MFP: no HL marks plane, but cascade OI must still tick
+                    # so harvest_fascia + crypto veto see live scores.
+                    phase = "hl_plane"
+                    self._hl_plane_tick()
                 if self._due("heartbeat", self.config.heartbeat_s):
                     phase = "heartbeat"
                     self.heartbeat()

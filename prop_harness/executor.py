@@ -1414,24 +1414,15 @@ class ProprExecutor:
         already = float(bracket.get("risk_released", 0.0))
         release = bracket["risk_usd"] * (1.0 - frac_remaining) - already
         realized_delta = booked_src - prev_booked
-        if release > 0 and self.budget.state is not None:
-            self.budget.release(release, max(0.0, realized_delta))
-            bracket["risk_released"] = already + release
-            # WHY: this shrink path already releases positive partials — the
-            # close site subtracts this accumulator so the signed realized
-            # leg is never double-counted (2026-11-17 Build 3).
-            if bool(getattr(self.config, "budget_realized_enabled", True)):
-                prev_rel = float(bracket.get("budget_realized_released", 0.0)
-                                 or 0.0)
-                bracket["budget_realized_released"] = (
-                    prev_rel + max(0.0, realized_delta))
-        # Always stamp booked on shrink (budget gate must not blind
-        # bank_protect when budget.state is briefly None).
-        bracket["realized_booked"] = booked_src
+        # P0 2026-12-01: budget.release + risk_released/realized stamps MUST
+        # wait until resize_protection succeeds. A defer (None) or fail
+        # (False) leaves registry unsaved → next reconcile recomputed the
+        # same release and inflated budget.remaining / realized (false
+        # trend_day ceiling). Venue work first; bookkeeping after.
         ok = self.resize_protection(bracket, venue_qty,
                                     str(position.get("positionId") or ""))
         if ok is None:
-            return False  # act-backoff defer — no size stamp
+            return False  # act-backoff / mark-side defer — no budget touch
         append_event(self.journal, {
             "type": "bracket_size_synced", "semantic_id": sid,
             "asset": bracket.get("asset"), "registry_qty": str(reg_qty),
@@ -1443,6 +1434,18 @@ class ProprExecutor:
         })
         if not ok:
             return False  # registry stays stale -> retried next reconcile
+        if release > 0 and self.budget.state is not None:
+            self.budget.release(release, max(0.0, realized_delta))
+            bracket["risk_released"] = already + release
+            # WHY: this shrink path already releases positive partials — the
+            # close site subtracts this accumulator so the signed realized
+            # leg is never double-counted (2026-11-17 Build 3).
+            if bool(getattr(self.config, "budget_realized_enabled", True)):
+                prev_rel = float(bracket.get("budget_realized_released", 0.0)
+                                 or 0.0)
+                bracket["budget_realized_released"] = (
+                    prev_rel + max(0.0, realized_delta))
+        bracket["realized_booked"] = booked_src
         bracket["quantity"] = str(venue_qty)
         # Institutional MFE: once a partial bank lands, lock remainder so
         # the bank cannot return (Dayo 75% BTC @ ~$20). Tighten-only.

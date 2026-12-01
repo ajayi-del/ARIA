@@ -49,11 +49,14 @@ def _view(mapping: dict[str, list], *, ts: float = NOW - 5.0) -> dict:
 
 def _golden_20261122() -> dict:
     """Past-trade mixed book (2026-11-22 formation idiom): three sleeves
-    all net buy — NVDA / GOLD / BTC — plus XYZ100 on the crypto peer so
-    the company index-basket gate has a live opposite-basket hold."""
+    all net buy — NVDA / AAPL / BTC — plus XYZ100 on the crypto peer so
+    the company index-basket gate has a live opposite-basket hold.
+
+    GOLD is metal-exempt from anti_lock voting (audit 2026-12-01); the
+    risk-on unanimous fixture must use a third equity/crypto sleeve."""
     return _view({
         "mfp_stock": [_reg("xyz:NVDA", "buy", 12.0, mfe_peak_r=0.4)],
-        "mfp_free": [_reg("xyz:GOLD", "buy", 9.0, mfe_peak_r=0.2)],
+        "mfp_free": [_reg("xyz:AAPL", "buy", 9.0, mfe_peak_r=0.2)],
         "mfp_crypto": [
             _reg("BTC", "buy", 15.0, mfe_peak_r=0.8),
             _reg("xyz:XYZ100", "buy", 11.0, mfe_peak_r=0.1),
@@ -79,7 +82,7 @@ class TestCensus:
     def test_no_warn_if_one_flat(self):
         v = _view({
             "mfp_stock": [],
-            "mfp_free": [_reg("xyz:GOLD", "buy", 10.0)],
+            "mfp_free": [_reg("xyz:AAPL", "buy", 10.0)],
             "mfp_crypto": [_reg("BTC", "buy", 10.0)],
         })
         c = sal.anti_lock_census(v, "mfp_stock", now=NOW)
@@ -89,11 +92,23 @@ class TestCensus:
         assert c["warn"] is False
         assert c["directional_n"] == 2
 
+    def test_metal_only_sleeve_is_flat_for_census(self):
+        """GOLD alone must not vote a sleeve into risk-on buy unanimity."""
+        v = _view({
+            "mfp_stock": [_reg("xyz:NVDA", "buy", 12.0)],
+            "mfp_free": [_reg("xyz:GOLD", "buy", 10.0)],
+            "mfp_crypto": [_reg("BTC", "buy", 15.0)],
+        })
+        c = sal.anti_lock_census(v, "mfp_stock", now=NOW)
+        assert c["net_sides"]["mfp_free"] == "flat"
+        assert c["directional_n"] == 2
+        assert c["warn"] is False
+
     def test_stale_peer_excluded(self):
         view = bv.merge_sleeve(
             {}, "mfp_stock", _sleeve([_reg("xyz:NVDA", "buy", 12.0)]))
         view = bv.merge_sleeve(
-            view, "mfp_free", _sleeve([_reg("xyz:GOLD", "buy", 9.0)]))
+            view, "mfp_free", _sleeve([_reg("xyz:AAPL", "buy", 9.0)]))
         view = bv.merge_sleeve(
             view, "mfp_crypto",
             _sleeve([_reg("BTC", "buy", 15.0)], ts=NOW - 500.0))
@@ -105,7 +120,7 @@ class TestCensus:
     def test_min_sleeves_2_fires_with_2(self):
         v = _view({
             "mfp_stock": [_reg("xyz:NVDA", "sell", 8.0)],
-            "mfp_free": [_reg("xyz:SILVER", "sell", 8.0)],
+            "mfp_free": [_reg("xyz:AAPL", "sell", 8.0)],
         })
         c = sal.anti_lock_census(v, "mfp_stock", now=NOW, min_sleeves=2)
         assert c["fresh_n"] == 2
@@ -131,7 +146,7 @@ class TestCensus:
     def test_own_empty_still_counts_peers(self):
         v = _view({
             "mfp_stock": [],
-            "mfp_free": [_reg("xyz:GOLD", "buy", 10.0)],
+            "mfp_free": [_reg("xyz:MSFT", "buy", 10.0)],
             "mfp_crypto": [_reg("BTC", "buy", 10.0)],
             "mfp_index": [_reg("xyz:XYZ100", "buy", 10.0)],
         })
@@ -142,7 +157,7 @@ class TestCensus:
 
     def test_own_absent_still_counts_peers(self):
         v = _view({
-            "mfp_free": [_reg("xyz:GOLD", "sell", 4.0)],
+            "mfp_free": [_reg("xyz:AAPL", "sell", 4.0)],
             "mfp_crypto": [_reg("ETH", "sell", 4.0)],
             "mfp_stock": [_reg("xyz:NVDA", "sell", 4.0)],
         })
@@ -156,7 +171,7 @@ class TestCensus:
         v = _view({
             "a": [_reg("xyz:NVDA", "long", 10.0)],
             "b": [_reg("xyz:MSFT", "LONG", 10.0)],
-            "c": [_reg("xyz:GOLD", "short", 1.0),
+            "c": [_reg("xyz:TSLA", "short", 1.0),
                   _reg("BTC", "long", 20.0)],
         })
         c = sal.anti_lock_census(v, "a", now=NOW)
@@ -179,9 +194,16 @@ class TestCensus:
         entry = _sleeve([
             _reg("xyz:NVDA", "buy", 5.0),
             _reg("xyz:AAPL", "buy", 5.0),
-            _reg("xyz:GOLD", "sell", 40.0),
+            _reg("xyz:TSLA", "sell", 40.0),
         ])
         assert sal.sleeve_net_side(entry) == "sell"
+
+    def test_metal_risk_ignored_in_net_side(self):
+        entry = _sleeve([
+            _reg("xyz:NVDA", "buy", 5.0),
+            _reg("xyz:GOLD", "sell", 40.0),
+        ])
+        assert sal.sleeve_net_side(entry) == "buy"
 
     def test_mixed_company_not_unanimous(self):
         v = _view({
@@ -222,6 +244,14 @@ class TestVerdict:
             True, True, _golden_20261122(), "mfp_stock", "long", now=NOW)
         assert reason == "anti_lock_same_side"
         assert d["candidate_side"] == "buy"
+
+    def test_metal_candidate_never_blocked(self):
+        reason, d = sal.anti_lock_verdict(
+            True, True, _golden_20261122(), "mfp_stock", "buy",
+            now=NOW, candidate_asset="xyz:GOLD")
+        assert reason is None
+        assert d["metal_exempt"] is True
+        assert d["warn"] is True  # company still risk-on; GOLD hedge ok
 
     def test_opposite_candidate_not_blocked(self):
         reason, d = sal.anti_lock_verdict(

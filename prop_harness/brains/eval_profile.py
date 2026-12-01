@@ -1360,11 +1360,23 @@ def runner_rerisk_standdown(
 
 
 def is_crypto_asset(asset: Any) -> bool:
-    """True for non-xyz perps. turbo2 tradfi is all xyz: — excluded."""
+    """True for non-xyz perps. xyz:/tradfi excluded; metals (PAXG) too.
+
+    S2 2026-12-01: align with crypto_comove.is_crypto_asset so PAXG
+    never picks the crypto TP ladder or comove gate.
+    """
     if asset is None:
         return False
     s = str(asset).strip()
-    return bool(s) and not s.startswith("xyz:")
+    if not s or s.startswith("xyz:"):
+        return False
+    try:
+        from prop_harness.brains.crypto_comove import is_metal_asset
+        if is_metal_asset(s):
+            return False
+    except Exception:
+        pass
+    return True
 
 
 def ladder_touch_rate(

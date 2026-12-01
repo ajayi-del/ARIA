@@ -194,10 +194,31 @@ class TestSyncBracketSize:
 
     def test_resize_failure_keeps_registry_stale_for_retry(self, tmp_path):
         client = _FakeClient(open_orders=[_stop_order()], place_ok=False)
-        ex, _ = _executor(tmp_path, client)
+        ex, budget = _executor(tmp_path, client)
+        budget.commit(5.0)
         bracket = _bracket()
         assert ex.sync_bracket_size(bracket, self._position()) is False
         assert bracket["quantity"] == "1.3225"   # retry next reconcile
+        # P0 2026-12-01: failed resize must NOT release budget / stamp
+        # risk_released — otherwise the next tick double-releases.
+        assert budget.state.committed == pytest.approx(5.0)
+        assert float(bracket.get("risk_released", 0.0) or 0.0) == 0.0
+        assert "realized_booked" not in bracket or bracket.get(
+            "realized_booked") in (None, 0, 0.0)
+
+    def test_resize_defer_none_does_not_release_budget(self, tmp_path):
+        client = _FakeClient(open_orders=[_stop_order()])
+        ex, budget = _executor(tmp_path, client)
+        budget.commit(5.0)
+        bracket = _bracket()
+
+        def _defer(*_a, **_k):
+            return None
+
+        ex.resize_protection = _defer  # type: ignore[method-assign]
+        assert ex.sync_bracket_size(bracket, self._position()) is False
+        assert budget.state.committed == pytest.approx(5.0)
+        assert float(bracket.get("risk_released", 0.0) or 0.0) == 0.0
 
     def test_close_path_releases_only_remaining_risk(self, tmp_path):
         # after a partial release of 3.979, a full close frees only ~1.02
