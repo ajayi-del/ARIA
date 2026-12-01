@@ -788,6 +788,14 @@ class Harness:
         reg_path = self.executor.registry_path
         reg = read_json(reg_path, {"brackets": []})
         changed = False
+        # Jellyfish vacuum (2026-12-01): bare take_limit + flat-market
+        # resting legs ate the max-resting-orders budget (19/6 → storms).
+        try:
+            self.executor.sweep_mfp_orphan_openers(positions)
+        except Exception as _sw_exc:
+            append_event(self.journal, {
+                "type": "mfp_orphan_opener_sweep_error",
+                "error": str(_sw_exc)[:160]})
         # Basket TP (2026-12-01): correlated same-side cluster giveback
         # → close all legs via act_backoff seam. Once per reconcile.
         if bool(getattr(self.config, "harvest_basket_tp_enabled", True)):

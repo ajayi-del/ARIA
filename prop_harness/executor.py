@@ -3356,6 +3356,69 @@ class ProprExecutor:
         "take_profit_limit", "take_profit", "take_limit",
     })
 
+    def sweep_mfp_orphan_openers(
+            self, open_assets: set[str] | None = None) -> int:
+        """Cancel bare take_limit openers + legs on flat markets (jellyfish).
+
+        Live 2026-12-01 mfp_free: 6 pos / 19 working — 13 were take_limit
+        reduce_only=false (AVGO/META with ZERO position). These count
+        against max-resting-orders and can OPEN new exposure on fill.
+        Returns cancel count. Kill PROP_MFP_ORPHAN_OPENER_SWEEP=0.
+        """
+        if str(getattr(self.config, "venue", "propr") or "").lower() != "mfp":
+            return 0
+        if not bool(getattr(self.config, "mfp_orphan_opener_sweep", True)):
+            return 0
+        try:
+            open_orders = self.client.get_open_orders()
+        except Exception as exc:
+            append_event(self.journal, {
+                "type": "mfp_orphan_opener_sweep_error",
+                "error": str(exc)[:160]})
+            return 0
+        if open_assets is None:
+            open_assets = set()
+        cancelled: list[dict] = []
+        for o in open_orders:
+            typ = str(o.get("type") or "")
+            raw_typ = str((o.get("raw") or {}).get("type") or typ)
+            asset = str(o.get("base") or o.get("asset") or "")
+            oid = o.get("orderId") or o.get("id")
+            if not oid:
+                continue
+            # Bare take_limit = opening conditional (venue rejects RO).
+            # Client _norm_order remaps take_limit→take_profit_limit, so
+            # also treat take_* with reduceOnly=False as openers.
+            ro = o.get("reduceOnly")
+            if ro is None:
+                ro = (o.get("raw") or {}).get("reduce_only")
+            is_opener = (
+                raw_typ == "take_limit"
+                or (typ in self._TAKE_LEG_TYPES and ro is False)
+            )
+            orphan_market = bool(asset) and asset not in open_assets
+            if not (is_opener or orphan_market):
+                continue
+            try:
+                self.client.cancel_order(str(oid))
+                cancelled.append({
+                    "order_id": str(oid), "type": raw_typ or typ,
+                    "asset": asset,
+                    "reason": ("take_limit_opener" if is_opener
+                               else "flat_market_orphan")})
+            except Exception as exc:
+                append_event(self.journal, {
+                    "type": "mfp_orphan_opener_cancel_error",
+                    "order_id": str(oid), "asset": asset,
+                    "error": str(exc)[:160]})
+        if cancelled:
+            append_event(self.journal, {
+                "type": "mfp_orphan_opener_swept",
+                "n": len(cancelled),
+                "cancelled": cancelled[:40],
+            })
+        return len(cancelled)
+
     @staticmethod
     def _take_leg_trigger_px(order: dict) -> float:
         for key in ("triggerPrice", "price"):

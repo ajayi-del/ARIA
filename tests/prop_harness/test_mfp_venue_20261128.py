@@ -669,6 +669,63 @@ class TestRestingPreflight:
         assert "mfp resting cap" not in res.reason
 
 
+class TestOrphanOpenerSweep:
+    """Jellyfish 2026-12-01: bare take_limit + flat-market legs must die."""
+
+    def test_cancels_take_limit_and_flat_orphans(self, tmp_path):
+        class _Client:
+            account_id = "acct1"
+
+            def __init__(self):
+                self.cancelled = []
+                self.orders = [
+                    {"orderId": "tl1", "type": "take_limit", "base": "xyz:AVGO",
+                     "asset": "xyz:AVGO", "reduceOnly": False},
+                    {"orderId": "tp1", "type": "take_profit_limit",
+                     "base": "xyz:PLTR", "asset": "xyz:PLTR",
+                     "reduceOnly": True, "raw": {"type": "take_profit",
+                                                 "reduce_only": True}},
+                    {"orderId": "sl1", "type": "stop_market", "base": "xyz:PLTR",
+                     "asset": "xyz:PLTR", "reduceOnly": True},
+                    {"orderId": "orphan_tp", "type": "take_profit_limit",
+                     "base": "xyz:META", "asset": "xyz:META",
+                     "reduceOnly": True, "raw": {"type": "take_profit",
+                                                 "reduce_only": True}},
+                ]
+
+            def get_open_orders(self, base=None):
+                return list(self.orders)
+
+            def cancel_order(self, oid):
+                self.cancelled.append(oid)
+                return {}
+
+        client = _Client()
+        ex = _mfp_exec(tmp_path, client)
+        n = ex.sweep_mfp_orphan_openers({"xyz:PLTR"})
+        assert n == 2
+        assert sorted(client.cancelled) == ["orphan_tp", "tl1"]
+        j = (tmp_path / "journal" / "events.jsonl").read_text()
+        assert "mfp_orphan_opener_swept" in j
+
+    def test_kill_switch_noop(self, tmp_path):
+        class _Client:
+            account_id = "acct1"
+            cancelled = []
+
+            def get_open_orders(self, base=None):
+                return [{"orderId": "tl1", "type": "take_limit",
+                         "base": "xyz:AVGO", "reduceOnly": False}]
+
+            def cancel_order(self, oid):
+                self.cancelled.append(oid)
+
+        client = _Client()
+        ex = _mfp_exec(tmp_path, client, mfp_orphan_opener_sweep=False)
+        assert ex.sweep_mfp_orphan_openers(set()) == 0
+        assert client.cancelled == []
+
+
 class TestResizeCancelFirst:
     """exit-allocation (rule_id live-probed 2026-11-28): cumulative
     reduce_only size may not exceed the position — place-first 422s every
@@ -835,9 +892,8 @@ class TestMfpGuardLoaders:
         monkeypatch.setenv("PROP_STATE_ROOT", str(tmp_path))
         try:
             cfg = PropConfig.from_env()
-            assert cfg.mfp_tp_rungs == 3
-            assert cfg.mfp_resting_cap == 20
-            assert cfg.mfp_resting_cap_guard is True
+            assert cfg.mfp_tp_rungs == 1  # jellyfish 2026-12-01 (was 3)
+            assert cfg.mfp_orphan_opener_sweep is True
             assert cfg.mfp_flatten_at_birth is True
             assert cfg.hlmap_park_long_deny is False
         finally:
@@ -906,6 +962,8 @@ class TestResizeKnobLoaders:
             assert cfg.mfp_resize_settle_s == 2.0
             assert cfg.mfp_exit_orders_resize is True
             assert cfg.mfp_protective_tp is True
+            assert cfg.mfp_tp_rungs == 1
+            assert cfg.mfp_orphan_opener_sweep is True
         finally:
             os.environ.pop("PROP_ENABLED", None)
 

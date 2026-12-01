@@ -163,7 +163,10 @@ class PropConfig:
     mfp_flatten_at_birth: bool = True
     mfp_close_leg_sweep: bool = True
     mfp_flip_flatten_enabled: bool = True
-    mfp_tp_rungs: int = 3
+    # Jellyfish (2026-12-01): 1 trade → 1 SL + ≤N TP. Was 3 (1+3=4 legs
+    # × twins/orphans → 18 resting / 1 fill; max-resting-orders storms).
+    # PROP_MFP_TP_RUNGS=3 → legacy ladder width.
+    mfp_tp_rungs: int = 1
     # MFP exit-allocation (docs 2026-12-01): place-first stop resize 422s
     # when a resting SL already allocates the position. Cancel-first (or
     # PUT /exit-orders modify) is required. PROP_MFP_CANCEL_BEFORE_REPLACE=0
@@ -179,6 +182,10 @@ class PropConfig:
     # Map take_profit_limit → take_profit+reduce_only (docs). False →
     # legacy take_limit bare legs (CRWV opener / System Close class).
     mfp_protective_tp: bool = True
+    # Vacuum bare take_limit (opening conditionals) + resting legs on
+    # markets with no open position. The 13 orphan take_limits that
+    # made mfp_free 19 working / 6 pos (2026-12-01). Kill → legacy.
+    mfp_orphan_opener_sweep: bool = True
     # Eval crypto probe floor (ATS-39): same wound on turbo capital_block
     # surplus after #24 coh fix — $5 probes still die fee%. Mirror ATS-35
     # for non-xyz: under evaluation. PROP_EVAL_CRYPTO_MIN_RISK=0 → legacy.
@@ -977,12 +984,13 @@ class PropConfig:
             mfp_flatten_at_birth=b("MFP_FLATTEN_AT_BIRTH", True),
             mfp_close_leg_sweep=b("MFP_CLOSE_LEG_SWEEP", True),
             mfp_flip_flatten_enabled=b("MFP_FLIP_FLATTEN", True),
-            mfp_tp_rungs=i("MFP_TP_RUNGS", 3),
+            mfp_tp_rungs=i("MFP_TP_RUNGS", 1),
             mfp_cancel_before_replace=b(
                 "MFP_CANCEL_BEFORE_REPLACE", True),
             mfp_resize_settle_s=f("MFP_RESIZE_SETTLE_S", 2.0),
             mfp_exit_orders_resize=b("MFP_EXIT_ORDERS_RESIZE", True),
             mfp_protective_tp=b("MFP_PROTECTIVE_TP", True),
+            mfp_orphan_opener_sweep=b("MFP_ORPHAN_OPENER_SWEEP", True),
             eval_crypto_min_risk_enabled=b("EVAL_CRYPTO_MIN_RISK", True),
             eval_crypto_min_risk_usd=f("EVAL_CRYPTO_MIN_RISK_USD", 7.0),
             eval_crypto_cost_hard_cap=f("EVAL_CRYPTO_COST_HARD_CAP", 0.30),
