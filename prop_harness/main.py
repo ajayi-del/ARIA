@@ -1216,12 +1216,36 @@ class Harness:
                         _open_ff = [
                             b for b in reg.get("brackets", [])
                             if b.get("status") == "open"]
+                        # live_r: brackets do not stamp r_moved; derive
+                        # from the mark plane already peeled this tick
+                        # (§0.D Y giveback = mfe − live_r).
                         _live_r = None
                         try:
-                            _live_r = float(bracket.get("r_moved")) if (
-                                bracket.get("r_moved") is not None) else None
+                            if bracket.get("r_moved") is not None:
+                                _live_r = float(bracket.get("r_moved"))
                         except (TypeError, ValueError):
                             _live_r = None
+                        if _live_r is None:
+                            _ff_mark = None
+                            if isinstance(pos, dict):
+                                _ff_mark = self._venue_mark_from_pos(pos)
+                            if _ff_mark is None:
+                                _mfn2 = getattr(self, "_mark_fn", None) or (
+                                    getattr(self.executor, "mark_fn", None))
+                                if callable(_mfn2):
+                                    try:
+                                        _ff_mark = _mfn2(bracket["asset"])
+                                    except Exception:
+                                        _ff_mark = None
+                            try:
+                                _live_r = _snapshot_r_moved(
+                                    str(bracket.get("side") or ""),
+                                    float(bracket.get("entry_ref") or 0),
+                                    float(bracket.get("stop_price") or 0),
+                                    (float(_ff_mark)
+                                     if _ff_mark is not None else None))
+                            except (TypeError, ValueError):
+                                _live_r = None
                         _ffv = fflh.family_flip_long_verdict(
                             True, bracket, _open_ff,
                             mfe_close_min=float(getattr(
