@@ -1904,14 +1904,42 @@ class ProprExecutor:
                     "site": "reload"})
                 return BracketResult(ok=False, semantic_id=sid,
                                      reason=_freeze)
-        # BTC 30→15 doctrine: once MFE floor armed, prefer bank + stand
-        # down re-add while price attacks the floor (not martingale).
+        # Right-tail unlock (2026-12-01): mfe_floor_armed at 0.50R must
+        # NOT permanently kill reload — that was the live_peak_lock
+        # deadlock. Hard refuse only on bank_protected / ≥$min bank;
+        # floor-armed winners reload when BE-locked + cushion holds.
+        _mark = None
+        if callable(getattr(self, "mark_fn", None)):
+            try:
+                _mark = self.mark_fn(bracket.get("asset"))
+            except Exception:
+                _mark = None
+        if _mark is None:
+            try:
+                _mark = float(fresh_entry)
+            except (TypeError, ValueError):
+                _mark = None
+        _atr = None
+        for _ak in ("atr", "atr_abs"):
+            try:
+                _raw_a = bracket.get(_ak)
+                if _raw_a is not None and _raw_a != "":
+                    _atr = float(_raw_a)
+                    break
+            except (TypeError, ValueError):
+                _atr = None
         if ep.mfe_floor_standdown_reload(
                 bracket,
                 bool(getattr(self.config, "mfe_sharpen_enabled", True)
                      or getattr(self.config, "bank_protect_enabled", True)),
                 min_bank_usd=float(getattr(
-                    self.config, "bank_protect_min_usd", 20.0) or 20.0)):
+                    self.config, "bank_protect_min_usd", 20.0) or 20.0),
+                mark=_mark,
+                atr=_atr,
+                cushion_r=float(getattr(
+                    self.config, "reload_floor_cushion_r", 0.35) or 0.35),
+                min_mfe_r=float(getattr(
+                    self.config, "reload_min_mfe_r", 0.5) or 0.5)):
             append_event(self.journal, {
                 "type": "mfe_standdown_reload",
                 "semantic_id": bracket.get("semantic_id"),
@@ -1920,6 +1948,8 @@ class ProprExecutor:
                 "risk_usd": bracket.get("risk_usd"),
                 "realized_booked": bracket.get("realized_booked"),
                 "bank_protected": bool(bracket.get("bank_protected")),
+                "mfe_floor_armed": bool(bracket.get("mfe_floor_armed")),
+                "mark": _mark,
             })
             return BracketResult(ok=False, semantic_id=sid,
                                  reason="mfe floor standdown")

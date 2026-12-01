@@ -1327,14 +1327,85 @@ def live_peak_lock_verdict(
 
 def mfe_floor_standdown_reload(
         bracket: dict, enabled: bool = True,
-        min_bank_usd: float = BANK_PROTECT_MIN_USD) -> bool:
-    """True → refuse reload (bank locked; pyramid = harvest not re-risk)."""
+        min_bank_usd: float = BANK_PROTECT_MIN_USD,
+        *,
+        mark: float | None = None,
+        atr: float | None = None,
+        cushion_r: float = 0.35,
+        min_mfe_r: float = 0.5,
+) -> bool:
+    """True → refuse reload.
+
+    Hard refuse: bank_protected OR realized bank ≥ min_bank_usd.
+
+    2026-12-01 right-tail unlock: `mfe_floor_armed` alone must NOT refuse.
+    live_peak_lock arms the floor at the same 0.50R that reload_verdict
+    needs for proof — that was a structural deadlock (every winner
+    permanently blocked from reload_bracket). When the floor is armed,
+    allow ONE proven reload if stop locks entry (true BE), mfe_peak_r
+    ≥ min_mfe_r, and (when mark is known) price still has ≥ cushion_r
+    of birth-R OR ≥ 1×ATR breathing room above the stop. Fail-OPEN on
+    missing mark (cushion skipped) so MFP/Propr both unlock.
+    """
     if not enabled:
         return False
-    if bracket.get("mfe_floor_armed") or bracket.get("bank_protected"):
+    if bracket.get("bank_protected"):
         return True
     # Bank exists even if protect resize pending — never re-risk into it.
-    return _banked(bracket, min_bank_usd)
+    if _banked(bracket, min_bank_usd):
+        return True
+    if not bracket.get("mfe_floor_armed"):
+        return False
+    # Floor armed: unlock when BE-locked + proven peak + stop cushion.
+    side = str(bracket.get("side") or "")
+    stop = bracket.get("current_stop") or bracket.get("stop_price")
+    entry = bracket.get("entry_ref")
+    true_be = bool(bracket.get("be_armed")) and stop_locks_entry(
+        side, stop, entry)
+    if not true_be:
+        # Exact stop-through-entry without be_armed stamp still counts —
+        # live_peak_lock may have locked through entry before heal.
+        if not stop_locks_entry(side, stop, entry):
+            return True  # floor armed, stop still underwater → stand down
+    mfe = _f(bracket.get("mfe_peak_r"))
+    try:
+        need = float(min_mfe_r)
+    except (TypeError, ValueError):
+        need = 0.5
+    if mfe is None or mfe < need:
+        return True
+    mark_f = _f(mark)
+    if mark_f is None:
+        return False  # proven + BE, mark dark → allow (fail-OPEN)
+    stop_f = _f(stop)
+    entry_f = _f(entry)
+    birth_stop = _f(bracket.get("stop_price"))
+    if stop_f is None or entry_f is None:
+        return False
+    # Birth R unit = |entry − birth_stop|; fall back to |entry − stop|.
+    r_unit = None
+    if birth_stop is not None:
+        r_unit = abs(entry_f - birth_stop)
+    if r_unit is None or r_unit <= 0:
+        r_unit = abs(entry_f - stop_f)
+    if side in ("buy", "long"):
+        cushion = mark_f - stop_f
+    elif side in ("sell", "short"):
+        cushion = stop_f - mark_f
+    else:
+        return False
+    if cushion <= 0:
+        return True  # mark already through stop
+    atr_f = _f(atr)
+    try:
+        need_r = float(cushion_r)
+    except (TypeError, ValueError):
+        need_r = 0.35
+    if atr_f is not None and atr_f > 0 and cushion >= atr_f:
+        return False  # ≥1 ATR room
+    if r_unit > 0 and cushion / r_unit >= need_r:
+        return False  # ≥ cushion_r room
+    return True  # too close to stop — stand down
 
 
 def runner_rerisk_standdown(

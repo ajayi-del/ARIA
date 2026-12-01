@@ -1415,12 +1415,30 @@ class TestMfeSharpen:
         t = ep.mfe_sharpen_verdict(EVAL, b, 104.0)
         assert t == pytest.approx(102.0)
 
-    def test_standdown_reload_when_floored(self):
+    def test_standdown_reload_when_floored_without_be(self):
+        # Floor armed but stop still at birth (underwater) → stand down.
         b = _btc_short(peak_r=0.64)
         b["mfe_floor_armed"] = True
         assert ep.mfe_floor_standdown_reload(b, True) is True
         assert ep.mfe_floor_standdown_reload(b, False) is False
         assert ep.mfe_floor_standdown_reload(_btc_short(), True) is False
+
+    def test_standdown_reload_unlocks_when_be_and_peak(self):
+        """Right-tail unlock: 0.50R peak-lock must not kill proven reload."""
+        b = _btc_short(peak_r=0.55, current="75000")  # stop through entry
+        b["mfe_floor_armed"] = True
+        b["be_armed"] = True
+        # No mark → fail-OPEN allow once BE + peak proven.
+        assert ep.mfe_floor_standdown_reload(b, True) is False
+        # Mark with ≥0.35R cushion (birth R=300): 0.35*300=105 → mark ≤74895
+        assert ep.mfe_floor_standdown_reload(
+            b, True, mark=74800.0) is False
+        # Mark too close to stop (cushion 50 < 105) → stand down
+        assert ep.mfe_floor_standdown_reload(
+            b, True, mark=74950.0) is True
+        # ATR floor: cushion 50 ≥ atr 40 → allow
+        assert ep.mfe_floor_standdown_reload(
+            b, True, mark=74950.0, atr=40.0) is False
 
     def test_standdown_reload_on_booked_bank(self):
         # Dayo ~$20–25 bank — refuse reload even before stamp
@@ -1428,6 +1446,11 @@ class TestMfeSharpen:
         assert ep.mfe_floor_standdown_reload(b, True) is True
         assert ep.mfe_floor_standdown_reload(
             _btc_short(booked=10.0), True) is False  # sub-min dust
+        # Banked still wins even when BE+floor would otherwise unlock
+        b2 = _btc_short(peak_r=0.8, current="75000", booked=25.0)
+        b2["mfe_floor_armed"] = True
+        b2["be_armed"] = True
+        assert ep.mfe_floor_standdown_reload(b2, True) is True
 
     def test_preserve_right_tail_high_peak_still_locks_fraction(self):
         # peak $100 (2R × $50) → floor max(20, 50)=50 → lock_r=1.0

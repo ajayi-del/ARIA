@@ -498,6 +498,10 @@ class PropConfig:
     early_tighten_age_bypass_mfe_r: float = 1.0   # 0 = kill bypass
     early_tighten_age_bypass_stages: str = "live_peak"  # "" = kill bypass
     reload_min_mfe_r: float = 0.5   # SF-1 proof bar; 0 = legacy proven check
+    # Right-tail unlock (2026-12-01): when live_peak_lock arms
+    # mfe_floor_armed at 0.50R, reload still allowed if BE-locked and
+    # mark has ≥ this many birth-R of cushion above the stop (or ≥1 ATR).
+    reload_floor_cushion_r: float = 0.35
 
     # Weak-Mid scratch (2026-11-20, Governor LIVE order): the dead zone
     # between time-stop giveup and Mid proof (0.25–0.5R at hour+ age).
@@ -1124,6 +1128,7 @@ class PropConfig:
             early_tighten_age_bypass_stages=os.environ.get(
                 "PROP_EARLY_TIGHTEN_AGE_BYPASS_STAGES", "live_peak"),
             reload_min_mfe_r=f("RELOAD_MIN_MFE_R", 0.5),
+            reload_floor_cushion_r=f("RELOAD_FLOOR_CUSHION_R", 0.35),
 
             weak_mid_enabled=b("WEAK_MID", True),
             weak_mid_age_s=f("WEAK_MID_AGE_S", 3600.0),
