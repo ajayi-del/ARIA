@@ -31,7 +31,11 @@ def _clear_env(monkeypatch):
     monkeypatch.delenv("PROP_OUTBOX_ARCUS_NOTIONAL_RATE_S", raising=False)
     monkeypatch.delenv("PROP_OUTBOX_MAP_HYGIENE", raising=False)
     monkeypatch.delenv("PROP_SURPLUS_COHERENCE_UNITS", raising=False)
+    monkeypatch.delenv("PROP_OUTBOX_GATE_SURPLUS", raising=False)
+    monkeypatch.delenv("PROP_OUTBOX_GATE_SURPLUS_MIN_COH", raising=False)
+    monkeypatch.delenv("PROP_OUTBOX_GATE_SURPLUS_RATE_S", raising=False)
     pcb._ARCUS_EMIT_TS.clear()
+    pcb._GATE_SURPLUS_TS.clear()
 
 
 class TestBuildSignal:
@@ -408,3 +412,152 @@ class TestBalanceFloorSurplus:
             r"(?m)^\s+return\s*$", window)]
         assert returns, "guardian reject arm missing bare return"
         assert window.index("emit_balance_floor_block") < returns[0]
+
+
+class TestGateSurplus:
+    """2026-11-24 (MU/ORCL/TSM/MRVL census): gate-refused theses emit
+    capital_block rows (capital_reason="gate:<gate>", src="gate_surplus")
+    so surplus-enabled seats judge them. Coherence floor + rate limit +
+    map hygiene bind; stale-data/throttle refusals never emit."""
+
+    def _cand(self):
+        return SimpleNamespace(
+            symbol="ORCL-USD", side="short", entry_price=100.0,
+            stop_price=101.0, tp1_price=98.0, coherence_score=4.5)
+
+    def test_emits_real_candidate_geometry(self, tmp_path):
+        path = str(tmp_path / "prop_outbox.jsonl")
+        out = pcb.emit_gate_surplus(
+            symbol="ORCL-USD", side="short", gate="htf_counter_trend",
+            candidate=self._cand(), coherence=4.5, outbox_path=path)
+        assert out is not None
+        assert out["src"] == "gate_surplus"
+        assert out["block_class"] == "aria_capital_block"
+        assert out["capital_reason"] == "gate:htf_counter_trend"
+        assert out["entry_ref"] == 100.0
+        assert out["stop_price"] == 101.0
+        assert out["tp1_price"] == 98.0
+        assert out["coherence"] == 4.5
+        rows = [json.loads(l) for l in open(path) if l.strip()]
+        assert len(rows) == 1
+
+    def test_kill_switch_off(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("PROP_OUTBOX_GATE_SURPLUS", "0")
+        path = str(tmp_path / "prop_outbox.jsonl")
+        assert pcb.emit_gate_surplus(
+            symbol="ORCL-USD", side="short", gate="htf_counter_trend",
+            candidate=self._cand(), coherence=4.5,
+            outbox_path=path) is None
+        assert not os.path.exists(path)
+
+    def test_parent_surplus_kill(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("PROP_CAPITAL_SURPLUS", "0")
+        path = str(tmp_path / "prop_outbox.jsonl")
+        assert pcb.emit_gate_surplus(
+            symbol="ORCL-USD", side="short", gate="htf_counter_trend",
+            candidate=self._cand(), coherence=4.5, outbox_path=path) is None
+        assert not os.path.exists(path)
+
+    def test_master_outbox_kill(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("PROP_OUTBOX_ENABLED", "false")
+        path = str(tmp_path / "prop_outbox.jsonl")
+        assert pcb.emit_gate_surplus(
+            symbol="ORCL-USD", side="short", gate="htf_counter_trend",
+            candidate=self._cand(), coherence=4.5, outbox_path=path) is None
+        assert not os.path.exists(path)
+
+    def test_gate_not_whitelisted(self, tmp_path):
+        path = str(tmp_path / "prop_outbox.jsonl")
+        assert pcb.emit_gate_surplus(
+            symbol="ORCL-USD", side="short", gate="signal_stale_data",
+            candidate=self._cand(), coherence=4.5, outbox_path=path) is None
+        assert not os.path.exists(path)
+
+    def test_coherence_floor_and_missing(self, tmp_path):
+        path = str(tmp_path / "prop_outbox.jsonl")
+        assert pcb.emit_gate_surplus(
+            symbol="ORCL-USD", side="short", gate="htf_counter_trend",
+            candidate=self._cand(), coherence=2.9, outbox_path=path) is None
+        assert pcb.emit_gate_surplus(
+            symbol="ORCL-USD", side="short", gate="htf_counter_trend",
+            candidate=self._cand(), coherence=None, outbox_path=path) is None
+        assert not os.path.exists(path)
+
+    def test_coherence_floor_env_override(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("PROP_OUTBOX_GATE_SURPLUS_MIN_COH", "5.0")
+        path = str(tmp_path / "prop_outbox.jsonl")
+        assert pcb.emit_gate_surplus(
+            symbol="ORCL-USD", side="short", gate="htf_counter_trend",
+            candidate=self._cand(), coherence=4.5, outbox_path=path) is None
+        assert pcb.emit_gate_surplus(
+            symbol="ORCL-USD", side="short", gate="htf_counter_trend",
+            candidate=self._cand(), coherence=5.5, outbox_path=path) is not None
+
+    def test_rate_limit_per_key(self, tmp_path):
+        path = str(tmp_path / "prop_outbox.jsonl")
+        first = pcb.emit_gate_surplus(
+            symbol="ORCL-USD", side="short", gate="htf_counter_trend",
+            candidate=self._cand(), coherence=4.5, outbox_path=path)
+        assert first is not None
+        assert pcb.emit_gate_surplus(
+            symbol="ORCL-USD", side="short", gate="htf_counter_trend",
+            candidate=self._cand(), coherence=4.5, outbox_path=path) is None
+        # Different gate = different key → still fires.
+        assert pcb.emit_gate_surplus(
+            symbol="ORCL-USD", side="short", gate="meta_reflex",
+            mark=100.0, coherence=4.5, outbox_path=path) is not None
+
+    def test_rate_limit_disabled(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("PROP_OUTBOX_GATE_SURPLUS_RATE_S", "0")
+        path = str(tmp_path / "prop_outbox.jsonl")
+        for _ in range(2):
+            assert pcb.emit_gate_surplus(
+                symbol="ORCL-USD", side="short", gate="htf_counter_trend",
+                candidate=self._cand(), coherence=4.5,
+                outbox_path=path) is not None
+
+    def test_synthetic_geometry_pre_candidate(self, tmp_path):
+        path = str(tmp_path / "prop_outbox.jsonl")
+        out = pcb.emit_gate_surplus(
+            symbol="MU-USD", side="short", gate="meta_reflex",
+            mark=100.0, coherence=3.4, outbox_path=path)
+        assert out is not None
+        assert out["entry_ref"] == 100.0
+        assert out["stop_price"] == pytest.approx(102.0)
+        assert out["tp1_price"] is None
+
+    def test_unmapped_symbol_refused(self, tmp_path):
+        path = str(tmp_path / "prop_outbox.jsonl")
+        assert pcb.emit_gate_surplus(
+            symbol="ZZZ-USD", side="short", gate="htf_counter_trend",
+            candidate=self._cand(), coherence=4.5, outbox_path=path) is None
+        assert not os.path.exists(path)
+
+    def test_no_geometry_no_emit(self, tmp_path):
+        path = str(tmp_path / "prop_outbox.jsonl")
+        assert pcb.emit_gate_surplus(
+            symbol="ORCL-USD", side="short", gate="meta_reflex",
+            mark=0.0, coherence=4.5, outbox_path=path) is None
+        assert pcb.emit_gate_surplus(
+            symbol="ORCL-USD", side="none", gate="meta_reflex",
+            mark=100.0, coherence=4.5, outbox_path=path) is None
+        assert not os.path.exists(path)
+
+    def test_main_splices_present(self):
+        """Source pins: both refusal sites carry the surplus emit."""
+        import pathlib
+        src = pathlib.Path(__file__).resolve().parents[1] / "main.py"
+        text = src.read_text(encoding="utf-8")
+        # htf_counter_trend refusal arm.
+        htf_idx = text.find('reason="htf_counter_trend",')
+        assert htf_idx > 0
+        htf_window = text[htf_idx:htf_idx + 1400]
+        assert 'gate="htf_counter_trend"' in htf_window
+        assert "return False" in htf_window
+        assert (htf_window.index('gate="htf_counter_trend"')
+                < htf_window.index("return False"))
+        # meta_reflex refusal arm.
+        meta_idx = text.find('logger.info("meta_reflex_entry_blocked"')
+        assert meta_idx > 0
+        meta_window = text[meta_idx:meta_idx + 1800]
+        assert 'gate="meta_reflex"' in meta_window

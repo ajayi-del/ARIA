@@ -196,6 +196,19 @@ class PropConfig:
     day_budget_latch_loss_r: float = -0.7
     day_budget_latch_t_fast_s: float = 300.0
     day_budget_latch_spent_threshold: float = 0.70
+    # R_GREEN_LOCK (2026-12-01): day peak ≥1.5×budget then giveback <0.60×peak
+    # → arm day_budget_latch (probe-only). PROP_R_GREEN_LOCK=0 → off.
+    r_green_lock_enabled: bool = True
+    r_green_lock_peak_mult: float = 1.5
+    r_green_lock_giveback: float = 0.60
+    # Company soft rung before G3 −$250. PROP_COMPANY_PORTFOLIO_RUNG=0 → off.
+    company_portfolio_rung_enabled: bool = True
+    company_g3_breaker_usd: float = -250.0
+    # Basket TP cluster giveback. PROP_HARVEST_BASKET_TP=0 → off.
+    harvest_basket_tp_enabled: bool = True
+    harvest_basket_giveback: float = 0.65
+    harvest_basket_min_peak_r: float = 1.0
+    harvest_basket_min_legs: int = 2
     # Prop MFE sharpen — BTC peak→floor ratio (not hard TP / not ROE%).
     # peak_usd≥30 → floor max(20, frac×peak); banked uses denser frac.
     # PROP_MFE_SHARPEN=0 → H1 trail/BE path only. Min $20 = not dust.
@@ -970,6 +983,15 @@ class PropConfig:
             day_budget_latch_t_fast_s=f("DAY_BUDGET_LATCH_T_FAST_S", 300.0),
             day_budget_latch_spent_threshold=f(
                 "DAY_BUDGET_LATCH_SPENT", 0.70),
+            r_green_lock_enabled=b("R_GREEN_LOCK", True),
+            r_green_lock_peak_mult=f("R_GREEN_LOCK_PEAK_MULT", 1.5),
+            r_green_lock_giveback=f("R_GREEN_LOCK_GIVEBACK", 0.60),
+            company_portfolio_rung_enabled=b("COMPANY_PORTFOLIO_RUNG", True),
+            company_g3_breaker_usd=f("COMPANY_G3_BREAKER_USD", -250.0),
+            harvest_basket_tp_enabled=b("HARVEST_BASKET_TP", True),
+            harvest_basket_giveback=f("HARVEST_BASKET_GIVEBACK", 0.65),
+            harvest_basket_min_peak_r=f("HARVEST_BASKET_MIN_PEAK_R", 1.0),
+            harvest_basket_min_legs=i("HARVEST_BASKET_MIN_LEGS", 2),
             mfe_sharpen_enabled=b("MFE_SHARPEN", True),
             mfe_sharpen_peak_usd=f("MFE_SHARPEN_PEAK_USD", 30.0),
             mfe_sharpen_floor_frac=f("MFE_SHARPEN_FLOOR_FRAC", 0.5),

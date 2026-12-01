@@ -42,6 +42,8 @@ from .brains import coh_retreat as cr
 from .brains import venue_trend_z as vtz
 from .brains import mixed_book_arbiter as mba
 from .brains import mixed_book_learn as mbl
+from .brains import harvest_basket_tp as hbt
+from .brains import portfolio_rungs as prung
 from .brains import offense_state as ofs
 from .brains.budget import BudgetBrain
 from .brains.drawdown import DrawdownBrain
@@ -546,10 +548,19 @@ class Harness:
                     # Strong closed first — leave pending for weak settle.
                     kept.append(line)
                     continue
+                # HOLD +positive realized is a win, not a whipsaw
+                # (2026-12-01). Only adverse closes feed whipsaw_cost.
+                _wc = None
+                if ep.get("verdict") == mba.HOLD:
+                    try:
+                        _r = float(realized)
+                    except (TypeError, ValueError):
+                        _r = 0.0
+                    if _r < 0:
+                        _wc = abs(_r)
                 g = mbl.grade_episode(
                     ep, strong_pnl=strong_pnl, weak_pnl=weak_pnl,
-                    whipsaw_cost=(None if ep.get("verdict") != mba.HOLD
-                                  else abs(float(realized))))
+                    whipsaw_cost=_wc)
                 g["ts"] = time.time()
                 g["family"] = fam
                 g["closed_sid"] = closed_sid
@@ -704,6 +715,45 @@ class Harness:
             "type": "equity", "equity": equity, "headroom": state.headroom,
             "band": state.band, "transition": transition,
         })
+        # R_GREEN_LOCK (2026-12-01): green-day giveback → probe-only latch.
+        try:
+            if (bool(getattr(self.config, "r_green_lock_enabled", True))
+                    and self.budget.state is not None
+                    and not self._day_latched()):
+                open_upnl = 0.0
+                for b in self.executor.open_brackets():
+                    u = b.get("last_upnl")
+                    try:
+                        if u is not None:
+                            open_upnl += float(u)
+                    except (TypeError, ValueError):
+                        pass
+                st = getattr(self, "_r_green_state", None)
+                if not isinstance(st, dict):
+                    st = {}
+                    self._r_green_state = st
+                _rg = prung.r_green_lock_verdict(
+                    enabled=True,
+                    day_budget=self.budget.state.budget,
+                    day_realized=self.budget.state.realized,
+                    open_upnl=open_upnl,
+                    state=st,
+                    peak_arm_mult=float(getattr(
+                        self.config, "r_green_lock_peak_mult", 1.5) or 1.5),
+                    giveback_frac=float(getattr(
+                        self.config, "r_green_lock_giveback", 0.60) or 0.60))
+                if _rg is not None:
+                    self._arm_day_latch(
+                        prung.R_GREEN_LOCK,
+                        day_peak_pnl=_rg.get("day_peak_pnl"),
+                        live_pnl=_rg.get("live_pnl"),
+                        giveback_frac=_rg.get("giveback_frac"))
+                    append_event(self.journal, {
+                        "type": "r_green_lock_armed", **_rg})
+        except Exception as _rg_exc:
+            append_event(self.journal, {
+                "type": "r_green_lock_error",
+                "error": str(_rg_exc)[:160]})
         if state.band in ("LOCKED", "BREACHED") or state.breached:
             if not read_json(self.algedonic_path):
                 _feff = getattr(state, "floor_eff", None)
@@ -736,6 +786,55 @@ class Harness:
         reg_path = self.executor.registry_path
         reg = read_json(reg_path, {"brackets": []})
         changed = False
+        # Basket TP (2026-12-01): correlated same-side cluster giveback
+        # → close all legs via act_backoff seam. Once per reconcile.
+        if bool(getattr(self.config, "harvest_basket_tp_enabled", True)):
+            try:
+                _open_now = [
+                    b for b in reg.get("brackets", [])
+                    if b.get("status") == "open"]
+                _bst = getattr(self, "_basket_tp_state", None)
+                if not isinstance(_bst, dict):
+                    _bst = {}
+                    self._basket_tp_state = _bst
+                for _bv in hbt.harvest_basket_verdict(
+                        True, _open_now, state=_bst,
+                        giveback_frac=float(getattr(
+                            self.config, "harvest_basket_giveback", 0.65)
+                            or 0.65),
+                        min_peak_r=float(getattr(
+                            self.config, "harvest_basket_min_peak_r", 1.0)
+                            or 1.0),
+                        min_legs=int(getattr(
+                            self.config, "harvest_basket_min_legs", 2) or 2)):
+                    for _sid, _asset in zip(
+                            _bv.get("semantic_ids") or [],
+                            _bv.get("assets") or []):
+                        if not self.executor.basket_close_allowed(_sid):
+                            continue
+                        try:
+                            self.client.close_position(_asset)
+                            self.executor.note_basket_close_success(_sid)
+                            append_event(self.journal, {
+                                "type": "harvest_basket_tp",
+                                "semantic_id": _sid, "asset": _asset,
+                                **{k: _bv[k] for k in (
+                                    "basket_key", "family", "side",
+                                    "n_legs", "peak_r", "upnl_r",
+                                    "giveback_frac", "threshold_r")
+                                   if k in _bv}})
+                            changed = True
+                        except Exception as _bexc:
+                            self.executor.note_basket_close_error(
+                                _bexc, _sid)
+                            append_event(self.journal, {
+                                "type": "harvest_basket_tp_error",
+                                "semantic_id": _sid, "asset": _asset,
+                                "error": str(_bexc)[:160]})
+            except Exception as _basket_exc:
+                append_event(self.journal, {
+                    "type": "harvest_basket_tp_loop_error",
+                    "error": str(_basket_exc)[:160]})
         for bracket in reg["brackets"]:
             if bracket.get("status") != "open":
                 continue
@@ -2523,6 +2622,56 @@ class Harness:
                     "phase": _sc.get("phase"),
                     "reason": _sc.get("reason"),
                 })
+        # Company portfolio rung (2026-12-01): soft haircut on Σ sleeve
+        # day_realized before hard G3 −$250 breaker. Require coh≥coh_big
+        # at the 0.50× step.
+        if (bool(getattr(self.config, "company_portfolio_rung_enabled", True))
+                and bool(getattr(self.config, "book_view_enabled", True))
+                and risk > 0):
+            try:
+                _cr_view = read_json(
+                    self.config.book_view_artifact, {}) or {}
+                _cr_sum = prung.company_day_realized(_cr_view, now=_now)
+                _cr_v = prung.company_portfolio_rung_verdict(
+                    enabled=True,
+                    company_realized=_cr_sum,
+                    g3_breaker_usd=float(getattr(
+                        self.config, "company_g3_breaker_usd", -250.0)
+                        or -250.0),
+                    coh_big=float(getattr(
+                        self.config, "eval_coh_big", 7.0) or 7.0))
+                if _cr_v is not None:
+                    _cm = float(_cr_v.get("size_mult") or 1.0)
+                    if _cm <= 0:
+                        append_event(self.journal, {
+                            "type": "company_portfolio_rung_deny",
+                            "id": sig["id"], "asset": sig["asset"],
+                            **{k: _cr_v[k] for k in _cr_v
+                               if k != "event"}})
+                        return "resolved"
+                    if (_cr_v.get("require_coh_big")
+                            and float(sig.get("coherence") or 0)
+                            < float(_cr_v.get("coh_big") or 7.0)):
+                        append_event(self.journal, {
+                            "type": "company_portfolio_rung_coh_deny",
+                            "id": sig["id"], "asset": sig["asset"],
+                            "coherence": sig.get("coherence"),
+                            **{k: _cr_v[k] for k in _cr_v
+                               if k != "event"}})
+                        return "resolved"
+                    if _cm < 1.0 - 1e-12:
+                        _pre = float(risk)
+                        risk = risk * _cm
+                        append_event(self.journal, {
+                            "type": "company_portfolio_rung",
+                            "id": sig["id"], "asset": sig["asset"],
+                            "risk_before": _pre, "risk_after": risk,
+                            **{k: _cr_v[k] for k in _cr_v
+                               if k != "event"}})
+            except Exception as _cr_exc:
+                append_event(self.journal, {
+                    "type": "company_portfolio_rung_error",
+                    "error": str(_cr_exc)[:160]})
         # Formation guardrails G1/G2 (2026-11-22 $75 plan, Governor GO):
         # consulted AFTER the full sizing chain so no bump/boost can
         # re-inflate past the company bind. G1 clamps final risk to

@@ -327,6 +327,7 @@ def mixed_book_verdict(
         weak_legs_data = buy_legs if weak_side == "buy" else sell_legs
         strong_legs_data = sell_legs if weak_side == "buy" else buy_legs
         weak_sids = [x.get("semantic_id") for x in weak_legs_data]
+        strong_sids = [x.get("semantic_id") for x in strong_legs_data]
 
         # Side rung proof = max tier on that side (Schelling focal).
         strong_tier = max(
@@ -366,6 +367,7 @@ def mixed_book_verdict(
             "n_buy": n_buy,
             "n_sell": n_sell,
             "weak_legs": weak_sids,
+            "strong_legs": strong_sids,
             "strong_rung_tier": strong_tier,
             "weak_rung_tier": weak_tier,
             "account_rung": str(account_rung or "") or None,
