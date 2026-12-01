@@ -12,6 +12,7 @@ default is observe-and-latch, never auto-flatten.
 from __future__ import annotations
 
 import fcntl
+import json
 import sys
 import time
 from collections import deque
@@ -24,20 +25,25 @@ import requests
 from .bracket import DEFAULT_LADDER
 from . import bracket as bk
 from .brains import book_view as bv
+from .brains import cross_sleeve_harvest as csh
 from .brains import edge_boost as eb
 from .brains import eval_profile as ep
 from .brains import formation as fm
 from .brains import formation_guard as fg
+from .brains import index_basket as ib
 from .brains import kingdom_view as kv
 from .brains import loss_stats as ls
 from .brains import post_loss_cooloff as plc
 from .brains import reentry_latch as rl
+from .brains import sleeve_anti_lock as sal
 from .brains import time_stop as ts_mod
 from .brains import cluster_weak_harvest as cwh
 from .brains import coh_retreat as cr
 from .brains import venue_trend_z as vtz
 from .brains import mixed_book_arbiter as mba
 from .brains import mixed_book_learn as mbl
+from .brains import harvest_basket_tp as hbt
+from .brains import portfolio_rungs as prung
 from .brains import offense_state as ofs
 from .brains.budget import BudgetBrain
 from .brains.drawdown import DrawdownBrain
@@ -307,6 +313,8 @@ class Harness:
         self.executor.mark_fn = seat_mark_fn(
             getattr(config, "venue", "propr"), self.hl_marks, self.client)
         self._mark_fn = self.executor.mark_fn
+        # Harvest place-path scores (CEO P0): same cache as admission.
+        self.executor._cascade_scores_fn = self._hl_cascade_scores
         # HL1 cascade sensor (2026-11-20): the dormant #37 observer plane
         # gains its tick cadence. Neutral telemetry only — would-veto /
         # would-abort registers for the 48h bake; zero actuation.
@@ -354,6 +362,7 @@ class Harness:
         self._algedonic_enforce_logged: set[str] = set()
         self._m8_unknown_ts = 0.0
         self._formation_brake_ts = 0.0
+        self._anti_lock_warn_ts = 0.0
 
     def _due(self, name: str, every: float) -> bool:
         now = time.time()
@@ -418,6 +427,177 @@ class Harness:
             )
         except Exception:
             return {}
+
+    def _mba_learn_enabled(self) -> bool:
+        return bool(getattr(self.config, "mixed_book_learn_enabled", True))
+
+    def _mba_learn_stamp(self, mv: dict) -> None:
+        """Decide→journal episode for the learn loop. Fail-OPEN; never blocks."""
+        if not self._mba_learn_enabled() or not isinstance(mv, dict):
+            return
+        try:
+            ep = {
+                "ts": time.time(),
+                "family": mv.get("family"),
+                "verdict": mv.get("verdict"),
+                "kappa": mv.get("kappa"),
+                "delta": mv.get("delta"),
+                "d_buy": mv.get("d_buy"),
+                "d_sell": mv.get("d_sell"),
+                "weak_side": mv.get("weak_side"),
+                "strong_side": mv.get("strong_side"),
+                "weak_legs": list(mv.get("weak_legs") or []),
+                "strong_legs": list(mv.get("strong_legs") or []),
+                "strong_rung_tier": mv.get("strong_rung_tier"),
+                "weak_rung_tier": mv.get("weak_rung_tier"),
+                "account_rung": mv.get("account_rung"),
+                "pending": True,
+            }
+            path = self.config.state_root / "mixed_book_learn_episodes.jsonl"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "a") as fh:
+                fh.write(json.dumps(ep, default=str) + "\n")
+            append_event(self.journal, {
+                "type": "mixed_book_learn_episode", **{
+                    k: ep[k] for k in (
+                        "family", "verdict", "kappa", "delta",
+                        "strong_rung_tier", "weak_rung_tier")
+                    if ep.get(k) is not None}})
+        except Exception as exc:
+            append_event(self.journal, {
+                "type": "mixed_book_learn_stamp_error",
+                "error": str(exc)[:160]})
+
+    def _mba_learn_on_close(self, bracket: dict) -> None:
+        """Grade pending episodes when a weak/strong leg settles. Fail-OPEN."""
+        if not self._mba_learn_enabled() or not isinstance(bracket, dict):
+            return
+        try:
+            closed_sid = bracket.get("semantic_id")
+            closed_asset = str(bracket.get("asset") or "")
+            fam = bracket.get("family") or (
+                family_of(closed_asset) if closed_asset else None)
+            realized = bracket.get("realized_pnl_final")
+            if fam is None or realized is None:
+                return
+            ep_path = self.config.state_root / "mixed_book_learn_episodes.jsonl"
+            if not ep_path.is_file():
+                return
+            grades_path = self.config.state_root / "mixed_book_learn_grades.jsonl"
+            art_path = self.config.state_root / "mixed_book_learn.json"
+            open_legs = []
+            try:
+                reg = read_json(
+                    self.config.state_root / "accounts" / "acct1"
+                    / "registry.json", {}) or {}
+                open_legs = [
+                    b for b in (reg.get("brackets") or [])
+                    if b.get("status") == "open"]
+            except Exception:
+                open_legs = []
+            # Map open semantic_id → rough mark PnL proxy (uPnL) for strong.
+            upnl = {}
+            for b in open_legs:
+                sid = b.get("semantic_id")
+                if not sid:
+                    continue
+                u = b.get("unrealized_pnl")
+                if u is None:
+                    u = b.get("upnl")
+                try:
+                    upnl[sid] = float(u)
+                except (TypeError, ValueError):
+                    pass
+            kept: list[str] = []
+            graded_n = 0
+            for line in open(ep_path, errors="ignore"):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    ep = json.loads(line)
+                except Exception:
+                    kept.append(line)
+                    continue
+                if not ep.get("pending"):
+                    kept.append(line)
+                    continue
+                if str(ep.get("family") or "") != str(fam):
+                    kept.append(line)
+                    continue
+                weak_legs = list(ep.get("weak_legs") or [])
+                strong_legs = list(ep.get("strong_legs") or [])
+                is_weak = closed_sid in weak_legs
+                is_strong = closed_sid in strong_legs
+                if not is_weak and not is_strong:
+                    kept.append(line)
+                    continue
+                weak_pnl = float(realized) if is_weak else None
+                strong_pnl = float(realized) if is_strong else None
+                if weak_pnl is None and strong_legs:
+                    # Prefer open strong uPnL sum when weak just closed.
+                    sp = 0.0
+                    n_sp = 0
+                    for sid in strong_legs:
+                        if sid in upnl:
+                            sp += upnl[sid]
+                            n_sp += 1
+                    if n_sp:
+                        strong_pnl = sp
+                if strong_pnl is None and weak_legs and is_strong:
+                    # Strong closed first — leave pending for weak settle.
+                    kept.append(line)
+                    continue
+                # HOLD +positive realized is a win, not a whipsaw
+                # (2026-12-01). Only adverse closes feed whipsaw_cost.
+                _wc = None
+                if ep.get("verdict") == mba.HOLD:
+                    try:
+                        _r = float(realized)
+                    except (TypeError, ValueError):
+                        _r = 0.0
+                    if _r < 0:
+                        _wc = abs(_r)
+                g = mbl.grade_episode(
+                    ep, strong_pnl=strong_pnl, weak_pnl=weak_pnl,
+                    whipsaw_cost=_wc)
+                g["ts"] = time.time()
+                g["family"] = fam
+                g["closed_sid"] = closed_sid
+                with open(grades_path, "a") as fh:
+                    fh.write(json.dumps(g, default=str) + "\n")
+                graded_n += 1
+                ep["pending"] = False
+                ep["graded_ts"] = g["ts"]
+                kept.append(json.dumps(ep, default=str))
+                append_event(self.journal, {
+                    "type": "mixed_book_learn_graded",
+                    "family": fam, "label": g.get("label"),
+                    "score": g.get("score"), "verdict": g.get("verdict")})
+            if graded_n:
+                ep_path.write_text(
+                    "\n".join(kept) + ("\n" if kept else ""))
+                grades: list[dict] = []
+                if grades_path.is_file():
+                    for line in open(grades_path, errors="ignore"):
+                        try:
+                            grades.append(json.loads(line))
+                        except Exception:
+                            continue
+                art = mbl.build_artifact(
+                    grades,
+                    k=float(getattr(
+                        self.config, "mixed_book_learn_k", 20.0) or 20.0))
+                atomic_write_json(art_path, art)
+                append_event(self.journal, {
+                    "type": "mixed_book_learn_artifact",
+                    "n": art.get("n"),
+                    "delta_min": art.get("delta_min"),
+                    "kappa_min": art.get("kappa_min")})
+        except Exception as exc:
+            append_event(self.journal, {
+                "type": "mixed_book_learn_close_error",
+                "error": str(exc)[:160]})
 
     def _day_latched(self) -> bool:
         if not bool(getattr(self.config, "day_budget_latch_enabled", True)):
@@ -535,6 +715,45 @@ class Harness:
             "type": "equity", "equity": equity, "headroom": state.headroom,
             "band": state.band, "transition": transition,
         })
+        # R_GREEN_LOCK (2026-12-01): green-day giveback → probe-only latch.
+        try:
+            if (bool(getattr(self.config, "r_green_lock_enabled", True))
+                    and self.budget.state is not None
+                    and not self._day_latched()):
+                open_upnl = 0.0
+                for b in self.executor.open_brackets():
+                    u = b.get("last_upnl")
+                    try:
+                        if u is not None:
+                            open_upnl += float(u)
+                    except (TypeError, ValueError):
+                        pass
+                st = getattr(self, "_r_green_state", None)
+                if not isinstance(st, dict):
+                    st = {}
+                    self._r_green_state = st
+                _rg = prung.r_green_lock_verdict(
+                    enabled=True,
+                    day_budget=self.budget.state.budget,
+                    day_realized=self.budget.state.realized,
+                    open_upnl=open_upnl,
+                    state=st,
+                    peak_arm_mult=float(getattr(
+                        self.config, "r_green_lock_peak_mult", 1.5) or 1.5),
+                    giveback_frac=float(getattr(
+                        self.config, "r_green_lock_giveback", 0.60) or 0.60))
+                if _rg is not None:
+                    self._arm_day_latch(
+                        prung.R_GREEN_LOCK,
+                        day_peak_pnl=_rg.get("day_peak_pnl"),
+                        live_pnl=_rg.get("live_pnl"),
+                        giveback_frac=_rg.get("giveback_frac"))
+                    append_event(self.journal, {
+                        "type": "r_green_lock_armed", **_rg})
+        except Exception as _rg_exc:
+            append_event(self.journal, {
+                "type": "r_green_lock_error",
+                "error": str(_rg_exc)[:160]})
         if state.band in ("LOCKED", "BREACHED") or state.breached:
             if not read_json(self.algedonic_path):
                 _feff = getattr(state, "floor_eff", None)
@@ -554,7 +773,10 @@ class Harness:
                 append_event(self.journal, {
                     "type": "algedonic_latch", "band": state.band, "equity": equity,
                 })
-                if self.config.disable_flattens:
+                # S0 2026-12-01: polarity was inverted — default
+                # disable_flattens=False never flattened LOCKED/BREACHED;
+                # PROP_DISABLE_FLATTENS=1 wrongly *enabled* flatten.
+                if not self.config.disable_flattens:
                     self.executor.flatten_all(f"algedonic {state.band}")
 
     def reconcile(self) -> None:
@@ -564,6 +786,55 @@ class Harness:
         reg_path = self.executor.registry_path
         reg = read_json(reg_path, {"brackets": []})
         changed = False
+        # Basket TP (2026-12-01): correlated same-side cluster giveback
+        # → close all legs via act_backoff seam. Once per reconcile.
+        if bool(getattr(self.config, "harvest_basket_tp_enabled", True)):
+            try:
+                _open_now = [
+                    b for b in reg.get("brackets", [])
+                    if b.get("status") == "open"]
+                _bst = getattr(self, "_basket_tp_state", None)
+                if not isinstance(_bst, dict):
+                    _bst = {}
+                    self._basket_tp_state = _bst
+                for _bv in hbt.harvest_basket_verdict(
+                        True, _open_now, state=_bst,
+                        giveback_frac=float(getattr(
+                            self.config, "harvest_basket_giveback", 0.65)
+                            or 0.65),
+                        min_peak_r=float(getattr(
+                            self.config, "harvest_basket_min_peak_r", 1.0)
+                            or 1.0),
+                        min_legs=int(getattr(
+                            self.config, "harvest_basket_min_legs", 2) or 2)):
+                    for _sid, _asset in zip(
+                            _bv.get("semantic_ids") or [],
+                            _bv.get("assets") or []):
+                        if not self.executor.basket_close_allowed(_sid):
+                            continue
+                        try:
+                            self.client.close_position(_asset)
+                            self.executor.note_basket_close_success(_sid)
+                            append_event(self.journal, {
+                                "type": "harvest_basket_tp",
+                                "semantic_id": _sid, "asset": _asset,
+                                **{k: _bv[k] for k in (
+                                    "basket_key", "family", "side",
+                                    "n_legs", "peak_r", "upnl_r",
+                                    "giveback_frac", "threshold_r")
+                                   if k in _bv}})
+                            changed = True
+                        except Exception as _bexc:
+                            self.executor.note_basket_close_error(
+                                _bexc, _sid)
+                            append_event(self.journal, {
+                                "type": "harvest_basket_tp_error",
+                                "semantic_id": _sid, "asset": _asset,
+                                "error": str(_bexc)[:160]})
+            except Exception as _basket_exc:
+                append_event(self.journal, {
+                    "type": "harvest_basket_tp_loop_error",
+                    "error": str(_basket_exc)[:160]})
         for bracket in reg["brackets"]:
             if bracket.get("status") != "open":
                 continue
@@ -619,11 +890,31 @@ class Harness:
                     changed = True
                     continue
                 # Stamp uPnL for co-move underwater-flip shadow (book truth).
+                # MFP often posts unrealizedPnl="0" — derive from mark×qty
+                # so flip_predicate / mixed_book kappa_pnl stay alive.
                 if isinstance(pos, dict):
                     try:
                         upnl = float(pos.get("unrealizedPnl"))
                     except (TypeError, ValueError):
                         upnl = None
+                    if (str(getattr(self.config, "venue", "propr")
+                            or "").lower() == "mfp"
+                            and (upnl is None or upnl == 0.0)):
+                        try:
+                            _mfn = getattr(self, "_mark_fn", None) or getattr(
+                                self.executor, "mark_fn", None)
+                            _mk = _mfn(bracket["asset"]) if callable(_mfn) else None
+                            _en = float(bracket.get("entry_ref"))
+                            _qty = float(pos.get("quantity") or 0)
+                            if (_mk is not None and _en > 0 and _qty > 0
+                                    and bracket.get("side") in (
+                                        "buy", "long", "sell", "short")):
+                                if bracket.get("side") in ("buy", "long"):
+                                    upnl = (_mk - _en) * _qty
+                                else:
+                                    upnl = (_en - _mk) * _qty
+                        except Exception:
+                            pass
                     if upnl is not None and upnl == upnl:
                         prev = bracket.get("last_upnl")
                         bracket["last_upnl"] = upnl
@@ -671,8 +962,27 @@ class Harness:
                         changed = True
                     if self.executor.arm_breakeven(bracket, pos):
                         changed = True
-                    if self.hl_marks is not None and isinstance(pos, dict):
-                        mark = self.hl_marks.mark(bracket["asset"])
+                    # FIX-MARK-MFE: MFP seats set hl_marks=None and mark
+                    # via executor.mark_fn (venue quotes). Gating the whole
+                    # peel/lock/retreat plane on hl_marks left every MFP
+                    # open with mfe_peak_r=None (polymath 2026-12-01).
+                    if isinstance(pos, dict):
+                        mark = None
+                        _mfn = getattr(self, "_mark_fn", None) or getattr(
+                            self.executor, "mark_fn", None)
+                        if callable(_mfn):
+                            try:
+                                mark = _mfn(bracket["asset"])
+                            except Exception:
+                                mark = None
+                        if mark is None and self.hl_marks is not None:
+                            try:
+                                mark = self.hl_marks.mark(bracket["asset"])
+                            except Exception:
+                                mark = None
+                    else:
+                        mark = None
+                    if mark is not None and isinstance(pos, dict):
                         # Excursion trackers first: peak + trough accrue on
                         # every mark so the close journal is never blind.
                         if self.executor.track_excursions(bracket, mark):
@@ -736,12 +1046,12 @@ class Harness:
                     # vs the last issued floor gates the single venue call.
                     if self.executor.flush_stop_arbiter(bracket, pos):
                         changed = True
-                # HL3 would-abort register — Propr crypto ONLY. MFP keeps
-                # HL cascade dark (OI plane never scores xyz:); venue-mark
-                # trend z owns abort/retreat sense there (below).
-                _venue = str(getattr(self.config, "venue", "propr")
-                             or "propr").lower()
-                if self.hl_plane is not None and _venue != "mfp":
+                # HL3 would-abort register — LIVE on all venues when the
+                # cascade plane is up (2026-12-01 cascade-live-on-MFP).
+                # xyz: assets miss the lookup → None (fail-OPEN); crypto
+                # on mfp_crypto gets the same abort sense as Propr.
+                # Venue-mark trend z still runs below as MFP add-on.
+                if self.hl_plane is not None:
                     _hlab = hlc.abort_check(
                         hlc.asset_lookup(self._hl_cascade_scores(),
                                          bracket.get("asset")),
@@ -770,7 +1080,14 @@ class Harness:
                         self.config, "venue_trend_z_enabled", True)):
                     try:
                         _vmark = None
-                        if self.hl_marks is not None:
+                        _vmfn = getattr(self, "_mark_fn", None) or getattr(
+                            self.executor, "mark_fn", None)
+                        if callable(_vmfn):
+                            try:
+                                _vmark = _vmfn(bracket["asset"])
+                            except Exception:
+                                _vmark = None
+                        if _vmark is None and self.hl_marks is not None:
                             _vmark = self.hl_marks.mark(bracket["asset"])
                         if _vmark is None and isinstance(pos, dict):
                             _vmark = self._venue_mark_from_pos(pos)
@@ -931,6 +1248,7 @@ class Harness:
                                     "type": "mixed_book_harvested",
                                     "semantic_id": _sid,
                                     **_mv})
+                                self._mba_learn_stamp(_mv)
                                 _mba_closed = True
                                 break
                             except Exception as _mba_exc:
@@ -949,6 +1267,7 @@ class Harness:
                                         "type": "mixed_book_tightened",
                                         "semantic_id": _sid,
                                         **_mv})
+                                    self._mba_learn_stamp(_mv)
                                 else:
                                     append_event(self.journal, {
                                         "type": "mixed_book_tighten_would",
@@ -969,6 +1288,7 @@ class Harness:
                                     "type": "mixed_book_hold",
                                     "semantic_id": _sid,
                                     **_mv})
+                                self._mba_learn_stamp(_mv)
                     if _mba_closed:
                         continue
                 # Cluster weak harvest (M3, 2026-11-30): MIXED family with
@@ -1013,6 +1333,9 @@ class Harness:
                                 "type": "cluster_weak_harvested",
                                 "semantic_id": bracket.get("semantic_id"),
                                 **_cwh})
+                            # S5 2026-12-01: skip sibling reapers on this
+                            # tick (time_stop must not double-close).
+                            continue
                         except Exception as _cwh_exc:
                             append_event(self.journal, {
                                 "type": "cluster_weak_harvest_error",
@@ -1089,8 +1412,8 @@ class Harness:
                 # from a single journal row — our-stop misfire (closer
                 # orderId present, stop == entry) vs venue force-close
                 # (no closer) vs mark-plane divergence (entry gap).
+                closer = None
                 try:
-                    closer = None
                     _opened = float(bracket.get("opened_ts", 0.0))
                     for _t in reversed(close_trades or []):
                         if not isinstance(_t, dict):
@@ -1143,15 +1466,35 @@ class Harness:
                     account_id=str(getattr(
                         self.client, "account_id", "") or "") or None,
                 )
-                # B1: classify the close for the BE-rebuild conveyor. Exit
-                # price proxy = HL mark now (absence detection lags the fill
-                # by ≤45s; the 0.2% band absorbs that). The band IS the
-                # classifier — a full stop exits far outside it.
+                # B1: classify the close for the BE-rebuild conveyor.
+                # Exit proxy preference (P0 2026-12-01 MFP): close fill →
+                # seat mark_fn (venue quotes) → HL mark. hl_marks is None
+                # on MFP; using it alone left exit_px=None forever and
+                # killed the BE conveyor (scratch_verdict always None).
+                _scratch_px = None
+                try:
+                    _raw = (closer or {}).get("price")
+                    if _raw is not None and _raw != "":
+                        _scratch_px = float(_raw)
+                except (TypeError, ValueError):
+                    _scratch_px = None
+                if _scratch_px is None:
+                    _mfn = getattr(self, "_mark_fn", None) or getattr(
+                        self.executor, "mark_fn", None)
+                    if callable(_mfn):
+                        try:
+                            _scratch_px = _mfn(bracket["asset"])
+                        except Exception:
+                            _scratch_px = None
+                if (_scratch_px is None
+                        and self.hl_marks is not None):
+                    try:
+                        _scratch_px = self.hl_marks.mark(
+                            bracket["asset"])
+                    except Exception:
+                        _scratch_px = None
                 self.executor.note_bracket_scratch(
-                    bracket,
-                    (self.hl_marks.mark(bracket["asset"])
-                     if self.hl_marks is not None else None),
-                    time.time())
+                    bracket, _scratch_px, time.time())
                 remaining_risk = bracket["risk_usd"] - float(
                     bracket.get("risk_released", 0.0))
                 # Signed realized leg (Build 3): pass the real close pnl,
@@ -1260,6 +1603,8 @@ class Harness:
                         "edge_point": bracket.get("edge_point"),
                     } if bracket.get("formation_unit") else {}),
                 })
+                # Learn loop grade (fail-OPEN) — never blocks reconcile.
+                self._mba_learn_on_close(bracket)
         if changed:
             atomic_write_json(reg_path, reg)
         # B4 adoption + conveyor tick AFTER the registry write — adopt does
@@ -1456,8 +1801,8 @@ class Harness:
         atomic_write_json(self.config.loss_veto_write_artifact, payload)
 
     def publish_positions(self) -> None:
-        mark_fn = None
-        if self.hl_marks is not None:
+        mark_fn = getattr(self, "_mark_fn", None)
+        if mark_fn is None and self.hl_marks is not None:
             mark_fn = self.hl_marks.mark
         snap = build_positions_snapshot(
             self.executor.open_brackets(), self.client.account_id,
@@ -1823,6 +2168,65 @@ class Harness:
                         "asset": sig["asset"], "side": sig["side"],
                         "coherence": sig.get("coherence"), **_brk_d})
                 return "resolved"
+        # Founding §12.2 → §12.3 → §12.1 LIVE company fascia (2026-12-01):
+        # crisis-first order — harvest_fascia BEFORE anti_lock so metal
+        # risk-off hedges under BTC/ETH cascade are not killed by
+        # same-side lock (audit polymath). Then anti-lock, then index
+        # basket. Kills: PROP_HARVEST_FASCIA / PROP_ANTI_LOCK /
+        # PROP_INDEX_BASKET_GATE. Fail-OPEN on dark book_view / cascade.
+        if bool(getattr(self.config, "harvest_fascia_enabled", True)):
+            _harv = csh.harvest_admission_verdict(
+                True, sig.get("asset") or "", sig.get("side"),
+                str(getattr(self.config, "asset_class", "all") or "all"),
+                self._hl_cascade_scores() if hasattr(
+                    self, "_hl_cascade_scores") else None,
+                float(getattr(
+                    self.config, "harvest_fascia_floor", 0.75) or 0.75))
+            if _harv:
+                append_event(self.journal, {
+                    "type": "harvest_fascia_block", "id": sig["id"],
+                    "asset": sig.get("asset"), "side": sig.get("side"),
+                    "coherence": sig.get("coherence"), "reason": _harv})
+                return "resolved"
+        if bool(getattr(self.config, "book_view_enabled", True)):
+            _hv_view = read_json(self.config.book_view_artifact, {}) or {}
+            _hv_sleeve = str(self.client.account_id or "acct1")
+            if bool(getattr(self.config, "anti_lock_enabled", True)):
+                _al_reason, _al_d = sal.anti_lock_verdict(
+                    True,
+                    bool(getattr(
+                        self.config, "anti_lock_block_enabled", True)),
+                    _hv_view, _hv_sleeve, sig.get("side"),
+                    now=_now,
+                    min_sleeves=int(getattr(
+                        self.config, "anti_lock_min_sleeves", 3) or 3),
+                    candidate_asset=sig.get("asset"))
+                if _al_d.get("warn") and (_now - self._anti_lock_warn_ts
+                                          >= 300.0):
+                    self._anti_lock_warn_ts = _now
+                    append_event(self.journal, {
+                        "type": "anti_lock_warn", "id": sig["id"],
+                        "asset": sig.get("asset"), "side": sig.get("side"),
+                        "coherence": sig.get("coherence"), **_al_d})
+                if _al_reason:
+                    append_event(self.journal, {
+                        "type": "anti_lock_block", "id": sig["id"],
+                        "asset": sig.get("asset"), "side": sig.get("side"),
+                        "coherence": sig.get("coherence"),
+                        "reason": _al_reason, **_al_d})
+                    return "resolved"
+            if bool(getattr(self.config, "index_basket_enabled", True)):
+                _ibc = ib.company_index_basket_verdict(
+                    True, sig.get("asset") or "", sig.get("side"),
+                    _hv_view, _hv_sleeve, now=_now)
+                if _ibc:
+                    append_event(self.journal, {
+                        "type": "index_basket_company_block",
+                        "id": sig["id"], "asset": sig.get("asset"),
+                        "side": sig.get("side"),
+                        "coherence": sig.get("coherence"),
+                        "reason": _ibc})
+                    return "resolved"
         # Formation tag (draft board, telemetry): would-be unit + edge point
         # ride the tap/registry/close events so the war council can grade
         # each rank before new money moves. Never gates, never sizes.
@@ -2141,6 +2545,23 @@ class Harness:
                 asset=sig.get("asset"),
                 crypto_tp_tighten_enabled=bool(getattr(
                     self.config, "crypto_tp_tighten_enabled", True)))
+            # MFP resting-order cap (2026-12-01): wire dead mfp_tp_rungs —
+            # truncate + renormalize fracs so take_limit count ≤ N.
+            if (str(getattr(self.config, "venue", "propr") or "").lower()
+                    == "mfp"):
+                _n_tp = int(getattr(self.config, "mfp_tp_rungs", 3) or 0)
+                if _n_tp > 0 and len(ladder) > _n_tp:
+                    _kept = list(ladder[:_n_tp])
+                    try:
+                        _sum = sum(float(fr) for _, fr in _kept)
+                    except (TypeError, ValueError):
+                        _sum = 0.0
+                    if _sum > 0:
+                        ladder = tuple(
+                            (trig, str(float(fr) / _sum))
+                            for trig, fr in _kept)
+                    else:
+                        ladder = tuple(_kept)
         # Rung ladder (2026-11-19 state window, tighten-only): scrape day
         # (realized ≤ −0.5×budget or ≥2 loss latches) → 0.70×, CAUTIOUS
         # band → 0.85× admitted risk. R4/R5 are would-stamps only — never
@@ -2201,6 +2622,56 @@ class Harness:
                     "phase": _sc.get("phase"),
                     "reason": _sc.get("reason"),
                 })
+        # Company portfolio rung (2026-12-01): soft haircut on Σ sleeve
+        # day_realized before hard G3 −$250 breaker. Require coh≥coh_big
+        # at the 0.50× step.
+        if (bool(getattr(self.config, "company_portfolio_rung_enabled", True))
+                and bool(getattr(self.config, "book_view_enabled", True))
+                and risk > 0):
+            try:
+                _cr_view = read_json(
+                    self.config.book_view_artifact, {}) or {}
+                _cr_sum = prung.company_day_realized(_cr_view, now=_now)
+                _cr_v = prung.company_portfolio_rung_verdict(
+                    enabled=True,
+                    company_realized=_cr_sum,
+                    g3_breaker_usd=float(getattr(
+                        self.config, "company_g3_breaker_usd", -250.0)
+                        or -250.0),
+                    coh_big=float(getattr(
+                        self.config, "eval_coh_big", 7.0) or 7.0))
+                if _cr_v is not None:
+                    _cm = float(_cr_v.get("size_mult") or 1.0)
+                    if _cm <= 0:
+                        append_event(self.journal, {
+                            "type": "company_portfolio_rung_deny",
+                            "id": sig["id"], "asset": sig["asset"],
+                            **{k: _cr_v[k] for k in _cr_v
+                               if k != "event"}})
+                        return "resolved"
+                    if (_cr_v.get("require_coh_big")
+                            and float(sig.get("coherence") or 0)
+                            < float(_cr_v.get("coh_big") or 7.0)):
+                        append_event(self.journal, {
+                            "type": "company_portfolio_rung_coh_deny",
+                            "id": sig["id"], "asset": sig["asset"],
+                            "coherence": sig.get("coherence"),
+                            **{k: _cr_v[k] for k in _cr_v
+                               if k != "event"}})
+                        return "resolved"
+                    if _cm < 1.0 - 1e-12:
+                        _pre = float(risk)
+                        risk = risk * _cm
+                        append_event(self.journal, {
+                            "type": "company_portfolio_rung",
+                            "id": sig["id"], "asset": sig["asset"],
+                            "risk_before": _pre, "risk_after": risk,
+                            **{k: _cr_v[k] for k in _cr_v
+                               if k != "event"}})
+            except Exception as _cr_exc:
+                append_event(self.journal, {
+                    "type": "company_portfolio_rung_error",
+                    "error": str(_cr_exc)[:160]})
         # Formation guardrails G1/G2 (2026-11-22 $75 plan, Governor GO):
         # consulted AFTER the full sizing chain so no bump/boost can
         # re-inflate past the company bind. G1 clamps final risk to
@@ -2285,19 +2756,20 @@ class Harness:
                            "atr", "atr_abs", "atr_pct")
                           if sig.get(k) is not None} or None))
         _bc = sig.get("block_class") or "aria_exec"
-        # HL1 would-veto register — Propr crypto only (MFP uses venue z).
+        # HL1 would-veto + MFP venue-trend would-veto — BOTH LIVE on MFP
+        # (cascade plane + venue z). xyz: HL lookup fails open; crypto hits.
         _hl_wv = None
         _vt_wv = None
         _venue_place = str(getattr(self.config, "venue", "propr")
                            or "propr").lower()
-        if self.hl_plane is not None and _venue_place != "mfp":
+        if self.hl_plane is not None:
             _hl_wv = hlc.veto_check(
                 hlc.asset_lookup(self._hl_cascade_scores(), sig["asset"]),
                 sig["side"],
                 threshold=float(getattr(
                     self.config, "hl_cascade_veto_score", 0.75) or 0.75))
-        elif (bool(getattr(self.config, "venue_trend_z_enabled", True))
-              and _venue_place == "mfp"):
+        if (bool(getattr(self.config, "venue_trend_z_enabled", True))
+                and _venue_place == "mfp"):
             try:
                 _vt_wv = vtz.veto_check(
                     self._venue_trend_row(sig["asset"]),
@@ -2362,6 +2834,30 @@ class Harness:
                     "realized_usd": _prev_realized,
                 })
 
+    def _hl_plane_tick(self) -> None:
+        """Tick HL cascade OI/mark plane + refresh scores.
+
+        WHY (2026-12-01): MFP seats set hl_marks=None so hl_poll never
+        ran — cascade scores stayed empty and harvest fascia was dark
+        despite LIVE knobs. Plane tick is venue-agnostic; place veto
+        journals still use the score cache on every venue.
+        """
+        if self.hl_plane is None:
+            return
+        _now = time.time()
+        if _now - self._hl_plane_ts < float(getattr(
+                self.config, "hl_plane_poll_s", 30.0) or 30.0):
+            return
+        self._hl_plane_ts = _now
+        try:
+            self.hl_plane.tick(_now)  # never raises
+        except Exception as exc:
+            if _now - getattr(self, "_hl_plane_err_ts", 0.0) > 300:
+                self._hl_plane_err_ts = _now
+                append_event(self.journal, {
+                    "type": "hl_plane_error", "error": str(exc)})
+        self._hl_cascade_refresh()
+
     def hl_poll(self) -> None:
         """Refresh the HL reference plane. Fail-OPEN: errors keep the last
         marks (staleness gate abstains consumers) and journal throttled —
@@ -2377,28 +2873,18 @@ class Harness:
                 self._hl_err_ts = time.time()
                 append_event(self.journal, {
                     "type": "hl_marks_error", "error": str(exc)})
-        # HL1 cascade plane tick on its own cadence + score refresh.
-        if self.hl_plane is not None:
-            _now = time.time()
-            if _now - self._hl_plane_ts >= float(getattr(
-                    self.config, "hl_plane_poll_s", 30.0) or 30.0):
-                self._hl_plane_ts = _now
-                try:
-                    self.hl_plane.tick(_now)  # never raises
-                except Exception as exc:
-                    if _now - getattr(self, "_hl_plane_err_ts", 0.0) > 300:
-                        self._hl_plane_err_ts = _now
-                        append_event(self.journal, {
-                            "type": "hl_plane_error", "error": str(exc)})
-                self._hl_cascade_refresh()
+        self._hl_plane_tick()
 
     def _hl_cascade_refresh(self) -> None:
         """Recompute cascade scores from the plane's mark/OI histories.
 
         Pure read of in-memory deques; fail-OPEN keeps the last cache.
-        MFP seats skip — OI cascade stays Propr-crypto only."""
-        if str(getattr(self.config, "venue", "propr") or "propr").lower() == "mfp":
-            self._hl_scores = {}
+        Place veto/abort + harvest_fascia all read this cache on every
+        venue (2026-12-01 cascade-live-on-MFP). xyz: lookups miss →
+        fail-OPEN; crypto on mfp_crypto gets the same sense as Propr.
+        (CEO P0 2026-12-01 — zeroing the cache made the LIVE knob a
+        dead wire on the executing army)."""
+        if self.hl_plane is None:
             return
         try:
             cfg = self.config
@@ -2771,6 +3257,16 @@ class Harness:
                         and self._due("hl_marks", self.config.hl_marks_poll_s)):
                     phase = "hl_marks"
                     self.hl_poll()
+                elif (self.hl_plane is not None
+                        and self.hl_marks is None
+                        and self._due("hl_plane",
+                                      float(getattr(self.config,
+                                                    "hl_plane_poll_s", 30.0)
+                                            or 30.0))):
+                    # MFP: no HL marks plane, but cascade OI must still tick
+                    # so harvest_fascia + crypto veto see live scores.
+                    phase = "hl_plane"
+                    self._hl_plane_tick()
                 if self._due("heartbeat", self.config.heartbeat_s):
                     phase = "heartbeat"
                     self.heartbeat()

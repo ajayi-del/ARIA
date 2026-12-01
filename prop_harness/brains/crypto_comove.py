@@ -9,11 +9,17 @@ This gate refuses NEW crypto entries whose side opposes the live book's
 dominant direction (net signed risk, majority-side tiebreak). Fail-closed
 on a conflicted (net≈0 + tied) book. Tradfi / xyz: never binds. Kill
 switch PROP_CRYPTO_COMOVE_GATE=0 → legacy bit-for-bit.
+
+S2 2026-12-01: metals (PAXG, GOLD, …) are NOT crypto — family_of /
+bare metal set wins over the naive non-xyz: rule so a crypto selloff
+cannot refuse the §12.2 risk-off gold hedge via crypto_comove_opposite.
 """
 
 from __future__ import annotations
 
 from typing import Any
+
+from prop_harness.families import family_of
 
 CRYPTO_COMOVE_OPPOSITE = "crypto_comove_opposite"
 CRYPTO_COMOVE_CONFLICTED = "crypto_comove_conflicted"
@@ -26,13 +32,49 @@ DEFAULT_FLIP_GIVEBACK = 0.60
 
 _BUY = frozenset({"buy", "long"})
 _SELL = frozenset({"sell", "short"})
+_METAL_BARE = frozenset({
+    "GOLD", "SILVER", "PAXG", "PLATINUM", "PALLADIUM", "ALUMINIUM", "COPPER",
+})
+
+
+def _bare(asset: str) -> str:
+    a = str(asset or "").strip()
+    up = a.upper()
+    if up.startswith("XYZ:"):
+        up = up[4:]
+    for suf in ("-USDT", "-USD", "USDT", "USD"):
+        if up.endswith(suf) and up != suf:
+            up = up[: -len(suf)]
+            break
+    return up
+
+
+def is_metal_asset(asset: str | None) -> bool:
+    if not asset:
+        return False
+    a = str(asset).strip()
+    fam = str(family_of(a) or "")
+    if fam == "metal" or fam.startswith("metal"):
+        return True
+    bare = _bare(a)
+    if bare in _METAL_BARE:
+        return True
+    if fam.startswith("solo:"):
+        fam2 = str(family_of(f"xyz:{bare}") or "")
+        if fam2 == "metal" or fam2.startswith("metal"):
+            return True
+    return False
 
 
 def is_crypto_asset(asset: str | None) -> bool:
-    """Non-xyz assets are treated as crypto for this gate."""
+    """Non-xyz assets are crypto UNLESS they are metals (PAXG class)."""
     if not asset:
         return False
-    return not str(asset).startswith("xyz:")
+    if str(asset).startswith("xyz:"):
+        return False
+    if is_metal_asset(asset):
+        return False
+    return True
 
 
 def _side_sign(side: str | None) -> int:

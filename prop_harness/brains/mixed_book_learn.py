@@ -56,7 +56,11 @@ from prop_harness.brains.mixed_book_arbiter import (
 )
 
 K_SHRINKAGE = 20.0
-DEFAULT_MIN_N = 8
+# 2026-12-01: raise bar — need harvest AND hold evidence before learning
+# mutates thresholds (was n≥8 only → underpowered HOLD grades polluted Δ).
+DEFAULT_MIN_N = 20
+DEFAULT_MIN_HARVEST_N = 5
+DEFAULT_MIN_HOLD_N = 5
 DEFAULT_WINDOW_S = 14 * 86400.0
 
 # Hard rails — learning may not leave the Kantian envelope.
@@ -156,11 +160,20 @@ def grade_episode(
             score = -min(wp, 0.0) if wp < 0 else -0.25 * wp
             label = "tighten_stopped_bleed" if wp < 0 else "tighten_soft"
     elif verdict == HOLD:
-        if wc is not None:
-            score = -abs(wc)
-            label = "hold_whipsaw" if wc > 0 else "hold_quiet"
-            if schelling and wc > 0:
+        # Wins on HOLD are not whipsaws (2026-12-01): a +realized settle
+        # of the strong (or book) must never vote hold_whipsaw — that
+        # poisoned Δ learning toward over-harvest.
+        if sp is not None and sp > 0 and (wc is None or float(wc) <= 0):
+            score = float(sp)
+            label = "hold_win"
+        elif wc is not None and float(wc) > 0:
+            score = -abs(float(wc))
+            label = "hold_whipsaw"
+            if schelling:
                 score *= 1.5  # held a clear Schelling mismatch into whipsaw
+        elif wc is not None:
+            score = 0.0
+            label = "hold_quiet"
         elif sp is not None and wp is not None:
             # Large dominance after HOLD = missed harvest.
             gap = abs(sp - wp)
@@ -289,22 +302,41 @@ def resolve_params(
         *,
         priors: dict[str, float] | None = None,
         min_n: int = DEFAULT_MIN_N,
+        min_harvest_n: int = DEFAULT_MIN_HARVEST_N,
+        min_hold_n: int = DEFAULT_MIN_HOLD_N,
         k: float = K_SHRINKAGE,
         enabled: bool = True,
 ) -> dict[str, Any]:
     """Merge artifact → clamped params. Kill/dark/low-n → priors.
 
-    Returns dict with kappa_min/delta_min/d_floor/age_min_s/weights +
-    meta {learned, n, source}.
+    Requires n ≥ min_n AND enough harvest/hold grades so one mode cannot
+    drag thresholds alone. Returns kappa_min/delta_min/d_floor/age_min_s/
+    weights + meta {learned, n, source}.
     """
     base = dict(priors or PRIORS)
-    meta = {"learned": False, "n": 0, "source": "prior"}
+    meta = {"learned": False, "n": 0, "source": "prior",
+            "n_harvest": 0, "n_hold": 0}
     if not enabled or not isinstance(artifact, dict):
         return {**{kk: _clamp(kk, float(base[kk])) for kk in PRIORS}, **{"_meta": meta}}
 
     n = int(_f(artifact.get("n")) or 0)
+    n_harvest = int(_f(artifact.get("n_harvest")) or 0)
+    if n_harvest <= 0:
+        n_harvest = (int(_f(artifact.get("n_harvest_correct")) or 0)
+                     + int(_f(artifact.get("n_harvest_regret")) or 0))
+    n_hold = int(_f(artifact.get("n_hold")) or 0)
+    if n_hold <= 0:
+        n_hold = (int(_f(artifact.get("n_hold_whipsaw")) or 0)
+                  + int(_f(artifact.get("n_hold_win")) or 0)
+                  + int(_f(artifact.get("n_hold_quiet")) or 0)
+                  + int(_f(artifact.get("n_hold_missed_harvest")) or 0)
+                  + int(_f(artifact.get("n_hold_balanced")) or 0))
     meta["n"] = n
-    if n < int(min_n):
+    meta["n_harvest"] = n_harvest
+    meta["n_hold"] = n_hold
+    if (n < int(min_n)
+            or n_harvest < int(min_harvest_n)
+            or n_hold < int(min_hold_n)):
         return {**{kk: _clamp(kk, float(base[kk])) for kk in PRIORS}, **{"_meta": meta}}
 
     out: dict[str, Any] = {}
@@ -357,9 +389,19 @@ def build_artifact(
             1 for g in windowed if g.get("label") == "harvest_correct"),
         "n_harvest_regret": sum(
             1 for g in windowed if g.get("label") == "harvest_regret"),
+        "n_harvest": sum(
+            1 for g in windowed
+            if str(g.get("verdict") or "") == HARVEST_WEAK
+            or str(g.get("label") or "").startswith("harvest_")),
         "n_hold_whipsaw": sum(
             1 for g in windowed if g.get("label") in (
                 "hold_whipsaw", "hold_missed_harvest")),
+        "n_hold_win": sum(
+            1 for g in windowed if g.get("label") == "hold_win"),
+        "n_hold": sum(
+            1 for g in windowed
+            if str(g.get("verdict") or "") == HOLD
+            or str(g.get("label") or "").startswith("hold_")),
         **params,
         "hat": hat,
     }

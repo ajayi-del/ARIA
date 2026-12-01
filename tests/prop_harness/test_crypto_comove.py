@@ -77,6 +77,14 @@ def _seed(ex: ProprExecutor, legs: list[dict]) -> None:
 # ── pure verdict ─────────────────────────────────────────────────────
 
 class TestCryptoComoveVerdict:
+    def test_paxg_is_not_crypto(self):
+        """S2: PAXG is metal — must not feed crypto_comove or refuse hedges."""
+        assert ccm.is_crypto_asset("PAXG") is False
+        assert ccm.is_metal_asset("PAXG") is True
+        legs = [_leg("BTC", "sell", 20.0)]
+        assert ccm.crypto_comove_verdict(
+            True, "PAXG", "buy", legs, asset_class="crypto") is None
+
     def test_kill_switch_off_never_binds(self):
         legs = [_leg("BTC", "buy")]
         assert ccm.crypto_comove_verdict(

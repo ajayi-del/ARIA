@@ -154,6 +154,17 @@ class PropConfig:
     # Venue adapter: "propr" | "mfp". MFP enables firm-plane quirks
     # (uPnL 0→None coerce, trigger preflight). PROP_VENUE=mfp on seats.
     venue: str = "propr"
+    # MFP fee-plane knobs (2026-12-01 LIVE — CEO D2/D7). Defaults match
+    # getattr fallbacks already used in executor so kills bind honestly.
+    mfp_trigger_preflight: bool = True
+    mfp_trigger_min_gap_bps: float = 20.0
+    mfp_trigger_reject_cooloff_s: float = 600.0
+    mfp_resize_mark_guard: bool = True
+    mfp_flatten_at_birth: bool = True
+    mfp_close_leg_sweep: bool = True
+    mfp_flip_flatten_enabled: bool = True
+    mfp_tp_rungs: int = 3
+    mfp_resize_settle_s: float = 0.0
     # Eval crypto probe floor (ATS-39): same wound on turbo capital_block
     # surplus after #24 coh fix — $5 probes still die fee%. Mirror ATS-35
     # for non-xyz: under evaluation. PROP_EVAL_CRYPTO_MIN_RISK=0 → legacy.
@@ -185,6 +196,19 @@ class PropConfig:
     day_budget_latch_loss_r: float = -0.7
     day_budget_latch_t_fast_s: float = 300.0
     day_budget_latch_spent_threshold: float = 0.70
+    # R_GREEN_LOCK (2026-12-01): day peak ≥1.5×budget then giveback <0.60×peak
+    # → arm day_budget_latch (probe-only). PROP_R_GREEN_LOCK=0 → off.
+    r_green_lock_enabled: bool = True
+    r_green_lock_peak_mult: float = 1.5
+    r_green_lock_giveback: float = 0.60
+    # Company soft rung before G3 −$250. PROP_COMPANY_PORTFOLIO_RUNG=0 → off.
+    company_portfolio_rung_enabled: bool = True
+    company_g3_breaker_usd: float = -250.0
+    # Basket TP cluster giveback. PROP_HARVEST_BASKET_TP=0 → off.
+    harvest_basket_tp_enabled: bool = True
+    harvest_basket_giveback: float = 0.65
+    harvest_basket_min_peak_r: float = 1.0
+    harvest_basket_min_legs: int = 2
     # Prop MFE sharpen — BTC peak→floor ratio (not hard TP / not ROE%).
     # peak_usd≥30 → floor max(20, frac×peak); banked uses denser frac.
     # PROP_MFE_SHARPEN=0 → H1 trail/BE path only. Min $20 = not dust.
@@ -222,7 +246,11 @@ class PropConfig:
     # USD rungs ($30+) are unreachable on $7-risk NS tickets — 0 arms
     # Progressive mid-hill (2026-11-30): close 0.5→1.0R 50%-lock scatter.
     # Empty → legacy USD rungs bit-for-bit.
-    live_peak_lock_rungs_r: str = "0.5:0.5,0.65:0.60,0.85:0.70,1.0:0.80"
+    # Zone-1 Mid + Zone-2 right-tail (2026-12-01). Was denser 80%@1.0R.
+    live_peak_lock_rungs_r: str = (
+        "0.5:0.50,0.75:0.40,1.0:0.50,1.5:0.55,2.5:0.65,4.0:0.75")
+    live_peak_atr_k: float = 1.25
+    fee_be_mult: float = 2.2
     # ATS-251 waiver: R-path floor ≥ live uPnL after offense shrink used
     # to skip forever (giveback walked to 0). True → lock frac × live
     # uPnL instead of skipping. False → legacy skip (kill switch).
@@ -395,6 +423,20 @@ class PropConfig:
     # PROP_FORMATION_BREAKER=0 → legacy.
     formation_breaker_enabled: bool = True
     formation_breaker_threshold_usd: float = -250.0
+    # Founding §12.3 anti-lock (2026-12-01 LIVE): ≥min fresh sleeves net
+    # same side → refuse another same-side admit. PROP_ANTI_LOCK=0 kill.
+    # PROP_ANTI_LOCK_BLOCK=0 → census/warn journal only (legacy soft).
+    anti_lock_enabled: bool = True
+    anti_lock_block_enabled: bool = True
+    anti_lock_min_sleeves: int = 3
+    # Founding §12.1 index OR tech-individuals never both same side.
+    # Sleeve + company book_view. PROP_INDEX_BASKET_GATE=0 kill.
+    index_basket_enabled: bool = True
+    # Founding §12.2 harvest fascia LIVE on real signals: cascade stress
+    # refuses equity longs + metal shorts. Never invents entries.
+    # PROP_HARVEST_FASCIA=0 kill.
+    harvest_fascia_enabled: bool = True
+    harvest_fascia_floor: float = 0.75
     # Rung ladder (tighten-only): scrape day (realized ≤ −0.5×budget or
     # ≥2 loss latches) → 0.70×; CAUTIOUS band → 0.85× admitted risk.
     # R4/R5 are stamp-only (would_rung) — never raise risk without GO.
@@ -473,6 +515,10 @@ class PropConfig:
     early_tighten_age_bypass_mfe_r: float = 1.0   # 0 = kill bypass
     early_tighten_age_bypass_stages: str = "live_peak"  # "" = kill bypass
     reload_min_mfe_r: float = 0.5   # SF-1 proof bar; 0 = legacy proven check
+    # Right-tail unlock (2026-12-01): when live_peak_lock arms
+    # mfe_floor_armed at 0.50R, reload still allowed if BE-locked and
+    # mark has ≥ this many birth-R of cushion above the stop (or ≥1 ATR).
+    reload_floor_cushion_r: float = 0.35
 
     # Weak-Mid scratch (2026-11-20, Governor LIVE order): the dead zone
     # between time-stop giveup and Mid proof (0.25–0.5R at hour+ age).
@@ -905,6 +951,16 @@ class PropConfig:
                 "FORMATION_PARK_PROMOTE_COH", 3.5),
             venue=os.environ.get("PROP_VENUE", "propr").strip().lower()
             or "propr",
+            mfp_trigger_preflight=b("MFP_TRIGGER_PREFLIGHT", True),
+            mfp_trigger_min_gap_bps=f("MFP_TRIGGER_MIN_GAP_BPS", 20.0),
+            mfp_trigger_reject_cooloff_s=f(
+                "MFP_TRIGGER_REJECT_COOLOFF_S", 600.0),
+            mfp_resize_mark_guard=b("MFP_RESIZE_MARK_GUARD", True),
+            mfp_flatten_at_birth=b("MFP_FLATTEN_AT_BIRTH", True),
+            mfp_close_leg_sweep=b("MFP_CLOSE_LEG_SWEEP", True),
+            mfp_flip_flatten_enabled=b("MFP_FLIP_FLATTEN", True),
+            mfp_tp_rungs=i("MFP_TP_RUNGS", 3),
+            mfp_resize_settle_s=f("MFP_RESIZE_SETTLE_S", 0.0),
             eval_crypto_min_risk_enabled=b("EVAL_CRYPTO_MIN_RISK", True),
             eval_crypto_min_risk_usd=f("EVAL_CRYPTO_MIN_RISK_USD", 7.0),
             eval_crypto_cost_hard_cap=f("EVAL_CRYPTO_COST_HARD_CAP", 0.30),
@@ -927,6 +983,15 @@ class PropConfig:
             day_budget_latch_t_fast_s=f("DAY_BUDGET_LATCH_T_FAST_S", 300.0),
             day_budget_latch_spent_threshold=f(
                 "DAY_BUDGET_LATCH_SPENT", 0.70),
+            r_green_lock_enabled=b("R_GREEN_LOCK", True),
+            r_green_lock_peak_mult=f("R_GREEN_LOCK_PEAK_MULT", 1.5),
+            r_green_lock_giveback=f("R_GREEN_LOCK_GIVEBACK", 0.60),
+            company_portfolio_rung_enabled=b("COMPANY_PORTFOLIO_RUNG", True),
+            company_g3_breaker_usd=f("COMPANY_G3_BREAKER_USD", -250.0),
+            harvest_basket_tp_enabled=b("HARVEST_BASKET_TP", True),
+            harvest_basket_giveback=f("HARVEST_BASKET_GIVEBACK", 0.65),
+            harvest_basket_min_peak_r=f("HARVEST_BASKET_MIN_PEAK_R", 1.0),
+            harvest_basket_min_legs=i("HARVEST_BASKET_MIN_LEGS", 2),
             mfe_sharpen_enabled=b("MFE_SHARPEN", True),
             mfe_sharpen_peak_usd=f("MFE_SHARPEN_PEAK_USD", 30.0),
             mfe_sharpen_floor_frac=f("MFE_SHARPEN_FLOOR_FRAC", 0.5),
@@ -944,7 +1009,9 @@ class PropConfig:
                 "LIVE_PEAK_LOCK_MIN_FLOOR_USD", 20.0),
             live_peak_lock_rungs_r=os.environ.get(
                 "PROP_LIVE_PEAK_LOCK_RUNGS_R",
-                "0.5:0.5,0.65:0.60,0.85:0.70,1.0:0.80"),
+                "0.5:0.50,0.75:0.40,1.0:0.50,1.5:0.55,2.5:0.65,4.0:0.75"),
+            live_peak_atr_k=f("LIVE_PEAK_ATR_K", 1.25),
+            fee_be_mult=f("FEE_BE_MULT", 2.2),
             live_peak_lock_upnl_waiver=b("LIVE_PEAK_LOCK_UPNL_WAIVER", True),
             # MFP default-on: Mid/park tickets must lock; PROP_*=0 kills.
             live_peak_lock_residual_floor=(
@@ -1040,6 +1107,12 @@ class PropConfig:
             formation_breaker_enabled=b("FORMATION_BREAKER", True),
             formation_breaker_threshold_usd=f(
                 "FORMATION_BREAKER_THRESHOLD_USD", -250.0),
+            anti_lock_enabled=b("ANTI_LOCK", True),
+            anti_lock_block_enabled=b("ANTI_LOCK_BLOCK", True),
+            anti_lock_min_sleeves=i("ANTI_LOCK_MIN_SLEEVES", 3),
+            index_basket_enabled=b("INDEX_BASKET_GATE", True),
+            harvest_fascia_enabled=b("HARVEST_FASCIA", True),
+            harvest_fascia_floor=f("HARVEST_FASCIA_FLOOR", 0.75),
             rung_tighten_enabled=b("RUNG_TIGHTEN", True),
             veto_ttl_sweep_enabled=b("VETO_TTL_SWEEP", True),
             loss_veto_winddown_guard_enabled=b("LOSS_VETO_WINDDOWN_GUARD",
@@ -1083,6 +1156,7 @@ class PropConfig:
             early_tighten_age_bypass_stages=os.environ.get(
                 "PROP_EARLY_TIGHTEN_AGE_BYPASS_STAGES", "live_peak"),
             reload_min_mfe_r=f("RELOAD_MIN_MFE_R", 0.5),
+            reload_floor_cushion_r=f("RELOAD_FLOOR_CUSHION_R", 0.35),
 
             weak_mid_enabled=b("WEAK_MID", True),
             weak_mid_age_s=f("WEAK_MID_AGE_S", 3600.0),

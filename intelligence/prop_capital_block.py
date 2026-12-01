@@ -29,6 +29,12 @@ Kill switches (False / PROP_*=0 = pre-build bit-for-bit):
     ARIA units (prefer measured aria_coherence; else strength*10).
     OFF = legacy strength-as-coherence / xpr omit.
   PROP_OUTBOX_ENABLED / PROP_OUTBOX_MAP_HYGIENE still bind on new emits
+  PROP_OUTBOX_GATE_SURPLUS (default ON) — gate-refused surplus: ARIA edge
+    gates (htf_counter_trend / meta_reflex) refuse a thesis the prop seats
+    may still judge with their own stack. Requires PROP_CAPITAL_SURPLUS.
+    Rows carry capital_reason="gate:<gate>" + src="gate_surplus".
+    PROP_OUTBOX_GATE_SURPLUS_MIN_COH (default 3.0) — coherence floor.
+    PROP_OUTBOX_GATE_SURPLUS_RATE_S (default 300; 0 = no rate limit).
 
 Fail-open: emit errors never raise into the ARIA trade path.
 """
@@ -42,6 +48,9 @@ from typing import Any, Optional
 
 # Per-symbol last successful Arcus notional_floor emit (monotonic seconds).
 _ARCUS_EMIT_TS: dict[str, float] = {}
+
+# Per-(symbol, side, gate) last successful gate-surplus emit (monotonic).
+_GATE_SURPLUS_TS: dict[tuple, float] = {}
 
 BLOCK_EXEC = "aria_exec"
 BLOCK_CAPITAL = "aria_capital_block"
@@ -216,6 +225,147 @@ def _arcus_rate_allows(symbol: str, rate_s: float) -> bool:
 
 def _arcus_rate_stamp(symbol: str) -> None:
     _ARCUS_EMIT_TS[str(symbol)] = time.monotonic()
+
+
+# ── Gate-refused surplus (2026-11-24, MU/ORCL/TSM/MRVL census) ─────────────
+# The outbox only spoke at capital standdowns + executions, so theses ARIA's
+# own edge gates refused (htf_counter_trend, meta_reflex) never reached the
+# prop seats — the census's four dark names died exactly there. These gates
+# encode ARIA-BOOK doctrine (38% counter-trend WR on ARIA's exits, churn
+# hygiene), not capital/structure refusals; a funded seat running its own
+# admission stack may still judge the thesis. Rows emit as
+# block_class=aria_capital_block with capital_reason="gate:<gate>" so
+# surplus-disabled seats park them (capital_block_standby) bit-for-bit.
+# Coherence floor + per-(symbol, side, gate) rate limit keep the outbox
+# honest; stale-data/throttle refusals deliberately never emit (a signal
+# ARIA could not even evaluate carries no evidence).
+GATE_SURPLUS_GATES = frozenset({"htf_counter_trend", "meta_reflex"})
+
+
+def gate_surplus_enabled(config: Any = None) -> bool:
+    """Gate-refused surplus rows. Default ON; parents master + capital."""
+    if not outbox_master_enabled():
+        return False
+    if not capital_surplus_enabled(config):
+        return False
+    env = _env_bool("PROP_OUTBOX_GATE_SURPLUS")
+    if env is not None:
+        return env
+    if config is not None:
+        return bool(getattr(config, "prop_outbox_gate_surplus_enabled", True))
+    return True
+
+
+def gate_surplus_min_coherence(config: Any = None) -> float:
+    """Coherence floor for gate-surplus emits. Default 3.0 (census floor)."""
+    raw = os.environ.get("PROP_OUTBOX_GATE_SURPLUS_MIN_COH", "").strip()
+    if raw:
+        try:
+            return float(raw)
+        except ValueError:
+            pass
+    if config is not None:
+        try:
+            return float(getattr(
+                config, "prop_outbox_gate_surplus_min_coherence", 3.0) or 0.0)
+        except (TypeError, ValueError):
+            return 3.0
+    return 3.0
+
+
+def gate_surplus_rate_s(config: Any = None) -> float:
+    """Per-(symbol, side, gate) min emit interval. Default 300; 0 = none."""
+    raw = os.environ.get("PROP_OUTBOX_GATE_SURPLUS_RATE_S", "").strip()
+    if raw:
+        try:
+            return float(raw)
+        except ValueError:
+            pass
+    if config is not None:
+        try:
+            return float(getattr(
+                config, "prop_outbox_gate_surplus_rate_s", 300.0) or 0.0)
+        except (TypeError, ValueError):
+            return 300.0
+    return 300.0
+
+
+def _gate_surplus_rate_allows(key: tuple, rate_s: float) -> bool:
+    if rate_s <= 0:
+        return True
+    now = time.monotonic()
+    return (now - _GATE_SURPLUS_TS.get(key, 0.0)) >= rate_s
+
+
+def _gate_surplus_rate_stamp(key: tuple) -> None:
+    _GATE_SURPLUS_TS[key] = time.monotonic()
+
+
+def emit_gate_surplus(
+    *,
+    symbol: str,
+    side: str,
+    gate: str,
+    candidate: Any = None,
+    mark: Any = None,
+    coherence: Any = None,
+    atr_pct: Optional[float] = None,
+    config: Any = None,
+    outbox_path: Optional[str] = None,
+    ts_ms: Optional[int] = None,
+) -> Optional[dict]:
+    """Emit a capital_block row for a gate-refused but prop-mapped thesis.
+
+    Real candidate geometry when the refusal happened post-candidate;
+    synthetic mark∓2% (ATR widen-only) pre-candidate — the balance_floor
+    idiom. Fail-closed: no coherence evidence / unmapped symbol / bad
+    geometry → None. Fail-open: never raises into the trade path."""
+    if not gate_surplus_enabled(config):
+        return None
+    gate_l = str(gate or "").strip()
+    if gate_l not in GATE_SURPLUS_GATES:
+        return None
+    if not map_hygiene_allows(symbol):
+        return None
+    try:
+        coh = float(coherence)
+    except (TypeError, ValueError):
+        return None
+    if coh != coh or coh < gate_surplus_min_coherence(config):
+        return None  # no quality evidence → no emit
+    key = (str(symbol), str(side or "").lower(), gate_l)
+    if not _gate_surplus_rate_allows(key, gate_surplus_rate_s(config)):
+        return None
+    entry: Optional[float] = None
+    stop: Optional[float] = None
+    tp1: Optional[float] = None
+    if candidate is not None:
+        geo = geometry_from_candidate(candidate)
+        if geo is not None:
+            entry, stop, tp1 = geo
+    if entry is None:
+        syn = synthetic_surplus_geometry(side, mark, atr_pct=atr_pct)
+        if syn is None:
+            return None
+        entry, stop = syn
+        tp1 = None
+    rec = emit_capital_block(
+        symbol=str(symbol),
+        side=str(side),
+        entry_ref=entry,
+        stop_price=stop,
+        tp1_price=tp1,
+        coherence=coh,
+        capital_reason=f"gate:{gate_l}",
+        aria_venue=None,
+        src="gate_surplus",
+        config=config,
+        outbox_path=outbox_path,
+        ts_ms=ts_ms,
+    )
+    if rec is not None:
+        _gate_surplus_rate_stamp(key)
+    return rec
 
 
 def surplus_coherence_units_enabled(config: Any = None) -> bool:

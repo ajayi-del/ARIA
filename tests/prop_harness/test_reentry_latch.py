@@ -76,3 +76,18 @@ class TestVerdict:
     def test_empty_rows_allow(self):
         assert rl.reentry_verdict(True, [], "BTC", "buy", 1100.0)[0] is None
         assert rl.reentry_verdict(True, None, "BTC", "buy", 1100.0)[0] is None
+
+    def test_tp_win_does_not_latch(self):
+        """S1: +R closes must not block 30m continuation re-entry."""
+        row = _row(asset="xyz:NVDA", side="buy", closed_ts=1040.0)
+        row["realized_pnl_final"] = 25.0
+        assert rl.reentry_verdict(
+            True, [row], "xyz:NVDA", "buy", 1100.0, ttl_s=1800.0)[0] is None
+
+    def test_loss_close_blocks(self):
+        row = _row(asset="xyz:AMD", side="buy", closed_ts=1040.0)
+        row["realized_pnl_final"] = -10.0
+        reason, detail = rl.reentry_verdict(
+            True, [row], "xyz:AMD", "buy", 1100.0, ttl_s=1800.0)
+        assert reason == rl.REENTRY_BLOCK
+        assert detail["realized_pnl_final"] == -10.0

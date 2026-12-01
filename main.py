@@ -10771,6 +10771,35 @@ async def main():
             if not _meta_exempt:
                 logger.info("meta_reflex_entry_blocked", symbol=event.symbol,
                             note="distracted mode — dust purge before new entries")
+                # §7 gate surplus (2026-11-24): distracted-mode is ARIA book
+                # hygiene, not a thesis verdict — pre-candidate, so synthetic
+                # mark∓2% geometry (balance_floor idiom). Kill:
+                # PROP_OUTBOX_GATE_SURPLUS=0.
+                try:
+                    from intelligence.prop_capital_block import (
+                        emit_gate_surplus as _pcb_gs)
+                    _gs_mark = 0.0
+                    _gs_mps = mark_price_stores.get(event.symbol)
+                    if _gs_mps is not None:
+                        try:
+                            _gs_mark = float(
+                                getattr(_gs_mps, "mark_price", 0.0) or 0.0)
+                        except (TypeError, ValueError):
+                            _gs_mark = 0.0
+                    if _gs_mark <= 0:
+                        try:
+                            _gs_mark = float(
+                                getattr(state, "mark_price", 0.0) or 0.0)
+                        except (TypeError, ValueError):
+                            _gs_mark = 0.0
+                    _pcb_gs(symbol=event.symbol,
+                            side=str(getattr(
+                                state, "trade_direction", "") or ""),
+                            gate="meta_reflex", mark=_gs_mark,
+                            coherence=getattr(state, "coherence_score", None),
+                            config=config)
+                except Exception:
+                    pass
                 return
             logger.info("meta_reflex_aftermath_exempt", symbol=event.symbol,
                         note="liquidation-confirmed probe — not discretionary churn")
@@ -13948,6 +13977,18 @@ async def main():
                         reason="htf_counter_trend",
                         symbol=symbol, htf=htf, direction=direction,
                         evidence="htf_aligned_38pct_wr_counter_21pct_need_8.0_coherence")
+            # §7 gate surplus (2026-11-24, MU/ORCL/TSM/MRVL census): an
+            # ARIA-book counter-trend refusal is not a capital/structure
+            # refuse — the prop seats run their own stack on the thesis.
+            # Real candidate geometry. Kill: PROP_OUTBOX_GATE_SURPLUS=0.
+            try:
+                from intelligence.prop_capital_block import (
+                    emit_gate_surplus as _pcb_gs)
+                _pcb_gs(symbol=symbol, side=direction,
+                        gate="htf_counter_trend", candidate=candidate,
+                        coherence=coherence, config=config)
+            except Exception:
+                pass
             return False
 
         # Cascade aftermath is a Nietzschean force signal — confirmed exhaustion cascade.
@@ -15488,8 +15529,24 @@ async def main():
                     if _emit_ok:
                         from intelligence.prop_capital_block import tag_exec_block_class
                         _prop_dir = state.trade_direction or candidate.side
+                        _prop_ts_ms = int(time.time() * 1000)
+                        _arb = getattr(
+                            interpreter, "_last_arbiter_results", {}).get(
+                            symbol)
+                        _prop_atr = getattr(candidate, "atr", None)
+                        if _prop_atr is None or not _prop_atr:
+                            _prop_atr = getattr(state, "atr", None)
+                        try:
+                            _prop_atr_f = (float(_prop_atr)
+                                           if _prop_atr not in (None, 0, 0.0)
+                                           else None)
+                        except (TypeError, ValueError):
+                            _prop_atr_f = None
                         _prop_rec = {
-                            "id": f"{symbol}_{_prop_dir}_{int(time.time() * 1000)}",
+                            "id": f"{symbol}_{_prop_dir}_{_prop_ts_ms}",
+                            "signal_id": f"{symbol}:{_prop_ts_ms}",
+                            "signal_ts": _prop_ts_ms,
+                            "epoch": _prop_ts_ms // 1000,
                             "symbol": symbol,
                             "side": _prop_dir,
                             "entry_ref": round(float(_prop_entry), 8),
@@ -15497,8 +15554,26 @@ async def main():
                             "tp1_price": (round(float(candidate.tp1_price), 8)
                                           if getattr(candidate, "tp1_price", None) else None),
                             "coherence": round(float(_effective_coherence), 2),
-                            "ts_ms": int(time.time() * 1000),
+                            "ts_ms": _prop_ts_ms,
                             "src": "execution_decision",
+                            # SignalArbiter plane (2026-12-01): harness
+                            # exit posture / ATR birth floor consume these.
+                            "atr": (_prop_atr_f if _prop_atr_f and _prop_atr_f > 0
+                                    else None),
+                            "dominant_tier": (
+                                getattr(candidate, "dominant_tier", None)
+                                or (getattr(_arb, "dominant_tier", None)
+                                    if _arb is not None else None)),
+                            "arbiter_rule": (
+                                getattr(_arb, "resolution_rule", None)
+                                if _arb is not None else None),
+                            "suppressed_n": (
+                                len(getattr(_arb, "suppressed_tiers", None)
+                                    or [])
+                                if _arb is not None else None),
+                            "regime": (
+                                getattr(candidate, "regime_at_entry", None)
+                                or getattr(state, "regime", None)),
                         }
                         _prop_rec = tag_exec_block_class(_prop_rec, config)
                         _prop_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
