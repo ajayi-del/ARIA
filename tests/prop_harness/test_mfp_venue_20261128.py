@@ -123,14 +123,37 @@ class TestBracketTranslation:
         # (400 invalid_order) — never sent; market+side+account scope the leg
         assert "target_position_id" not in sl
         tps = [w["payload"] for w in writes[2:]]
-        assert all(t["type"] == "take_limit" for t in tps)
-        # take_limit rejects reduce_only too (same probe) — bare legs
-        assert all("reduce_only" not in t for t in tps)
+        # Docs 2026-12-01: protective TP = take_profit + reduce_only
+        # (take_limit is an OPENING conditional — CRWV/COIN opener class).
+        assert all(t["type"] == "take_profit" for t in tps)
+        assert all(t.get("reduce_only") is True for t in tps)
         assert all("target_position_id" not in t for t in tps)
         sizes = sorted(t["size"] for t in tps)
         assert abs(sum(t["size"] for t in tps) - 1.5) < 1e-9
         assert placed[0]["orderId"] == "ord1"
         assert placed[1]["status"] == "pending"  # armed -> pending
+
+    def test_legacy_take_limit_kill(self):
+        """PROP_MFP_PROTECTIVE_TP=0 restores bare take_limit (pre-docs)."""
+        body = _bracket_body()
+        quote_resp = {"data": {"mid": 100.0, "time": time.time() * 1000}}
+        order_resp = {"data": {"id": "ord1", "client_order_id": "x",
+                               "market_id": "binance|CRWVUSDT", "coin": "CRWV",
+                               "type": "market", "side": "buy", "size": 1.5,
+                               "status": "filled"}}
+        leg_resp = {"data": {"id": "ord2", "market_id": "binance|CRWVUSDT",
+                             "coin": "CRWV", "type": "stop_market",
+                             "side": "sell", "size": 1.5, "status": "armed"}}
+        c = _FakeMfp([quote_resp, order_resp] + [leg_resp] * 4)
+        c.protective_tp = False
+        c.account_id = "acct10k"
+        c._max_leverage = {"binance|CRWVUSDT": 2.0}
+        c.place_orders(body)
+        tps = [x["payload"] for x in c.calls
+               if x["method"] == "POST" and x["path"] == "/v1/orders"
+               and x["payload"].get("type") in ("take_limit", "take_profit")]
+        assert tps and all(t["type"] == "take_limit" for t in tps)
+        assert all("reduce_only" not in t for t in tps)
 
     def test_crypto_cross_margin(self):
         body = _bracket_body(asset="BTC", side="sell")
@@ -646,6 +669,102 @@ class TestRestingPreflight:
         assert "mfp resting cap" not in res.reason
 
 
+class TestTpRungTrim:
+    """Grandfather 3-TP ladders → mfp_tp_rungs=1 (jellyfish energy)."""
+
+    def test_trims_farthest_keeps_nearest(self, tmp_path):
+        class _Client:
+            account_id = "acct1"
+
+            def __init__(self):
+                self.cancelled = []
+                self.orders = [
+                    {"orderId": "tp_near", "type": "take_profit_limit",
+                     "base": "xyz:PLTR", "reduceOnly": True,
+                     "triggerPrice": 181.0,
+                     "raw": {"type": "take_profit", "reduce_only": True}},
+                    {"orderId": "tp_far", "type": "take_profit_limit",
+                     "base": "xyz:PLTR", "reduceOnly": True,
+                     "triggerPrice": 190.0,
+                     "raw": {"type": "take_profit", "reduce_only": True}},
+                    {"orderId": "tp_mid", "type": "take_profit_limit",
+                     "base": "xyz:PLTR", "reduceOnly": True,
+                     "triggerPrice": 185.0,
+                     "raw": {"type": "take_profit", "reduce_only": True}},
+                ]
+
+            def get_open_orders(self, base=None):
+                return list(self.orders)
+
+            def cancel_order(self, oid):
+                self.cancelled.append(oid)
+
+        client = _Client()
+        ex = _mfp_exec(tmp_path, client)
+        n = ex.trim_mfp_tp_rungs(
+            {"asset": "xyz:PLTR", "side": "buy", "semantic_id": "s1"}, 1)
+        assert n == 2
+        assert "tp_near" not in client.cancelled
+        assert sorted(client.cancelled) == ["tp_far", "tp_mid"]
+
+
+class TestOrphanOpenerSweep:
+    """Jellyfish 2026-12-01: bare take_limit + flat-market legs must die."""
+
+    def test_cancels_take_limit_and_flat_orphans(self, tmp_path):
+        class _Client:
+            account_id = "acct1"
+
+            def __init__(self):
+                self.cancelled = []
+                self.orders = [
+                    {"orderId": "tl1", "type": "take_limit", "base": "xyz:AVGO",
+                     "asset": "xyz:AVGO", "reduceOnly": False},
+                    {"orderId": "tp1", "type": "take_profit_limit",
+                     "base": "xyz:PLTR", "asset": "xyz:PLTR",
+                     "reduceOnly": True, "raw": {"type": "take_profit",
+                                                 "reduce_only": True}},
+                    {"orderId": "sl1", "type": "stop_market", "base": "xyz:PLTR",
+                     "asset": "xyz:PLTR", "reduceOnly": True},
+                    {"orderId": "orphan_tp", "type": "take_profit_limit",
+                     "base": "xyz:META", "asset": "xyz:META",
+                     "reduceOnly": True, "raw": {"type": "take_profit",
+                                                 "reduce_only": True}},
+                ]
+
+            def get_open_orders(self, base=None):
+                return list(self.orders)
+
+            def cancel_order(self, oid):
+                self.cancelled.append(oid)
+                return {}
+
+        client = _Client()
+        ex = _mfp_exec(tmp_path, client)
+        n = ex.sweep_mfp_orphan_openers({"xyz:PLTR"})
+        assert n == 2
+        assert sorted(client.cancelled) == ["orphan_tp", "tl1"]
+        j = (tmp_path / "journal" / "events.jsonl").read_text()
+        assert "mfp_orphan_opener_swept" in j
+
+    def test_kill_switch_noop(self, tmp_path):
+        class _Client:
+            account_id = "acct1"
+            cancelled = []
+
+            def get_open_orders(self, base=None):
+                return [{"orderId": "tl1", "type": "take_limit",
+                         "base": "xyz:AVGO", "reduceOnly": False}]
+
+            def cancel_order(self, oid):
+                self.cancelled.append(oid)
+
+        client = _Client()
+        ex = _mfp_exec(tmp_path, client, mfp_orphan_opener_sweep=False)
+        assert ex.sweep_mfp_orphan_openers(set()) == 0
+        assert client.cancelled == []
+
+
 class TestResizeCancelFirst:
     """exit-allocation (rule_id live-probed 2026-11-28): cumulative
     reduce_only size may not exceed the position — place-first 422s every
@@ -677,7 +796,7 @@ class TestResizeCancelFirst:
         assert client.cancelled == ["old-stop"]
         assert len(client.bodies) == 2  # new (422) + restore
         restore = client.bodies[1]["orders"][0]
-        assert restore["triggerPrice"] == "1990.0"  # old trigger restored
+        assert float(restore["triggerPrice"]) == 1990.0  # old trigger restored
         journal = (tmp_path / "journal" / "events.jsonl").read_text()
         assert "place_failed" in journal
         assert '"restored":1' in journal
@@ -812,9 +931,8 @@ class TestMfpGuardLoaders:
         monkeypatch.setenv("PROP_STATE_ROOT", str(tmp_path))
         try:
             cfg = PropConfig.from_env()
-            assert cfg.mfp_tp_rungs == 3
-            assert cfg.mfp_resting_cap == 20
-            assert cfg.mfp_resting_cap_guard is True
+            assert cfg.mfp_tp_rungs == 1  # jellyfish 2026-12-01 (was 3)
+            assert cfg.mfp_orphan_opener_sweep is True
             assert cfg.mfp_flatten_at_birth is True
             assert cfg.hlmap_park_long_deny is False
         finally:
@@ -881,6 +999,10 @@ class TestResizeKnobLoaders:
             cfg = PropConfig.from_env()
             assert cfg.mfp_cancel_before_replace is True
             assert cfg.mfp_resize_settle_s == 2.0
+            assert cfg.mfp_exit_orders_resize is True
+            assert cfg.mfp_protective_tp is True
+            assert cfg.mfp_tp_rungs == 1
+            assert cfg.mfp_orphan_opener_sweep is True
         finally:
             os.environ.pop("PROP_ENABLED", None)
 

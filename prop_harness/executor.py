@@ -137,7 +137,8 @@ class ProprExecutor:
         Fail-OPEN on missing opened_ts/mfe. Journal throttled per bracket.
         """
         bypass_stages_raw = str(getattr(
-            self.config, "early_tighten_age_bypass_stages", "live_peak")
+            self.config, "early_tighten_age_bypass_stages",
+            "live_peak,breakeven,breakeven_mark")
             or "")
         bypass_stages = tuple(
             s.strip() for s in bypass_stages_raw.split(",") if s.strip())
@@ -153,7 +154,7 @@ class ProprExecutor:
                 self.config, "early_tighten_harvest_min_mfe_r", 1.0)
                 or 1.0),
             age_bypass_mfe_r=float(getattr(
-                self.config, "early_tighten_age_bypass_mfe_r", 1.0)
+                self.config, "early_tighten_age_bypass_mfe_r", 0.75)
                 or 0.0),
             age_bypass_stages=bypass_stages,
             stage=stage,
@@ -1458,6 +1459,10 @@ class ProprExecutor:
         # (False) leaves registry unsaved → next reconcile recomputed the
         # same release and inflated budget.remaining / realized (false
         # trend_day ceiling). Venue work first; bookkeeping after.
+        # Free oversize TP allocation BEFORE stop resize (exit-allocation
+        # groups TP separately from SL, but oversized TPs still bind the
+        # position and starve a cancel-first re-place on some tapes).
+        self._resync_take_limits(bracket, venue_qty)
         ok = self.resize_protection(bracket, venue_qty,
                                     str(position.get("positionId") or ""))
         if ok is None:
@@ -3351,6 +3356,69 @@ class ProprExecutor:
         "take_profit_limit", "take_profit", "take_limit",
     })
 
+    def sweep_mfp_orphan_openers(
+            self, open_assets: set[str] | None = None) -> int:
+        """Cancel bare take_limit openers + legs on flat markets (jellyfish).
+
+        Live 2026-12-01 mfp_free: 6 pos / 19 working — 13 were take_limit
+        reduce_only=false (AVGO/META with ZERO position). These count
+        against max-resting-orders and can OPEN new exposure on fill.
+        Returns cancel count. Kill PROP_MFP_ORPHAN_OPENER_SWEEP=0.
+        """
+        if str(getattr(self.config, "venue", "propr") or "").lower() != "mfp":
+            return 0
+        if not bool(getattr(self.config, "mfp_orphan_opener_sweep", True)):
+            return 0
+        try:
+            open_orders = self.client.get_open_orders()
+        except Exception as exc:
+            append_event(self.journal, {
+                "type": "mfp_orphan_opener_sweep_error",
+                "error": str(exc)[:160]})
+            return 0
+        if open_assets is None:
+            open_assets = set()
+        cancelled: list[dict] = []
+        for o in open_orders:
+            typ = str(o.get("type") or "")
+            raw_typ = str((o.get("raw") or {}).get("type") or typ)
+            asset = str(o.get("base") or o.get("asset") or "")
+            oid = o.get("orderId") or o.get("id")
+            if not oid:
+                continue
+            # Bare take_limit = opening conditional (venue rejects RO).
+            # Client _norm_order remaps take_limit→take_profit_limit, so
+            # also treat take_* with reduceOnly=False as openers.
+            ro = o.get("reduceOnly")
+            if ro is None:
+                ro = (o.get("raw") or {}).get("reduce_only")
+            is_opener = (
+                raw_typ == "take_limit"
+                or (typ in self._TAKE_LEG_TYPES and ro is False)
+            )
+            orphan_market = bool(asset) and asset not in open_assets
+            if not (is_opener or orphan_market):
+                continue
+            try:
+                self.client.cancel_order(str(oid))
+                cancelled.append({
+                    "order_id": str(oid), "type": raw_typ or typ,
+                    "asset": asset,
+                    "reason": ("take_limit_opener" if is_opener
+                               else "flat_market_orphan")})
+            except Exception as exc:
+                append_event(self.journal, {
+                    "type": "mfp_orphan_opener_cancel_error",
+                    "order_id": str(oid), "asset": asset,
+                    "error": str(exc)[:160]})
+        if cancelled:
+            append_event(self.journal, {
+                "type": "mfp_orphan_opener_swept",
+                "n": len(cancelled),
+                "cancelled": cancelled[:40],
+            })
+        return len(cancelled)
+
     @staticmethod
     def _take_leg_trigger_px(order: dict) -> float:
         for key in ("triggerPrice", "price"):
@@ -3362,6 +3430,68 @@ class ProprExecutor:
             except (TypeError, ValueError):
                 continue
         return 0.0
+
+    def trim_mfp_tp_rungs(self, bracket: dict, max_rungs: int) -> int:
+        """Cancel farthest protective TPs until count ≤ max_rungs (jellyfish).
+
+        Grandfather 2–3 rung ladders → 1 under mfp_tp_rungs=1. Keeps the
+        nearest TP (closest to entry / least ambitious). Returns cancels.
+        """
+        if max_rungs <= 0:
+            return 0
+        if str(getattr(self.config, "venue", "propr") or "").lower() != "mfp":
+            return 0
+        asset = bracket.get("asset")
+        side = str(bracket.get("side") or "")
+        sid = bracket.get("semantic_id", "")
+        try:
+            open_orders = self.client.get_open_orders(base=asset)
+        except Exception as exc:
+            append_event(self.journal, {
+                "type": "mfp_tp_rung_trim_scan_error",
+                "semantic_id": sid, "asset": asset, "error": str(exc)[:160]})
+            return 0
+        take_legs = [
+            o for o in open_orders
+            if str(o.get("type") or "") in self._TAKE_LEG_TYPES
+            and (o.get("reduceOnly") is not False)
+        ]
+        # Prefer raw take_profit RO; skip bare take_limit (orphan sweep owns)
+        take_legs = [
+            o for o in take_legs
+            if str((o.get("raw") or {}).get("type") or o.get("type"))
+            != "take_limit"
+        ]
+        if len(take_legs) <= max_rungs:
+            return 0
+        # Farthest first — cancel excess far TPs; keep nearest max_rungs.
+        take_legs.sort(
+            key=self._take_leg_trigger_px,
+            reverse=(side in ("buy", "long")),
+        )
+        to_drop = take_legs[:-max_rungs]
+        cancelled: list[str] = []
+        for leg in to_drop:
+            oid = leg.get("orderId") or leg.get("id")
+            if not oid:
+                continue
+            try:
+                self.client.cancel_order(str(oid))
+                cancelled.append(str(oid))
+            except Exception as exc:
+                append_event(self.journal, {
+                    "type": "mfp_tp_rung_trim_cancel_error",
+                    "semantic_id": sid, "asset": asset,
+                    "order_id": str(oid), "error": str(exc)[:160]})
+        if cancelled:
+            append_event(self.journal, {
+                "type": "mfp_tp_rung_trimmed",
+                "semantic_id": sid, "asset": asset,
+                "max_rungs": max_rungs,
+                "before": len(take_legs),
+                "cancelled": cancelled,
+            })
+        return len(cancelled)
 
     def _resync_take_limits(self, bracket: dict, venue_qty: Decimal) -> None:
         """After a venue shrink, cancel farthest resting TP legs until total
@@ -3537,6 +3667,48 @@ class ProprExecutor:
                         "semantic_id": sid, "asset": asset,
                         **early_detail,
                     })
+        # F1 ATS-354: refuse wrong-side-of-mark resize BEFORE any venue
+        # write (SPCX exit-direction 422 storm class). Kill:
+        # PROP_MFP_RESIZE_MARK_GUARD=0. Dark mark → fail-OPEN.
+        if self._resize_mark_side_refusal(asset, side, trigger, sid):
+            return None
+
+        is_mfp = (
+            str(getattr(self.config, "venue", "propr") or "").lower() == "mfp"
+        )
+        cancel_first = is_mfp and bool(
+            getattr(self.config, "mfp_cancel_before_replace", True))
+
+        # Docs-preferred path: atomic PUT /exit-orders modify when the
+        # client exposes it and we have a position id + resting SL.
+        if (cancel_first
+                and position_id
+                and bool(getattr(self.config, "mfp_exit_orders_resize", True))
+                and callable(getattr(self.client, "replace_exit_orders", None))):
+            try:
+                ok_exit = self._resize_via_exit_orders(
+                    bracket, qty, trigger, str(position_id),
+                    sid=sid, early_detail=early_detail)
+                if ok_exit is True:
+                    if bkey:
+                        self.act_backoff.note_success(bkey)
+                    return True
+                if ok_exit is None:
+                    return None  # defer
+                # False → fall through to cancel-first
+            except Exception as exc:
+                append_event(self.journal, {
+                    "type": "protection_resize_exit_orders_fallback",
+                    "semantic_id": sid, "asset": asset, "error": str(exc)})
+
+        if cancel_first:
+            return self._resize_protection_cancel_first(
+                bracket, qty, trigger, position_id,
+                sid=sid, asset=asset, side=side, bkey=bkey,
+                early_detail=early_detail, _fail=_fail,
+                prev_stop=prev_stop)
+
+        # Legacy place-first (Propr / kill PROP_MFP_CANCEL_BEFORE_REPLACE=0)
         ts_ms = int(time.time() * 1000)
         order = {
             "accountId": self.client.account_id,
@@ -3556,11 +3728,6 @@ class ProprExecutor:
         }
         if position_id:
             order["positionId"] = position_id
-        # F1 ATS-354: refuse wrong-side-of-mark resize BEFORE any venue
-        # write (SPCX exit-direction 422 storm class). Kill:
-        # PROP_MFP_RESIZE_MARK_GUARD=0. Dark mark → fail-OPEN.
-        if self._resize_mark_side_refusal(asset, side, trigger, sid):
-            return None
         try:
             placed = self.client.place_orders({"orders": [order]})
         except Exception as exc:
@@ -3573,11 +3740,7 @@ class ProprExecutor:
         try:
             open_orders = self.client.get_open_orders(base=asset)
         except Exception as exc:
-            # replacement is live; an oversized twin may linger but the
-            # position is protected — report, don't unwind
             if ab.is_rate_limited(exc) and bkey:
-                # place already succeeded; don't latch the resize key on
-                # a cancel-scan 429 — position is protected.
                 append_event(self.journal, {
                     "type": "act_backoff_scan_rate_limited",
                     "semantic_id": sid, "asset": asset,
@@ -3605,6 +3768,155 @@ class ProprExecutor:
             "type": "protection_resized", "semantic_id": sid,
             "asset": asset, "quantity": fmt(qty), "trigger": trigger,
             "cancelled": cancelled, **early_detail})
+        return True
+
+    def _resize_via_exit_orders(
+            self, bracket: dict, qty: Decimal, trigger: str, position_id: str,
+            *, sid: str, early_detail: dict) -> Optional[bool]:
+        """Try atomic SL modify via PUT exit-orders. True/False/None."""
+        asset = bracket.get("asset")
+        try:
+            open_orders = self.client.get_open_orders(base=asset)
+        except Exception:
+            return False
+        stops = [o for o in open_orders
+                 if str(o.get("type") or "") == "stop_market" and o.get("orderId")]
+        if len(stops) != 1:
+            return False  # twins / none → cancel-first
+        sl = stops[0]
+        try:
+            old_px = float(sl.get("triggerPrice") or sl.get("price") or 0)
+            old_sz = float(sl.get("quantity") or 0)
+            new_sz = float(qty)
+        except (TypeError, ValueError):
+            return False
+        if old_px <= 0 or old_sz <= 0 or new_sz <= 0:
+            return False
+        expected = [{
+            "order_id": str(sl["orderId"]),
+            "execution_type": "market",
+            "price": old_px,
+            "size": old_sz,
+        }]
+        ops = [{
+            "kind": "modify",
+            "order_id": str(sl["orderId"]),
+            "price": float(trigger),
+            "size": new_sz,
+        }]
+        try:
+            self.client.replace_exit_orders(
+                position_id,
+                expected_position_size=new_sz,
+                expected_orders=expected,
+                operations=ops,
+            )
+        except Exception as exc:
+            # 409 stale snapshot / 422 → caller falls back
+            append_event(self.journal, {
+                "type": "protection_resize_exit_orders_miss",
+                "semantic_id": sid, "asset": asset, "error": str(exc)})
+            return False
+        append_event(self.journal, {
+            "type": "protection_resized", "semantic_id": sid,
+            "asset": asset, "quantity": fmt(qty), "trigger": trigger,
+            "via": "exit_orders_modify", "cancelled": [],
+            **early_detail})
+        return True
+
+    def _resize_protection_cancel_first(
+            self, bracket: dict, qty: Decimal, trigger: str, position_id: str,
+            *, sid: str, asset: str, side: str, bkey: str,
+            early_detail: dict, _fail, prev_stop) -> Optional[bool]:
+        """MFP exit-allocation safe resize: cancel resting SL, then place.
+
+        Docs: cumulative reduce_only may not exceed position — place-first
+        422s every tick when an SL already covers size (BTC/NVDA storms).
+        On place fail, restore the prior SL trigger (best-effort)."""
+        cancelled: list[str] = []
+        old_stops: list[dict] = []
+        try:
+            open_orders = self.client.get_open_orders(base=asset)
+        except Exception as exc:
+            return _fail("cancel_scan", exc)
+        for o in open_orders:
+            if str(o.get("type") or "") != "stop_market":
+                continue
+            oid = o.get("orderId")
+            if not oid:
+                continue
+            old_stops.append(dict(o))
+            try:
+                self.client.cancel_order(oid)
+                cancelled.append(str(oid))
+            except Exception as exc:
+                return _fail("cancel", exc)
+
+        settle = float(getattr(self.config, "mfp_resize_settle_s", 2.0) or 0.0)
+        if settle > 0:
+            time.sleep(settle)
+
+        ts_ms = int(time.time() * 1000)
+        order = {
+            "accountId": self.client.account_id,
+            "intentId": intent_ulid(self.client.account_id,
+                                    f"{asset}-sl-resize", ts_ms),
+            "exchange": "hyperliquid",
+            "positionSide": "long" if side == "buy" else "short",
+            "productType": "perp",
+            "asset": asset, "base": asset, "quote": self.config.quote,
+            "type": "stop_market",
+            "side": "sell" if side == "buy" else "buy",
+            "timeInForce": "GTC",
+            "quantity": fmt(qty),
+            "triggerPrice": trigger,
+            "reduceOnly": True,
+            "closePosition": False,
+        }
+        if position_id:
+            order["positionId"] = position_id
+        try:
+            self.client.place_orders({"orders": [order]})
+        except Exception as exc:
+            self._note_trigger_reject(asset, exc)
+            restored = 0
+            # Best-effort restore prior SL so we don't leave the book naked.
+            restore_trig = None
+            if old_stops:
+                restore_trig = (old_stops[0].get("triggerPrice")
+                                or old_stops[0].get("price")
+                                or prev_stop)
+            elif prev_stop is not None:
+                restore_trig = prev_stop
+            if restore_trig is not None:
+                try:
+                    restore = dict(order)
+                    restore["intentId"] = intent_ulid(
+                        self.client.account_id,
+                        f"{asset}-sl-restore", int(time.time() * 1000))
+                    restore["triggerPrice"] = fmt(Decimal(str(restore_trig)))
+                    # Prefer original qty if we snapshotted one.
+                    if old_stops and old_stops[0].get("quantity"):
+                        restore["quantity"] = str(old_stops[0]["quantity"])
+                    self.client.place_orders({"orders": [restore]})
+                    restored = 1
+                except Exception:
+                    restored = 0
+            append_event(self.journal, {
+                "type": "protection_resize_failed", "semantic_id": sid,
+                "asset": asset, "stage": "place_failed",
+                "error": str(exc), "restored": restored,
+                "cancelled": cancelled})
+            self._last_resize_refusal = f"place_failed:{exc}"
+            return False
+
+        if bkey:
+            self.act_backoff.note_success(bkey)
+        append_event(self.journal, {
+            "type": "protection_resized", "semantic_id": sid,
+            "asset": asset, "quantity": fmt(qty), "trigger": trigger,
+            "cancelled": cancelled, "via": "cancel_first",
+            **early_detail})
         return True
 
     def basket_close_allowed(self, semantic_id: str | None = None) -> bool:

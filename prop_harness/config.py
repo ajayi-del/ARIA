@@ -163,8 +163,36 @@ class PropConfig:
     mfp_flatten_at_birth: bool = True
     mfp_close_leg_sweep: bool = True
     mfp_flip_flatten_enabled: bool = True
-    mfp_tp_rungs: int = 3
-    mfp_resize_settle_s: float = 0.0
+    # Jellyfish (2026-12-01): 1 trade → 1 SL + ≤N TP. Was 3 (1+3=4 legs
+    # × twins/orphans → 18 resting / 1 fill; max-resting-orders storms).
+    # PROP_MFP_TP_RUNGS=3 → legacy ladder width.
+    mfp_tp_rungs: int = 1
+    # MFP exit-allocation (docs 2026-12-01): place-first stop resize 422s
+    # when a resting SL already allocates the position. Cancel-first (or
+    # PUT /exit-orders modify) is required. PROP_MFP_CANCEL_BEFORE_REPLACE=0
+    # → legacy place-first (Propr-safe; storms on MFP).
+    mfp_cancel_before_replace: bool = True
+    # Brief settle after SL cancel before re-place (venue group release).
+    # Test default / docs-aligned 2.0s; 0.0 OK in unit pins.
+    mfp_resize_settle_s: float = 2.0
+    # Prefer atomic PUT /v1/positions/{id}/exit-orders modify when the
+    # client exposes it (docs: stale-snapshot-guarded batch). Kill →
+    # cancel-first only.
+    mfp_exit_orders_resize: bool = True
+    # Map take_profit_limit → take_profit+reduce_only (docs). False →
+    # legacy take_limit bare legs (CRWV opener / System Close class).
+    mfp_protective_tp: bool = True
+    # Vacuum bare take_limit (opening conditionals) + resting legs on
+    # markets with no open position. The 13 orphan take_limits that
+    # made mfp_free 19 working / 6 pos (2026-12-01). Kill → legacy.
+    mfp_orphan_opener_sweep: bool = True
+    # Jellyfish: when DD band is LOCKED/BREACHED, refuse NEW entries
+    # (incl. capital_block surplus) — no thrash against a wall. Management
+    # of open book untouched. Kill PROP_LOCKED_SURPLUS_MUTE=0 → legacy.
+    locked_surplus_mute_enabled: bool = True
+    # Trim protective take_profit count down to mfp_tp_rungs on reconcile
+    # (grandfather 2–3 TP ladders → 1). Kill → leave excess TPs.
+    mfp_tp_rung_trim_enabled: bool = True
     # Eval crypto probe floor (ATS-39): same wound on turbo capital_block
     # surplus after #24 coh fix — $5 probes still die fee%. Mirror ATS-35
     # for non-xyz: under evaluation. PROP_EVAL_CRYPTO_MIN_RISK=0 → legacy.
@@ -512,8 +540,12 @@ class PropConfig:
     early_tighten_min_age_s: float = 300.0
     early_tighten_be_min_mfe_r: float = 0.5
     early_tighten_harvest_min_mfe_r: float = 1.0
-    early_tighten_age_bypass_mfe_r: float = 1.0   # 0 = kill bypass
-    early_tighten_age_bypass_stages: str = "live_peak"  # "" = kill bypass
+    # NEAR 2026-12-01: 0.86R peak sat 5min under age gate → full −1R
+    # giveback. Bypass BE/live_peak once Mid-proof (≥0.75R); trail/bank/
+    # harvest stay age-bound (BTC 7s wound). 0 = kill bypass.
+    early_tighten_age_bypass_mfe_r: float = 0.75
+    early_tighten_age_bypass_stages: str = (
+        "live_peak,breakeven,breakeven_mark")  # "" = kill bypass
     reload_min_mfe_r: float = 0.5   # SF-1 proof bar; 0 = legacy proven check
     # Right-tail unlock (2026-12-01): when live_peak_lock arms
     # mfe_floor_armed at 0.50R, reload still allowed if BE-locked and
@@ -959,8 +991,15 @@ class PropConfig:
             mfp_flatten_at_birth=b("MFP_FLATTEN_AT_BIRTH", True),
             mfp_close_leg_sweep=b("MFP_CLOSE_LEG_SWEEP", True),
             mfp_flip_flatten_enabled=b("MFP_FLIP_FLATTEN", True),
-            mfp_tp_rungs=i("MFP_TP_RUNGS", 3),
-            mfp_resize_settle_s=f("MFP_RESIZE_SETTLE_S", 0.0),
+            mfp_tp_rungs=i("MFP_TP_RUNGS", 1),
+            mfp_cancel_before_replace=b(
+                "MFP_CANCEL_BEFORE_REPLACE", True),
+            mfp_resize_settle_s=f("MFP_RESIZE_SETTLE_S", 2.0),
+            mfp_exit_orders_resize=b("MFP_EXIT_ORDERS_RESIZE", True),
+            mfp_protective_tp=b("MFP_PROTECTIVE_TP", True),
+            mfp_orphan_opener_sweep=b("MFP_ORPHAN_OPENER_SWEEP", True),
+            locked_surplus_mute_enabled=b("LOCKED_SURPLUS_MUTE", True),
+            mfp_tp_rung_trim_enabled=b("MFP_TP_RUNG_TRIM", True),
             eval_crypto_min_risk_enabled=b("EVAL_CRYPTO_MIN_RISK", True),
             eval_crypto_min_risk_usd=f("EVAL_CRYPTO_MIN_RISK_USD", 7.0),
             eval_crypto_cost_hard_cap=f("EVAL_CRYPTO_COST_HARD_CAP", 0.30),
@@ -1152,9 +1191,10 @@ class PropConfig:
             early_tighten_harvest_min_mfe_r=f(
                 "EARLY_TIGHTEN_HARVEST_MIN_MFE_R", 1.0),
             early_tighten_age_bypass_mfe_r=f(
-                "EARLY_TIGHTEN_AGE_BYPASS_MFE_R", 1.0),
+                "EARLY_TIGHTEN_AGE_BYPASS_MFE_R", 0.75),
             early_tighten_age_bypass_stages=os.environ.get(
-                "PROP_EARLY_TIGHTEN_AGE_BYPASS_STAGES", "live_peak"),
+                "PROP_EARLY_TIGHTEN_AGE_BYPASS_STAGES",
+                "live_peak,breakeven,breakeven_mark"),
             reload_min_mfe_r=f("RELOAD_MIN_MFE_R", 0.5),
             reload_floor_cushion_r=f("RELOAD_FLOOR_CUSHION_R", 0.35),
 

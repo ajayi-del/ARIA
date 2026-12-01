@@ -241,7 +241,9 @@ class Harness:
             self.client = MyFundedPerpsClient(
                 api_key=config.api_key, base_url=_mfp_url,
                 flatten_at_birth=bool(getattr(
-                    config, "mfp_flatten_at_birth", True)))
+                    config, "mfp_flatten_at_birth", True)),
+                protective_tp=bool(getattr(
+                    config, "mfp_protective_tp", True)))
         else:
             self.client = ProprClient(api_key=config.api_key,
                                      base_url=config.api_url)
@@ -786,6 +788,36 @@ class Harness:
         reg_path = self.executor.registry_path
         reg = read_json(reg_path, {"brackets": []})
         changed = False
+        # Jellyfish vacuum (2026-12-01): bare take_limit + flat-market
+        # resting legs ate the max-resting-orders budget (19/6 → storms).
+        try:
+            self.executor.sweep_mfp_orphan_openers(positions)
+        except Exception as _sw_exc:
+            append_event(self.journal, {
+                "type": "mfp_orphan_opener_sweep_error",
+                "error": str(_sw_exc)[:160]})
+        # Trim grandfather TP ladders down to mfp_tp_rungs (1 SL + ≤N TP).
+        if (str(getattr(self.config, "venue", "propr") or "").lower() == "mfp"
+                and bool(getattr(self.config, "mfp_tp_rung_trim_enabled",
+                                 True))):
+            _max_tp = int(getattr(self.config, "mfp_tp_rungs", 1) or 0)
+            if _max_tp > 0:
+                for _asset in list(positions):
+                    _br = next(
+                        (b for b in reg.get("brackets", [])
+                         if b.get("status") == "open"
+                         and b.get("asset") == _asset),
+                        {"asset": _asset, "side": (
+                            by_asset.get(_asset) or {}).get(
+                            "positionSide") or "buy",
+                         "semantic_id": f"trim-{_asset}"})
+                    try:
+                        self.executor.trim_mfp_tp_rungs(_br, _max_tp)
+                    except Exception as _tr_exc:
+                        append_event(self.journal, {
+                            "type": "mfp_tp_rung_trim_error",
+                            "asset": _asset,
+                            "error": str(_tr_exc)[:160]})
         # Basket TP (2026-12-01): correlated same-side cluster giveback
         # → close all legs via act_backoff seam. Once per reconcile.
         if bool(getattr(self.config, "harvest_basket_tp_enabled", True)):
@@ -2144,6 +2176,21 @@ class Harness:
             # Dark equity plane — the attempt never happened; the tap id
             # must NOT be burned (re-firable after the plane lights).
             return "unresolved"
+        # Jellyfish LOCKED mute (2026-12-01): LOCKED/BREACHED seats do not
+        # spend surplus/capital_block energy — journal standby, no place.
+        # Open-book management continues in equity_poll/reconcile.
+        if (bool(getattr(self.config, "locked_surplus_mute_enabled", True))
+                and getattr(self.drawdown.state, "band", None)
+                in ("LOCKED", "BREACHED")):
+            append_event(self.journal, {
+                "type": "locked_surplus_mute",
+                "id": sig["id"], "asset": sig["asset"],
+                "side": sig["side"],
+                "coherence": sig.get("coherence"),
+                "band": self.drawdown.state.band,
+                "block_class": sig.get("block_class"),
+            })
+            return "resolved"
         # G3 formation circuit breaker (2026-11-22 $75 plan): Σ fresh
         # day_realized across the company ≤ threshold → admission
         # stand-down until the UTC day rolls (peer rows reset on their
