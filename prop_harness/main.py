@@ -43,6 +43,8 @@ from .brains import venue_trend_z as vtz
 from .brains import mixed_book_arbiter as mba
 from .brains import mixed_book_learn as mbl
 from .brains import harvest_basket_tp as hbt
+from .brains import family_flip_long_harvest as fflh
+from .brains import opposite_reload as opreload
 from .brains import portfolio_rungs as prung
 from .brains import offense_state as ofs
 from .brains.budget import BudgetBrain
@@ -1203,6 +1205,138 @@ class Harness:
                                 "type": "coh_retreat_error",
                                 "semantic_id": bracket.get("semantic_id"),
                                 "error": str(_cr_exc)})
+                # Cross-family rotation harvest (2026-12-01 GO §0/§0.D):
+                # lagging LONG vs ≥2 megacap/semi/ai shorts — giveback/
+                # MAE CLOSE; else TRAIL lock_frac×peak. Kill
+                # PROP_FAMILY_FLIP_LONG_HARVEST=0 (or MFP_CLOSE_LONG_FAMILY_FLIP=0).
+                if bool(getattr(
+                        self.config,
+                        "family_flip_long_harvest_enabled", True)):
+                    try:
+                        _open_ff = [
+                            b for b in reg.get("brackets", [])
+                            if b.get("status") == "open"]
+                        # live_r: brackets do not stamp r_moved; derive
+                        # from the mark plane already peeled this tick
+                        # (§0.D Y giveback = mfe − live_r).
+                        _live_r = None
+                        try:
+                            if bracket.get("r_moved") is not None:
+                                _live_r = float(bracket.get("r_moved"))
+                        except (TypeError, ValueError):
+                            _live_r = None
+                        if _live_r is None:
+                            _ff_mark = None
+                            if isinstance(pos, dict):
+                                _ff_mark = self._venue_mark_from_pos(pos)
+                            if _ff_mark is None:
+                                _mfn2 = getattr(self, "_mark_fn", None) or (
+                                    getattr(self.executor, "mark_fn", None))
+                                if callable(_mfn2):
+                                    try:
+                                        _ff_mark = _mfn2(bracket["asset"])
+                                    except Exception:
+                                        _ff_mark = None
+                            try:
+                                _live_r = _snapshot_r_moved(
+                                    str(bracket.get("side") or ""),
+                                    float(bracket.get("entry_ref") or 0),
+                                    float(bracket.get("stop_price") or 0),
+                                    (float(_ff_mark)
+                                     if _ff_mark is not None else None))
+                            except (TypeError, ValueError):
+                                _live_r = None
+                        _ffv = fflh.family_flip_long_verdict(
+                            True, bracket, _open_ff,
+                            mfe_close_min=float(getattr(
+                                self.config, "family_flip_mfe_close_min",
+                                0.20) or 0.20),
+                            mae_fire=float(getattr(
+                                self.config, "family_flip_mae_fire",
+                                -0.25) or -0.25),
+                            mfe_mae_min=float(getattr(
+                                self.config, "family_flip_mfe_mae_min",
+                                0.10) or 0.10),
+                            mfe_trail_min=float(getattr(
+                                self.config, "family_flip_mfe_trail_min",
+                                0.20) or 0.20),
+                            min_opp_shorts=int(getattr(
+                                self.config, "family_flip_min_opp_shorts",
+                                2) or 2),
+                            trail_enabled=bool(getattr(
+                                self.config,
+                                "family_flip_long_trail_enabled", True)),
+                            live_r=_live_r,
+                            giveback_min_r=float(getattr(
+                                self.config, "family_flip_giveback_min_r",
+                                0.15) or 0.15),
+                            age_min_s=float(getattr(
+                                self.config, "family_flip_age_min_s",
+                                300.0) or 300.0),
+                            lock_frac=float(getattr(
+                                self.config, "family_flip_trail_lock_frac",
+                                0.50) or 0.50),
+                            now=time.time())
+                    except Exception:
+                        _ffv = None
+                    if isinstance(_ffv, dict):
+                        _ffa = _ffv.get("action")
+                        if _ffa == fflh.ACTION_CLOSE:
+                            try:
+                                _exit_mark = None
+                                if isinstance(pos, dict):
+                                    try:
+                                        _exit_mark = float(
+                                            pos.get("markPrice")
+                                            or pos.get("mark")
+                                            or 0) or None
+                                    except (TypeError, ValueError):
+                                        _exit_mark = None
+                                self.client.close_position(
+                                    bracket["asset"])
+                                _arm = opreload.arm_stamp(
+                                    exit_mark=_exit_mark,
+                                    exit_ts=time.time(),
+                                    exit_mfe=_ffv.get("mfe_peak_r"),
+                                    reason=str(
+                                        _ffv.get("reason")
+                                        or "family_flip_long_harvested"))
+                                bracket.update(_arm)
+                                bracket["status"] = "closed_external"
+                                bracket["closed_ts"] = _arm[
+                                    "opposite_reload_exit_ts"]
+                                changed = True
+                                append_event(self.journal, {
+                                    "type": "family_flip_long_harvested",
+                                    **_ffv})
+                                continue
+                            except Exception as _ff_exc:
+                                append_event(self.journal, {
+                                    "type": "family_flip_long_harvest_error",
+                                    "semantic_id": bracket.get(
+                                        "semantic_id"),
+                                    "error": str(_ff_exc)[:160]})
+                        elif _ffa == fflh.ACTION_TRAIL:
+                            try:
+                                _trig = _ffv.get("trail_trigger")
+                                if (isinstance(pos, dict)
+                                        and _trig is not None
+                                        and self.executor.arm_family_flip_trail(
+                                            bracket, pos, float(_trig))):
+                                    changed = True
+                                    append_event(self.journal, {
+                                        "type": "family_flip_long_trailed",
+                                        **_ffv})
+                                else:
+                                    append_event(self.journal, {
+                                        "type": "family_flip_long_trail_would",
+                                        **_ffv})
+                            except Exception as _ff_t_exc:
+                                append_event(self.journal, {
+                                    "type": "family_flip_long_trail_error",
+                                    "semantic_id": bracket.get(
+                                        "semantic_id"),
+                                    "error": str(_ff_t_exc)[:160]})
                 # Mixed-book arbiter (2026-11-30): κ-high family both
                 # sides → harvest/tighten WEAK army by dominance score.
                 # Account rung modulates Δ/κ; learn artifact may retune
@@ -2090,6 +2224,27 @@ class Harness:
             append_event(self.journal, {
                 "type": rl.REENTRY_BLOCK, "id": sig["id"],
                 "coherence": sig.get("coherence"), **_rl_detail})
+            return "resolved"
+        # Opposite-reload latch (§0.C): after family_flip T2 bank, deny
+        # same (asset,side) until age + cheaper mark + coh. Kill
+        # PROP_OPPOSITE_RELOAD=0.
+        _or_reason, _or_detail = opreload.opposite_reload_verdict(
+            bool(getattr(self.config, "opposite_reload_enabled", True)),
+            (self.executor._registry() or {}).get("brackets"),
+            sig["asset"], sig["side"], _now,
+            mark=(sig.get("mark") or sig.get("price")),
+            atr=sig.get("atr"),
+            coherence=sig.get("coherence"),
+            min_age_s=float(getattr(
+                self.config, "opposite_reload_min_age_s", 300.0) or 300.0),
+            atr_mult=float(getattr(
+                self.config, "opposite_reload_atr_mult", 0.25) or 0.25),
+            coh_min=float(getattr(
+                self.config, "opposite_reload_coh_min", 3.5) or 3.5))
+        if _or_reason:
+            append_event(self.journal, {
+                "type": opreload.OPPOSITE_RELOAD_BLOCK, "id": sig["id"],
+                "coherence": sig.get("coherence"), **_or_detail})
             return "resolved"
         # Company conflict block (Phase-2, CEO 2026-11-18 item 3b — LIVE,
         # Governor 2026-11-18): refuse a fresh entry when a peer sleeve
