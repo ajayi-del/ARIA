@@ -154,6 +154,17 @@ class PropConfig:
     # Venue adapter: "propr" | "mfp". MFP enables firm-plane quirks
     # (uPnL 0→None coerce, trigger preflight). PROP_VENUE=mfp on seats.
     venue: str = "propr"
+    # MFP fee-plane knobs (2026-12-01 LIVE — CEO D2/D7). Defaults match
+    # getattr fallbacks already used in executor so kills bind honestly.
+    mfp_trigger_preflight: bool = True
+    mfp_trigger_min_gap_bps: float = 20.0
+    mfp_trigger_reject_cooloff_s: float = 600.0
+    mfp_resize_mark_guard: bool = True
+    mfp_flatten_at_birth: bool = True
+    mfp_close_leg_sweep: bool = True
+    mfp_flip_flatten_enabled: bool = True
+    mfp_tp_rungs: int = 3
+    mfp_resize_settle_s: float = 0.0
     # Eval crypto probe floor (ATS-39): same wound on turbo capital_block
     # surplus after #24 coh fix — $5 probes still die fee%. Mirror ATS-35
     # for non-xyz: under evaluation. PROP_EVAL_CRYPTO_MIN_RISK=0 → legacy.
@@ -919,6 +930,16 @@ class PropConfig:
                 "FORMATION_PARK_PROMOTE_COH", 3.5),
             venue=os.environ.get("PROP_VENUE", "propr").strip().lower()
             or "propr",
+            mfp_trigger_preflight=b("MFP_TRIGGER_PREFLIGHT", True),
+            mfp_trigger_min_gap_bps=f("MFP_TRIGGER_MIN_GAP_BPS", 20.0),
+            mfp_trigger_reject_cooloff_s=f(
+                "MFP_TRIGGER_REJECT_COOLOFF_S", 600.0),
+            mfp_resize_mark_guard=b("MFP_RESIZE_MARK_GUARD", True),
+            mfp_flatten_at_birth=b("MFP_FLATTEN_AT_BIRTH", True),
+            mfp_close_leg_sweep=b("MFP_CLOSE_LEG_SWEEP", True),
+            mfp_flip_flatten_enabled=b("MFP_FLIP_FLATTEN", True),
+            mfp_tp_rungs=i("MFP_TP_RUNGS", 3),
+            mfp_resize_settle_s=f("MFP_RESIZE_SETTLE_S", 0.0),
             eval_crypto_min_risk_enabled=b("EVAL_CRYPTO_MIN_RISK", True),
             eval_crypto_min_risk_usd=f("EVAL_CRYPTO_MIN_RISK_USD", 7.0),
             eval_crypto_cost_hard_cap=f("EVAL_CRYPTO_COST_HARD_CAP", 0.30),

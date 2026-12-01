@@ -24,6 +24,7 @@ from .brains import act_backoff as ab
 from .brains import cost_move_gate as cmg
 from .brains import crypto_comove as ccm
 from .brains import family_opposite as fopp
+from .brains import cross_sleeve_harvest as csh
 from .brains import index_basket as ib
 from .brains import early_tighten_gate as etg
 from .brains import offense_state as ofs
@@ -118,6 +119,10 @@ class ProprExecutor:
         # Injected by the Harness (HL mark plane) for the A3 clip-abort and
         # the B-part rebuild stale/reprice reads. None → those reads abstain.
         self.mark_fn: Any = None
+        # Optional () -> cascade_scores dict for §12.2 harvest on the
+        # place path (Harness binds _hl_cascade_scores). Absent → None.
+        self._cascade_scores_fn: Any = None
+
         # B-part coherence cache: (asset, side) → freshest tapped signal.
         # The arm gate reads it; _execute_signal writes it on every signal.
         self._signal_cache: dict[tuple[str, str], dict[str, Any]] = {}
@@ -812,6 +817,21 @@ class ProprExecutor:
             asset, side, open_now)
         if _ib_reason:
             return self._reject(sid, _ib_reason)
+        # §12.2 harvest fascia defense-in-depth (CEO 2026-12-01): main
+        # admission already refuses; place_bracket path must too.
+        # Scores injected via optional cascade_scores kw when wired;
+        # without scores fail-OPEN (no invent). Kill PROP_HARVEST_FASCIA=0.
+        _harv = csh.harvest_admission_verdict(
+            bool(getattr(self.config, "harvest_fascia_enabled", True)),
+            asset, side,
+            str(getattr(self.config, "asset_class", "all") or "all"),
+            getattr(self, "_cascade_scores_fn", lambda: None)()
+            if callable(getattr(self, "_cascade_scores_fn", None))
+            else None,
+            float(getattr(self.config, "harvest_fascia_floor", 0.75)
+                  or 0.75))
+        if _harv:
+            return self._reject(sid, _harv)
         # Family opposite earned-flip (2026-11-30): coh vs book_coh +
         # same-PnL kappa — not blind refuse (trend can change).
         opp_reason, opp_detail = fopp.family_opposite_verdict(
@@ -3341,9 +3361,15 @@ class ProprExecutor:
         }
         if position_id:
             order["positionId"] = position_id
+        # F1 ATS-354: refuse wrong-side-of-mark resize BEFORE any venue
+        # write (SPCX exit-direction 422 storm class). Kill:
+        # PROP_MFP_RESIZE_MARK_GUARD=0. Dark mark → fail-OPEN.
+        if self._resize_mark_side_refusal(asset, side, trigger, sid):
+            return None
         try:
             placed = self.client.place_orders({"orders": [order]})
         except Exception as exc:
+            self._note_trigger_reject(asset, exc)
             return _fail("place", exc)
         if bkey:
             self.act_backoff.note_success(bkey)
@@ -3467,6 +3493,42 @@ class ProprExecutor:
         except Exception:
             pass
         return out
+
+    def _resize_mark_side_refusal(self, asset: str, side: str,
+                                  trigger: str, sid: str) -> bool:
+        """True → defer resize (return None upstream). Wrong-side target
+        vs live venue mark would 422 exit-direction after place.
+        Propr / kill / dark mark → False (fail-OPEN / legacy)."""
+        if str(getattr(self.config, "venue", "propr") or "").lower() != "mfp":
+            return False
+        if not bool(getattr(self.config, "mfp_resize_mark_guard", True)):
+            return False
+        try:
+            mark = self.client.mark(asset)
+            mark_f = float(mark) if mark is not None else None
+        except Exception:
+            mark_f = None
+        if mark_f is None or mark_f <= 0:
+            return False
+        try:
+            stop_f = float(trigger)
+        except (TypeError, ValueError):
+            return False
+        bad = ((side == "sell" and stop_f <= mark_f)
+               or (side == "buy" and stop_f >= mark_f))
+        if not bad:
+            return False
+        self._last_resize_refusal = (
+            f"mark_side:{side} stop {stop_f} vs mark {mark_f}")
+        now = time.time()
+        last = float(self._resize_markside_log_ts.get(str(asset)) or 0.0)
+        if now - last >= 30.0:
+            self._resize_markside_log_ts[str(asset)] = now
+            append_event(self.journal, {
+                "type": "resize_mark_side_defer",
+                "semantic_id": sid, "asset": asset, "side": side,
+                "trigger": stop_f, "mark": mark_f})
+        return True
 
     def _note_trigger_reject(self, asset: str, exc: Exception) -> None:
         """Latch per-asset cooloff on trigger-direction / exit-direction."""

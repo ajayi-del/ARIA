@@ -311,6 +311,8 @@ class Harness:
         self.executor.mark_fn = seat_mark_fn(
             getattr(config, "venue", "propr"), self.hl_marks, self.client)
         self._mark_fn = self.executor.mark_fn
+        # Harvest place-path scores (CEO P0): same cache as admission.
+        self.executor._cascade_scores_fn = self._hl_cascade_scores
         # HL1 cascade sensor (2026-11-20): the dormant #37 observer plane
         # gains its tick cadence. Neutral telemetry only — would-veto /
         # would-abort registers for the 48h bake; zero actuation.
@@ -358,6 +360,7 @@ class Harness:
         self._algedonic_enforce_logged: set[str] = set()
         self._m8_unknown_ts = 0.0
         self._formation_brake_ts = 0.0
+        self._anti_lock_warn_ts = 0.0
 
     def _due(self, name: str, every: float) -> bool:
         now = time.time()
@@ -837,8 +840,27 @@ class Harness:
                         changed = True
                     if self.executor.arm_breakeven(bracket, pos):
                         changed = True
-                    if self.hl_marks is not None and isinstance(pos, dict):
-                        mark = self.hl_marks.mark(bracket["asset"])
+                    # FIX-MARK-MFE: MFP seats set hl_marks=None and mark
+                    # via executor.mark_fn (venue quotes). Gating the whole
+                    # peel/lock/retreat plane on hl_marks left every MFP
+                    # open with mfe_peak_r=None (polymath 2026-12-01).
+                    if isinstance(pos, dict):
+                        mark = None
+                        _mfn = getattr(self, "_mark_fn", None) or getattr(
+                            self.executor, "mark_fn", None)
+                        if callable(_mfn):
+                            try:
+                                mark = _mfn(bracket["asset"])
+                            except Exception:
+                                mark = None
+                        if mark is None and self.hl_marks is not None:
+                            try:
+                                mark = self.hl_marks.mark(bracket["asset"])
+                            except Exception:
+                                mark = None
+                    else:
+                        mark = None
+                    if mark is not None and isinstance(pos, dict):
                         # Excursion trackers first: peak + trough accrue on
                         # every mark so the close journal is never blind.
                         if self.executor.track_excursions(bracket, mark):
@@ -936,7 +958,14 @@ class Harness:
                         self.config, "venue_trend_z_enabled", True)):
                     try:
                         _vmark = None
-                        if self.hl_marks is not None:
+                        _vmfn = getattr(self, "_mark_fn", None) or getattr(
+                            self.executor, "mark_fn", None)
+                        if callable(_vmfn):
+                            try:
+                                _vmark = _vmfn(bracket["asset"])
+                            except Exception:
+                                _vmark = None
+                        if _vmark is None and self.hl_marks is not None:
                             _vmark = self.hl_marks.mark(bracket["asset"])
                         if _vmark is None and isinstance(pos, dict):
                             _vmark = self._venue_mark_from_pos(pos)
@@ -1627,8 +1656,8 @@ class Harness:
         atomic_write_json(self.config.loss_veto_write_artifact, payload)
 
     def publish_positions(self) -> None:
-        mark_fn = None
-        if self.hl_marks is not None:
+        mark_fn = getattr(self, "_mark_fn", None)
+        if mark_fn is None and self.hl_marks is not None:
             mark_fn = self.hl_marks.mark
         snap = build_positions_snapshot(
             self.executor.open_brackets(), self.client.account_id,
@@ -2010,7 +2039,9 @@ class Harness:
                     now=_now,
                     min_sleeves=int(getattr(
                         self.config, "anti_lock_min_sleeves", 3) or 3))
-                if _al_d.get("warn"):
+                if _al_d.get("warn") and (_now - self._anti_lock_warn_ts
+                                          >= 300.0):
+                    self._anti_lock_warn_ts = _now
                     append_event(self.journal, {
                         "type": "anti_lock_warn", "id": sig["id"],
                         "asset": sig.get("asset"), "side": sig.get("side"),
@@ -2621,9 +2652,12 @@ class Harness:
         """Recompute cascade scores from the plane's mark/OI histories.
 
         Pure read of in-memory deques; fail-OPEN keeps the last cache.
-        MFP seats skip — OI cascade stays Propr-crypto only."""
-        if str(getattr(self.config, "venue", "propr") or "propr").lower() == "mfp":
-            self._hl_scores = {}
+        Place veto/abort stay Propr-only (call sites gate venue!=mfp).
+        Scores still refresh on MFP so §12.2 harvest_fascia can refuse
+        equity-long / metal-short anti-thesis under BTC/ETH stress
+        (CEO P0 2026-12-01 — zeroing the cache made the LIVE knob a
+        dead wire on the executing army)."""
+        if self.hl_plane is None:
             return
         try:
             cfg = self.config
