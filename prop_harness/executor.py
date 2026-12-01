@@ -3431,6 +3431,68 @@ class ProprExecutor:
                 continue
         return 0.0
 
+    def trim_mfp_tp_rungs(self, bracket: dict, max_rungs: int) -> int:
+        """Cancel farthest protective TPs until count ≤ max_rungs (jellyfish).
+
+        Grandfather 2–3 rung ladders → 1 under mfp_tp_rungs=1. Keeps the
+        nearest TP (closest to entry / least ambitious). Returns cancels.
+        """
+        if max_rungs <= 0:
+            return 0
+        if str(getattr(self.config, "venue", "propr") or "").lower() != "mfp":
+            return 0
+        asset = bracket.get("asset")
+        side = str(bracket.get("side") or "")
+        sid = bracket.get("semantic_id", "")
+        try:
+            open_orders = self.client.get_open_orders(base=asset)
+        except Exception as exc:
+            append_event(self.journal, {
+                "type": "mfp_tp_rung_trim_scan_error",
+                "semantic_id": sid, "asset": asset, "error": str(exc)[:160]})
+            return 0
+        take_legs = [
+            o for o in open_orders
+            if str(o.get("type") or "") in self._TAKE_LEG_TYPES
+            and (o.get("reduceOnly") is not False)
+        ]
+        # Prefer raw take_profit RO; skip bare take_limit (orphan sweep owns)
+        take_legs = [
+            o for o in take_legs
+            if str((o.get("raw") or {}).get("type") or o.get("type"))
+            != "take_limit"
+        ]
+        if len(take_legs) <= max_rungs:
+            return 0
+        # Farthest first — cancel excess far TPs; keep nearest max_rungs.
+        take_legs.sort(
+            key=self._take_leg_trigger_px,
+            reverse=(side in ("buy", "long")),
+        )
+        to_drop = take_legs[:-max_rungs]
+        cancelled: list[str] = []
+        for leg in to_drop:
+            oid = leg.get("orderId") or leg.get("id")
+            if not oid:
+                continue
+            try:
+                self.client.cancel_order(str(oid))
+                cancelled.append(str(oid))
+            except Exception as exc:
+                append_event(self.journal, {
+                    "type": "mfp_tp_rung_trim_cancel_error",
+                    "semantic_id": sid, "asset": asset,
+                    "order_id": str(oid), "error": str(exc)[:160]})
+        if cancelled:
+            append_event(self.journal, {
+                "type": "mfp_tp_rung_trimmed",
+                "semantic_id": sid, "asset": asset,
+                "max_rungs": max_rungs,
+                "before": len(take_legs),
+                "cancelled": cancelled,
+            })
+        return len(cancelled)
+
     def _resync_take_limits(self, bracket: dict, venue_qty: Decimal) -> None:
         """After a venue shrink, cancel farthest resting TP legs until total
         take qty <= venue position size. Fail-open on scan/cancel errors."""

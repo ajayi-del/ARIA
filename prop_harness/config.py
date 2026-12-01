@@ -186,6 +186,13 @@ class PropConfig:
     # markets with no open position. The 13 orphan take_limits that
     # made mfp_free 19 working / 6 pos (2026-12-01). Kill → legacy.
     mfp_orphan_opener_sweep: bool = True
+    # Jellyfish: when DD band is LOCKED/BREACHED, refuse NEW entries
+    # (incl. capital_block surplus) — no thrash against a wall. Management
+    # of open book untouched. Kill PROP_LOCKED_SURPLUS_MUTE=0 → legacy.
+    locked_surplus_mute_enabled: bool = True
+    # Trim protective take_profit count down to mfp_tp_rungs on reconcile
+    # (grandfather 2–3 TP ladders → 1). Kill → leave excess TPs.
+    mfp_tp_rung_trim_enabled: bool = True
     # Eval crypto probe floor (ATS-39): same wound on turbo capital_block
     # surplus after #24 coh fix — $5 probes still die fee%. Mirror ATS-35
     # for non-xyz: under evaluation. PROP_EVAL_CRYPTO_MIN_RISK=0 → legacy.
@@ -991,6 +998,8 @@ class PropConfig:
             mfp_exit_orders_resize=b("MFP_EXIT_ORDERS_RESIZE", True),
             mfp_protective_tp=b("MFP_PROTECTIVE_TP", True),
             mfp_orphan_opener_sweep=b("MFP_ORPHAN_OPENER_SWEEP", True),
+            locked_surplus_mute_enabled=b("LOCKED_SURPLUS_MUTE", True),
+            mfp_tp_rung_trim_enabled=b("MFP_TP_RUNG_TRIM", True),
             eval_crypto_min_risk_enabled=b("EVAL_CRYPTO_MIN_RISK", True),
             eval_crypto_min_risk_usd=f("EVAL_CRYPTO_MIN_RISK_USD", 7.0),
             eval_crypto_cost_hard_cap=f("EVAL_CRYPTO_COST_HARD_CAP", 0.30),

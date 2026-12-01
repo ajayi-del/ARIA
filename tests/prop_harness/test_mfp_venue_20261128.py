@@ -669,6 +669,45 @@ class TestRestingPreflight:
         assert "mfp resting cap" not in res.reason
 
 
+class TestTpRungTrim:
+    """Grandfather 3-TP ladders → mfp_tp_rungs=1 (jellyfish energy)."""
+
+    def test_trims_farthest_keeps_nearest(self, tmp_path):
+        class _Client:
+            account_id = "acct1"
+
+            def __init__(self):
+                self.cancelled = []
+                self.orders = [
+                    {"orderId": "tp_near", "type": "take_profit_limit",
+                     "base": "xyz:PLTR", "reduceOnly": True,
+                     "triggerPrice": 181.0,
+                     "raw": {"type": "take_profit", "reduce_only": True}},
+                    {"orderId": "tp_far", "type": "take_profit_limit",
+                     "base": "xyz:PLTR", "reduceOnly": True,
+                     "triggerPrice": 190.0,
+                     "raw": {"type": "take_profit", "reduce_only": True}},
+                    {"orderId": "tp_mid", "type": "take_profit_limit",
+                     "base": "xyz:PLTR", "reduceOnly": True,
+                     "triggerPrice": 185.0,
+                     "raw": {"type": "take_profit", "reduce_only": True}},
+                ]
+
+            def get_open_orders(self, base=None):
+                return list(self.orders)
+
+            def cancel_order(self, oid):
+                self.cancelled.append(oid)
+
+        client = _Client()
+        ex = _mfp_exec(tmp_path, client)
+        n = ex.trim_mfp_tp_rungs(
+            {"asset": "xyz:PLTR", "side": "buy", "semantic_id": "s1"}, 1)
+        assert n == 2
+        assert "tp_near" not in client.cancelled
+        assert sorted(client.cancelled) == ["tp_far", "tp_mid"]
+
+
 class TestOrphanOpenerSweep:
     """Jellyfish 2026-12-01: bare take_limit + flat-market legs must die."""
 
