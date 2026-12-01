@@ -12,6 +12,7 @@ default is observe-and-latch, never auto-flatten.
 from __future__ import annotations
 
 import fcntl
+import json
 import sys
 import time
 from collections import deque
@@ -24,14 +25,17 @@ import requests
 from .bracket import DEFAULT_LADDER
 from . import bracket as bk
 from .brains import book_view as bv
+from .brains import cross_sleeve_harvest as csh
 from .brains import edge_boost as eb
 from .brains import eval_profile as ep
 from .brains import formation as fm
 from .brains import formation_guard as fg
+from .brains import index_basket as ib
 from .brains import kingdom_view as kv
 from .brains import loss_stats as ls
 from .brains import post_loss_cooloff as plc
 from .brains import reentry_latch as rl
+from .brains import sleeve_anti_lock as sal
 from .brains import time_stop as ts_mod
 from .brains import cluster_weak_harvest as cwh
 from .brains import coh_retreat as cr
@@ -418,6 +422,168 @@ class Harness:
             )
         except Exception:
             return {}
+
+    def _mba_learn_enabled(self) -> bool:
+        return bool(getattr(self.config, "mixed_book_learn_enabled", True))
+
+    def _mba_learn_stamp(self, mv: dict) -> None:
+        """Decide→journal episode for the learn loop. Fail-OPEN; never blocks."""
+        if not self._mba_learn_enabled() or not isinstance(mv, dict):
+            return
+        try:
+            ep = {
+                "ts": time.time(),
+                "family": mv.get("family"),
+                "verdict": mv.get("verdict"),
+                "kappa": mv.get("kappa"),
+                "delta": mv.get("delta"),
+                "d_buy": mv.get("d_buy"),
+                "d_sell": mv.get("d_sell"),
+                "weak_side": mv.get("weak_side"),
+                "strong_side": mv.get("strong_side"),
+                "weak_legs": list(mv.get("weak_legs") or []),
+                "strong_legs": list(mv.get("strong_legs") or []),
+                "strong_rung_tier": mv.get("strong_rung_tier"),
+                "weak_rung_tier": mv.get("weak_rung_tier"),
+                "account_rung": mv.get("account_rung"),
+                "pending": True,
+            }
+            path = self.config.state_root / "mixed_book_learn_episodes.jsonl"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "a") as fh:
+                fh.write(json.dumps(ep, default=str) + "\n")
+            append_event(self.journal, {
+                "type": "mixed_book_learn_episode", **{
+                    k: ep[k] for k in (
+                        "family", "verdict", "kappa", "delta",
+                        "strong_rung_tier", "weak_rung_tier")
+                    if ep.get(k) is not None}})
+        except Exception as exc:
+            append_event(self.journal, {
+                "type": "mixed_book_learn_stamp_error",
+                "error": str(exc)[:160]})
+
+    def _mba_learn_on_close(self, bracket: dict) -> None:
+        """Grade pending episodes when a weak/strong leg settles. Fail-OPEN."""
+        if not self._mba_learn_enabled() or not isinstance(bracket, dict):
+            return
+        try:
+            closed_sid = bracket.get("semantic_id")
+            closed_asset = str(bracket.get("asset") or "")
+            fam = bracket.get("family") or (
+                family_of(closed_asset) if closed_asset else None)
+            realized = bracket.get("realized_pnl_final")
+            if fam is None or realized is None:
+                return
+            ep_path = self.config.state_root / "mixed_book_learn_episodes.jsonl"
+            if not ep_path.is_file():
+                return
+            grades_path = self.config.state_root / "mixed_book_learn_grades.jsonl"
+            art_path = self.config.state_root / "mixed_book_learn.json"
+            open_legs = []
+            try:
+                reg = read_json(
+                    self.config.state_root / "accounts" / "acct1"
+                    / "registry.json", {}) or {}
+                open_legs = [
+                    b for b in (reg.get("brackets") or [])
+                    if b.get("status") == "open"]
+            except Exception:
+                open_legs = []
+            # Map open semantic_id → rough mark PnL proxy (uPnL) for strong.
+            upnl = {}
+            for b in open_legs:
+                sid = b.get("semantic_id")
+                if not sid:
+                    continue
+                u = b.get("unrealized_pnl")
+                if u is None:
+                    u = b.get("upnl")
+                try:
+                    upnl[sid] = float(u)
+                except (TypeError, ValueError):
+                    pass
+            kept: list[str] = []
+            graded_n = 0
+            for line in open(ep_path, errors="ignore"):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    ep = json.loads(line)
+                except Exception:
+                    kept.append(line)
+                    continue
+                if not ep.get("pending"):
+                    kept.append(line)
+                    continue
+                if str(ep.get("family") or "") != str(fam):
+                    kept.append(line)
+                    continue
+                weak_legs = list(ep.get("weak_legs") or [])
+                strong_legs = list(ep.get("strong_legs") or [])
+                is_weak = closed_sid in weak_legs
+                is_strong = closed_sid in strong_legs
+                if not is_weak and not is_strong:
+                    kept.append(line)
+                    continue
+                weak_pnl = float(realized) if is_weak else None
+                strong_pnl = float(realized) if is_strong else None
+                if weak_pnl is None and strong_legs:
+                    # Prefer open strong uPnL sum when weak just closed.
+                    sp = 0.0
+                    n_sp = 0
+                    for sid in strong_legs:
+                        if sid in upnl:
+                            sp += upnl[sid]
+                            n_sp += 1
+                    if n_sp:
+                        strong_pnl = sp
+                if strong_pnl is None and weak_legs and is_strong:
+                    # Strong closed first — leave pending for weak settle.
+                    kept.append(line)
+                    continue
+                g = mbl.grade_episode(
+                    ep, strong_pnl=strong_pnl, weak_pnl=weak_pnl,
+                    whipsaw_cost=(None if ep.get("verdict") != mba.HOLD
+                                  else abs(float(realized))))
+                g["ts"] = time.time()
+                g["family"] = fam
+                g["closed_sid"] = closed_sid
+                with open(grades_path, "a") as fh:
+                    fh.write(json.dumps(g, default=str) + "\n")
+                graded_n += 1
+                ep["pending"] = False
+                ep["graded_ts"] = g["ts"]
+                kept.append(json.dumps(ep, default=str))
+                append_event(self.journal, {
+                    "type": "mixed_book_learn_graded",
+                    "family": fam, "label": g.get("label"),
+                    "score": g.get("score"), "verdict": g.get("verdict")})
+            if graded_n:
+                ep_path.write_text(
+                    "\n".join(kept) + ("\n" if kept else ""))
+                grades: list[dict] = []
+                if grades_path.is_file():
+                    for line in open(grades_path, errors="ignore"):
+                        try:
+                            grades.append(json.loads(line))
+                        except Exception:
+                            continue
+                art = mbl.build_artifact(
+                    grades,
+                    k=float(getattr(
+                        self.config, "mixed_book_learn_k", 20.0) or 20.0))
+                atomic_write_json(art_path, art)
+                append_event(self.journal, {
+                    "type": "mixed_book_learn_artifact",
+                    "n": art.get("n"),
+                    "delta_min": art.get("delta_min"),
+                    "kappa_min": art.get("kappa_min")})
+        except Exception as exc:
+            append_event(self.journal, {
+                "type": "mixed_book_learn_close_error",
+                "error": str(exc)[:160]})
 
     def _day_latched(self) -> bool:
         if not bool(getattr(self.config, "day_budget_latch_enabled", True)):
@@ -931,6 +1097,7 @@ class Harness:
                                     "type": "mixed_book_harvested",
                                     "semantic_id": _sid,
                                     **_mv})
+                                self._mba_learn_stamp(_mv)
                                 _mba_closed = True
                                 break
                             except Exception as _mba_exc:
@@ -949,6 +1116,7 @@ class Harness:
                                         "type": "mixed_book_tightened",
                                         "semantic_id": _sid,
                                         **_mv})
+                                    self._mba_learn_stamp(_mv)
                                 else:
                                     append_event(self.journal, {
                                         "type": "mixed_book_tighten_would",
@@ -969,6 +1137,7 @@ class Harness:
                                     "type": "mixed_book_hold",
                                     "semantic_id": _sid,
                                     **_mv})
+                                self._mba_learn_stamp(_mv)
                     if _mba_closed:
                         continue
                 # Cluster weak harvest (M3, 2026-11-30): MIXED family with
@@ -1260,6 +1429,8 @@ class Harness:
                         "edge_point": bracket.get("edge_point"),
                     } if bracket.get("formation_unit") else {}),
                 })
+                # Learn loop grade (fail-OPEN) — never blocks reconcile.
+                self._mba_learn_on_close(bracket)
         if changed:
             atomic_write_json(reg_path, reg)
         # B4 adoption + conveyor tick AFTER the registry write — adopt does
@@ -1822,6 +1993,60 @@ class Harness:
                         "type": "formation_breaker_block", "id": sig["id"],
                         "asset": sig["asset"], "side": sig["side"],
                         "coherence": sig.get("coherence"), **_brk_d})
+                return "resolved"
+        # Founding §12.3 / §12.1 / §12.2 LIVE company fascia (2026-12-01):
+        # anti-lock same-side refuse, index∪tech basket, cascade harvest
+        # anti-thesis refuse. Kills: PROP_ANTI_LOCK / PROP_INDEX_BASKET_GATE
+        # / PROP_HARVEST_FASCIA. Fail-OPEN on dark book_view / cascade.
+        if bool(getattr(self.config, "book_view_enabled", True)):
+            _hv_view = read_json(self.config.book_view_artifact, {}) or {}
+            _hv_sleeve = str(self.client.account_id or "acct1")
+            if bool(getattr(self.config, "anti_lock_enabled", True)):
+                _al_reason, _al_d = sal.anti_lock_verdict(
+                    True,
+                    bool(getattr(
+                        self.config, "anti_lock_block_enabled", True)),
+                    _hv_view, _hv_sleeve, sig.get("side"),
+                    now=_now,
+                    min_sleeves=int(getattr(
+                        self.config, "anti_lock_min_sleeves", 3) or 3))
+                if _al_d.get("warn"):
+                    append_event(self.journal, {
+                        "type": "anti_lock_warn", "id": sig["id"],
+                        "asset": sig.get("asset"), "side": sig.get("side"),
+                        "coherence": sig.get("coherence"), **_al_d})
+                if _al_reason:
+                    append_event(self.journal, {
+                        "type": "anti_lock_block", "id": sig["id"],
+                        "asset": sig.get("asset"), "side": sig.get("side"),
+                        "coherence": sig.get("coherence"),
+                        "reason": _al_reason, **_al_d})
+                    return "resolved"
+            if bool(getattr(self.config, "index_basket_enabled", True)):
+                _ibc = ib.company_index_basket_verdict(
+                    True, sig.get("asset") or "", sig.get("side"),
+                    _hv_view, _hv_sleeve, now=_now)
+                if _ibc:
+                    append_event(self.journal, {
+                        "type": "index_basket_company_block",
+                        "id": sig["id"], "asset": sig.get("asset"),
+                        "side": sig.get("side"),
+                        "coherence": sig.get("coherence"),
+                        "reason": _ibc})
+                    return "resolved"
+        if bool(getattr(self.config, "harvest_fascia_enabled", True)):
+            _harv = csh.harvest_admission_verdict(
+                True, sig.get("asset") or "", sig.get("side"),
+                str(getattr(self.config, "asset_class", "all") or "all"),
+                self._hl_cascade_scores() if hasattr(
+                    self, "_hl_cascade_scores") else None,
+                float(getattr(
+                    self.config, "harvest_fascia_floor", 0.75) or 0.75))
+            if _harv:
+                append_event(self.journal, {
+                    "type": "harvest_fascia_block", "id": sig["id"],
+                    "asset": sig.get("asset"), "side": sig.get("side"),
+                    "coherence": sig.get("coherence"), "reason": _harv})
                 return "resolved"
         # Formation tag (draft board, telemetry): would-be unit + edge point
         # ride the tap/registry/close events so the war council can grade

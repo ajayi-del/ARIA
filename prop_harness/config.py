@@ -395,6 +395,20 @@ class PropConfig:
     # PROP_FORMATION_BREAKER=0 → legacy.
     formation_breaker_enabled: bool = True
     formation_breaker_threshold_usd: float = -250.0
+    # Founding §12.3 anti-lock (2026-12-01 LIVE): ≥min fresh sleeves net
+    # same side → refuse another same-side admit. PROP_ANTI_LOCK=0 kill.
+    # PROP_ANTI_LOCK_BLOCK=0 → census/warn journal only (legacy soft).
+    anti_lock_enabled: bool = True
+    anti_lock_block_enabled: bool = True
+    anti_lock_min_sleeves: int = 3
+    # Founding §12.1 index OR tech-individuals never both same side.
+    # Sleeve + company book_view. PROP_INDEX_BASKET_GATE=0 kill.
+    index_basket_enabled: bool = True
+    # Founding §12.2 harvest fascia LIVE on real signals: cascade stress
+    # refuses equity longs + metal shorts. Never invents entries.
+    # PROP_HARVEST_FASCIA=0 kill.
+    harvest_fascia_enabled: bool = True
+    harvest_fascia_floor: float = 0.75
     # Rung ladder (tighten-only): scrape day (realized ≤ −0.5×budget or
     # ≥2 loss latches) → 0.70×; CAUTIOUS band → 0.85× admitted risk.
     # R4/R5 are stamp-only (would_rung) — never raise risk without GO.
@@ -1040,6 +1054,12 @@ class PropConfig:
             formation_breaker_enabled=b("FORMATION_BREAKER", True),
             formation_breaker_threshold_usd=f(
                 "FORMATION_BREAKER_THRESHOLD_USD", -250.0),
+            anti_lock_enabled=b("ANTI_LOCK", True),
+            anti_lock_block_enabled=b("ANTI_LOCK_BLOCK", True),
+            anti_lock_min_sleeves=i("ANTI_LOCK_MIN_SLEEVES", 3),
+            index_basket_enabled=b("INDEX_BASKET_GATE", True),
+            harvest_fascia_enabled=b("HARVEST_FASCIA", True),
+            harvest_fascia_floor=f("HARVEST_FASCIA_FLOOR", 0.75),
             rung_tighten_enabled=b("RUNG_TIGHTEN", True),
             veto_ttl_sweep_enabled=b("VETO_TTL_SWEEP", True),
             loss_veto_winddown_guard_enabled=b("LOSS_VETO_WINDDOWN_GUARD",

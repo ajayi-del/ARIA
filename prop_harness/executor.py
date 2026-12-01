@@ -24,6 +24,7 @@ from .brains import act_backoff as ab
 from .brains import cost_move_gate as cmg
 from .brains import crypto_comove as ccm
 from .brains import family_opposite as fopp
+from .brains import index_basket as ib
 from .brains import early_tighten_gate as etg
 from .brains import offense_state as ofs
 from .brains import eval_profile as ep
@@ -109,6 +110,10 @@ class ProprExecutor:
         # every tick (open_brackets → _registry), so stamps ON the bracket
         # dict die at tick end unless persisted. Process-local survives.
         self._arbiter_fails: dict[str, dict] = {}
+        # MFP trigger-direction cooloff (fee-bleed brake). Process-local.
+        self._trigger_cooloff: dict[str, float] = {}
+        self._resize_cooloff_log_ts: dict[str, float] = {}
+        self._resize_markside_log_ts: dict[str, float] = {}
         self.lineage_path = config.state_root / "rebuild_lineages.json"
         # Injected by the Harness (HL mark plane) for the A3 clip-abort and
         # the B-part rebuild stale/reprice reads. None → those reads abstain.
@@ -502,11 +507,16 @@ class ProprExecutor:
             p1 = self.client.place_orders(
                 {"orders": [entry_order], "orderGroupId": group_id})
         except _VENUE_API_ERROR as exc:
-            self.budget.release(risk_usd, 0.0)
+            realized = self._mfp_flattened_realized(asset, t0, exc)
+            self.budget.release(risk_usd, realized)
+            self._note_trigger_reject(asset, exc)
             append_event(self.journal, {
                 "type": "bracket_place_rejected", "semantic_id": sid,
                 "asset": asset, "side": side, "phase": "maker_entry",
                 "error": str(exc), "status_code": exc.status_code,
+                "realized_booked": realized,
+                **self._reject_geometry_context(asset, stop),
+                **self._err_extra(exc),
             })
             return None, {"reason": f"place rejected: {exc}"}
         except _VENUE_UNKNOWN as exc:
@@ -552,6 +562,19 @@ class ProprExecutor:
                     "wait_s": round(fill_s, 2),
                 })
                 return None, {"reason": "maker_entry_unfilled_standdown"}
+            # Stale-geometry abort (fee-bleed): re-validate stop vs mark
+            # before taker chase on MFP.
+            if str(getattr(self.config, "venue", "propr") or "").lower() == "mfp":
+                td_refuse = self._mfp_trigger_preflight(
+                    asset, side, stop, sid, stage="taker_fallback")
+                if td_refuse:
+                    self.budget.release(risk_usd, 0.0)
+                    append_event(self.journal, {
+                        "type": "maker_entry_unfilled_taker_abort",
+                        "semantic_id": sid, "asset": asset, "side": side,
+                        "wait_s": round(fill_s, 2), "reason": td_refuse,
+                    })
+                    return None, {"reason": td_refuse}
             fb_ts = int(time.time() * 1000)
             fb_body = build_bracket(
                 account_id=self.client.account_id, asset=asset, side=side,
@@ -562,11 +585,16 @@ class ProprExecutor:
             try:
                 placed = self.client.place_orders(fb_body)
             except _VENUE_API_ERROR as exc:
-                self.budget.release(risk_usd, 0.0)
+                realized = self._mfp_flattened_realized(asset, t0, exc)
+                self.budget.release(risk_usd, realized)
+                self._note_trigger_reject(asset, exc)
                 append_event(self.journal, {
                     "type": "bracket_place_rejected", "semantic_id": sid,
                     "asset": asset, "side": side, "phase": "taker_fallback",
                     "error": str(exc), "status_code": exc.status_code,
+                    "realized_booked": realized,
+                    **self._reject_geometry_context(asset, stop),
+                    **self._err_extra(exc),
                 })
                 return None, {"reason": f"place rejected: {exc}"}
             except _VENUE_UNKNOWN as exc:
@@ -776,6 +804,14 @@ class ProprExecutor:
                         and family_of(held["asset"]) == fam):
                     return self._reject(
                         sid, f"family cap: {fam} {side} held by {held['asset']}")
+        # Founding §12.1 index OR tech-individuals LIVE (2026-12-01).
+        # Sleeve-local; company path lives in main on book_view.
+        # PROP_INDEX_BASKET_GATE=0 kill.
+        _ib_reason = ib.index_basket_verdict(
+            bool(getattr(self.config, "index_basket_enabled", True)),
+            asset, side, open_now)
+        if _ib_reason:
+            return self._reject(sid, _ib_reason)
         # Family opposite earned-flip (2026-11-30): coh vs book_coh +
         # same-PnL kappa — not blind refuse (trend can change).
         opp_reason, opp_detail = fopp.family_opposite_verdict(
@@ -1105,6 +1141,12 @@ class ProprExecutor:
                      f"> {self.config.eval_margin_cap_frac:.0%} of equity "
                      f"${equity:.2f} (lev {ep.leverage_for(asset)}x)")
 
+        # MFP trigger-direction preflight — refuse before ANY order fires.
+        if str(getattr(self.config, "venue", "propr") or "").lower() == "mfp":
+            td_refuse = self._mfp_trigger_preflight(asset, side, stop, sid)
+            if td_refuse:
+                return self._reject(sid, td_refuse)
+
         maker_meta: dict[str, Any] = {}
         maker_used = (entry_type == "market" and bool(getattr(
             self.config, "maker_entry_enabled", False)))
@@ -1141,13 +1183,19 @@ class ProprExecutor:
             try:
                 placed = self.client.place_orders(body)
             except _VENUE_API_ERROR as exc:
-                # 4xx reject (429/geometry): the batch does NOT exist venue-side.
-                # Release the committed risk or the phantom latches the day budget.
-                self.budget.release(risk_usd, 0.0)
+                # 4xx reject (429/geometry): the batch does NOT exist venue-side
+                # unless MFP flatten-at-birth already round-tripped the entry.
+                realized = self._mfp_flattened_realized(
+                    asset, ts_ms / 1000.0, exc)
+                self.budget.release(risk_usd, realized)
+                self._note_trigger_reject(asset, exc)
                 append_event(self.journal, {
                     "type": "bracket_place_rejected", "semantic_id": sid,
                     "asset": asset, "side": side,
                     "error": str(exc), "status_code": exc.status_code,
+                    "realized_booked": realized,
+                    **self._reject_geometry_context(asset, stop),
+                    **self._err_extra(exc),
                 })
                 return BracketResult(ok=False, semantic_id=sid,
                                      reason=f"place rejected: {exc}")
@@ -3388,3 +3436,125 @@ class ProprExecutor:
                     "error": str(exc),
                 })
         append_event(self.journal, {"type": "flatten_all", "reason": reason})
+
+    def _err_extra(self, exc: Exception) -> dict:
+        """rule_id + raw venue body on reject rows (MFP). Kill via
+        PROP_MFP_JOURNAL_FULL_ERROR=0 → legacy string-only."""
+        if (str(getattr(self.config, "venue", "propr") or "").lower() != "mfp"
+                or not bool(getattr(self.config, "mfp_journal_full_error",
+                                    True))):
+            return {}
+        out: dict[str, Any] = {}
+        rid = getattr(exc, "rule_id", None)
+        if rid:
+            out["rule_id"] = str(rid)
+        body = getattr(exc, "raw_body", None)
+        if body:
+            out["venue_body"] = str(body)[:300]
+        return out
+
+    def _reject_geometry_context(self, asset: str, stop) -> dict:
+        """Reject rows carry stop + venue mark at reject time."""
+        out: dict[str, Any] = {}
+        try:
+            out["stop"] = float(stop)
+        except (TypeError, ValueError):
+            pass
+        try:
+            mark = self.client.mark(asset)
+            if mark is not None:
+                out["mark_at_reject"] = float(mark)
+        except Exception:
+            pass
+        return out
+
+    def _note_trigger_reject(self, asset: str, exc: Exception) -> None:
+        """Latch per-asset cooloff on trigger-direction / exit-direction."""
+        if str(getattr(self.config, "venue", "propr") or "").lower() != "mfp":
+            return
+        rid = str(getattr(exc, "rule_id", "") or "")
+        if rid not in ("trigger-direction", "exit-direction"):
+            return
+        cd = float(getattr(self.config, "mfp_trigger_reject_cooloff_s", 600.0)
+                   or 0.0)
+        if cd <= 0:
+            return
+        self._trigger_cooloff[str(asset)] = time.time() + cd
+        append_event(self.journal, {
+            "type": "trigger_direction_cooloff_armed",
+            "asset": asset, "cooloff_s": cd, "rule_id": rid})
+
+    def _mfp_trigger_preflight(self, asset: str, side: str, stop,
+                               sid: str, *, stage: str = "birth"
+                               ) -> str | None:
+        """Refuse before any order when stop is wrong-side of venue mark
+        (fee-bleed class). Dark mark fails open. Kill:
+        PROP_MFP_TRIGGER_PREFLIGHT=0."""
+        if str(getattr(self.config, "venue", "propr") or "").lower() != "mfp":
+            return None
+        if not bool(getattr(self.config, "mfp_trigger_preflight", True)):
+            return None
+        until = float(self._trigger_cooloff.get(str(asset)) or 0.0)
+        if time.time() < until:
+            append_event(self.journal, {
+                "type": "bracket_place_preflight_refuse",
+                "semantic_id": sid, "asset": asset, "side": side,
+                "stage": stage, "reason": "trigger_direction_cooloff",
+                "cooloff_remaining_s": round(until - time.time(), 1)})
+            return (f"trigger_direction_cooloff {asset} "
+                    f"({int(until - time.time())}s left)")
+        try:
+            mark = self.client.mark(asset)
+            mark_f = float(mark) if mark is not None else None
+        except Exception:
+            mark_f = None
+        if mark_f is None or mark_f <= 0:
+            return None
+        try:
+            stop_f = float(stop)
+        except (TypeError, ValueError):
+            return None
+        bad = ((side == "sell" and stop_f <= mark_f)
+               or (side == "buy" and stop_f >= mark_f))
+        if bad:
+            append_event(self.journal, {
+                "type": "bracket_place_preflight_refuse",
+                "semantic_id": sid, "asset": asset, "side": side,
+                "stage": stage, "reason": "trigger_direction",
+                "mark": mark_f, "stop": stop_f})
+            return (f"trigger_direction preflight: {side} stop {stop_f} "
+                    f"vs mark {mark_f}")
+        band_bps = float(getattr(self.config, "mfp_trigger_min_gap_bps",
+                                 20.0) or 0.0)
+        if band_bps > 0:
+            gap_bps = abs(stop_f - mark_f) / mark_f * 10000.0
+            if gap_bps < band_bps:
+                append_event(self.journal, {
+                    "type": "bracket_place_preflight_refuse",
+                    "semantic_id": sid, "asset": asset, "side": side,
+                    "stage": stage, "reason": "trigger_min_gap",
+                    "mark": mark_f, "stop": stop_f,
+                    "gap_bps": round(gap_bps, 2),
+                    "min_gap_bps": band_bps})
+                return (f"trigger_min_gap preflight: {side} stop {stop_f} "
+                        f"vs mark {mark_f} gap {gap_bps:.1f}bps "
+                        f"< {band_bps:.1f}bps")
+        return None
+
+    def _mfp_flattened_realized(self, asset: str, since_ts: float,
+                                exc: Exception) -> float:
+        """Fee-honest realized after flatten-at-birth reject."""
+        if not getattr(exc, "flattened", False):
+            return 0.0
+        try:
+            net = self.client.recent_closed_realized(asset, since_ts)
+        except Exception:
+            net = None
+        if net is None:
+            append_event(self.journal, {
+                "type": "flatten_fee_observe_failed", "asset": asset})
+            return 0.0
+        append_event(self.journal, {
+            "type": "flatten_fee_booked", "asset": asset,
+            "realized_net": round(net, 6)})
+        return net
