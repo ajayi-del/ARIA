@@ -339,7 +339,8 @@ class TestConfigParse:
         cfg = PropConfig.from_env()
         assert cfg.live_peak_lock_enabled is False
         assert cfg.live_peak_lock_min_floor_usd == 20.0
-        assert cfg.live_peak_lock_rungs_r == "0.5:0.5,1.0:0.75"
+        assert cfg.live_peak_lock_rungs_r == (
+            "0.5:0.50,0.75:0.40,1.0:0.50,1.5:0.55,2.5:0.65,4.0:0.75")
 
     def test_env_binds(self, monkeypatch, tmp_path):
         monkeypatch.setenv("PROP_STATE_ROOT", str(tmp_path))

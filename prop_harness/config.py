@@ -233,7 +233,11 @@ class PropConfig:
     # USD rungs ($30+) are unreachable on $7-risk NS tickets — 0 arms
     # Progressive mid-hill (2026-11-30): close 0.5→1.0R 50%-lock scatter.
     # Empty → legacy USD rungs bit-for-bit.
-    live_peak_lock_rungs_r: str = "0.5:0.5,0.65:0.60,0.85:0.70,1.0:0.80"
+    # Zone-1 Mid + Zone-2 right-tail (2026-12-01). Was denser 80%@1.0R.
+    live_peak_lock_rungs_r: str = (
+        "0.5:0.50,0.75:0.40,1.0:0.50,1.5:0.55,2.5:0.65,4.0:0.75")
+    live_peak_atr_k: float = 1.25
+    fee_be_mult: float = 2.2
     # ATS-251 waiver: R-path floor ≥ live uPnL after offense shrink used
     # to skip forever (giveback walked to 0). True → lock frac × live
     # uPnL instead of skipping. False → legacy skip (kill switch).
@@ -983,7 +987,9 @@ class PropConfig:
                 "LIVE_PEAK_LOCK_MIN_FLOOR_USD", 20.0),
             live_peak_lock_rungs_r=os.environ.get(
                 "PROP_LIVE_PEAK_LOCK_RUNGS_R",
-                "0.5:0.5,0.65:0.60,0.85:0.70,1.0:0.80"),
+                "0.5:0.50,0.75:0.40,1.0:0.50,1.5:0.55,2.5:0.65,4.0:0.75"),
+            live_peak_atr_k=f("LIVE_PEAK_ATR_K", 1.25),
+            fee_be_mult=f("FEE_BE_MULT", 2.2),
             live_peak_lock_upnl_waiver=b("LIVE_PEAK_LOCK_UPNL_WAIVER", True),
             # MFP default-on: Mid/park tickets must lock; PROP_*=0 kills.
             live_peak_lock_residual_floor=(

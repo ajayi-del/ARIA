@@ -173,6 +173,44 @@ class ProprExecutor:
             })
         return False
 
+    def _peer_mfe_r(self, asset: Any) -> float | None:
+        """Max peer mfe_peak_r for the same asset from book_view (twins)."""
+        if not bool(getattr(self.config, "book_view_enabled", True)):
+            return None
+        try:
+            from .brains import book_view as bv
+            from .io.journal import read_json
+            view = read_json(self.config.book_view_artifact, {}) or {}
+            own = str(self.client.account_id or "acct1")
+            company = bv.company_overlap(view, own, time.time())
+            want = str(asset or "").strip().upper()
+            peer_best: float | None = None
+            sleeves = (view.get("sleeves") or {}) if isinstance(view, dict) else {}
+            for twin in (company.get("twin") or []):
+                if not isinstance(twin, dict):
+                    continue
+                if str(twin.get("asset") or "").strip().upper() != want:
+                    continue
+                other = sleeves.get(str(twin.get("other_sleeve") or ""))
+                if not isinstance(other, dict):
+                    continue
+                for row in (other.get("exposure") or []):
+                    if not isinstance(row, dict) or row.get("intent"):
+                        continue
+                    if str(row.get("asset") or "").strip().upper() != want:
+                        continue
+                    try:
+                        mfe = float(row.get("mfe_peak_r"))
+                    except (TypeError, ValueError):
+                        continue
+                    if mfe != mfe:
+                        continue
+                    if peer_best is None or mfe > peer_best:
+                        peer_best = mfe
+            return peer_best
+        except Exception:
+            return None
+
     def _offense_apex(self, state: dict | None, bracket: dict) -> bool:
         """Sticky-apex ownership for this seat/asset under twin_hot."""
         if not bool(getattr(self.config, "offense_sticky_apex_enabled", True)):
@@ -182,6 +220,7 @@ class ProprExecutor:
             seat_is_primary=bool(getattr(
                 self.config, "offense_apex_primary", False)),
             own_mfe_r=bracket.get("mfe_peak_r"),
+            peer_mfe_r=self._peer_mfe_r(bracket.get("asset")),
             enabled=bool(getattr(self.config, "offense_state_enabled", True)))
         return bool(v.get("is_apex", True))
 
@@ -1730,22 +1769,28 @@ class ProprExecutor:
         if not self._early_tighten_ok(bracket, "breakeven"):
             return False
         entry = bracket["entry_ref"]
+        fee_be = ep.fee_positive_be(
+            bracket.get("side"), entry,
+            fee_rate=float(getattr(self.config, "taker_fee_rate", 0.00045)
+                           or 0.00045),
+            mult=float(getattr(self.config, "fee_be_mult", 2.2) or 2.2))
+        trigger = str(fee_be if fee_be is not None else entry)
         venue_qty = Decimal(str(position.get("quantity") or "0"))
         if venue_qty <= 0:
             return False
         ok = self._stop_resize(
             bracket, venue_qty, str(position.get("positionId") or ""),
-            str(entry), stage="breakeven")
+            trigger, stage="breakeven")
         if ok is None or ok == "held":
             return False
         append_event(self.journal, {
             "type": "breakeven_armed" if ok else "breakeven_arm_failed",
             "semantic_id": sid, "asset": bracket.get("asset"),
-            "entry": str(entry)})
+            "entry": str(entry), "trigger": trigger, "fee_be": fee_be})
         if not ok:
             return False
         bracket["be_armed"] = True
-        bracket["current_stop"] = str(entry)
+        bracket["current_stop"] = trigger
         return True
 
     def arm_breakeven_from_mark(self, bracket: dict, position: dict,
@@ -1770,22 +1815,31 @@ class ProprExecutor:
             return False
         sid = bracket.get("semantic_id", "")
         entry = bracket["entry_ref"]
+        # Fee-positive BE (2026-12-01): exact entry guarantees -2×fee on
+        # hit. Lock on the profit side of entry by ~2.2× taker.
+        fee_be = ep.fee_positive_be(
+            bracket.get("side"), entry,
+            fee_rate=float(getattr(self.config, "taker_fee_rate", 0.00045)
+                           or 0.00045),
+            mult=float(getattr(self.config, "fee_be_mult", 2.2) or 2.2))
+        trigger = str(fee_be if fee_be is not None else entry)
         venue_qty = Decimal(str(position.get("quantity") or "0"))
         if venue_qty <= 0:
             return False
         ok = self._stop_resize(
             bracket, venue_qty, str(position.get("positionId") or ""),
-            str(entry), stage="breakeven_mark")
+            trigger, stage="breakeven_mark")
         if ok is None or ok == "held":
             return False
         append_event(self.journal, {
             "type": "breakeven_armed_mark" if ok else "breakeven_arm_mark_failed",
             "semantic_id": sid, "asset": bracket.get("asset"),
-            "entry": str(entry), "mark": mark})
+            "entry": str(entry), "trigger": trigger, "mark": mark,
+            "fee_be": fee_be})
         if not ok:
             return False
         bracket["be_armed"] = True
-        bracket["current_stop"] = str(entry)
+        bracket["current_stop"] = trigger
         return True
 
     def weak_mid_scratch(self, bracket: dict, position: dict,
@@ -3089,6 +3143,13 @@ class ProprExecutor:
                 self.config, "live_peak_lock_upnl_waiver", True)),
             residual_floor=bool(getattr(
                 self.config, "live_peak_lock_residual_floor", False)),
+            atr=bracket.get("atr") or bracket.get("atr_abs"),
+            atr_k=float(getattr(self.config, "live_peak_atr_k", 1.25)
+                        or 1.25),
+            fee_rate=float(getattr(self.config, "taker_fee_rate", 0.00045)
+                           or 0.00045),
+            fee_be_mult=float(getattr(self.config, "fee_be_mult", 2.2)
+                              or 2.2),
             detail_out=detail)
         if target is None:
             # Measure register: would-be R/USD arm blocked by through-mark
@@ -3171,6 +3232,18 @@ class ProprExecutor:
         if self.config.profile != "evaluation":
             return False
         if not isinstance(position, dict) or not isinstance(bracket, dict):
+            return False
+        # MFP single-owner TP (2026-12-01): resting take_limit rungs own
+        # the peel — stand down market offense_partial to kill double-peel
+        # + taker fee burn when mfp_tp_rungs > 0.
+        if (str(getattr(self.config, "venue", "propr") or "").lower() == "mfp"
+                and int(getattr(self.config, "mfp_tp_rungs", 0) or 0) > 0):
+            append_event(self.journal, {
+                "type": "offense_partial_standdown_mfp_tp",
+                "semantic_id": bracket.get("semantic_id"),
+                "asset": bracket.get("asset"),
+                "mfp_tp_rungs": int(self.config.mfp_tp_rungs),
+            })
             return False
         is_apex = self._offense_apex(state, bracket)
         plan = ofs.r_partial_verdict(

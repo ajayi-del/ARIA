@@ -1099,16 +1099,20 @@ def parse_rungs_r(raw: Any) -> tuple[tuple[float, float], ...] | None:
         out.append((t, fr))
     return tuple(sorted(out)) if out else None
 
-# live_peak stayed dark despite PROP_LIVE_PEAK_LOCK=1 + RUNGS_R in env.
-# Progressive mid-hill rungs (2026-11-30): gap 0.5→1.0R left trend MFE
-# at 50% lock while peel/BE already owned stop → would not_tighter forever
-# (INTC 0.68R). Close the scatter loophole — denser capture, not denser TP.
+# Right-tail seal (2026-12-01): Zone-1 Mid capture (0.5–1.0R) then
+# Zone-2 convexity (≥1.5R). The old denser ladder locked 80% at 1.0R —
+# 0.20R breathing room — and wick-killed 2R–5R runners. Zone-2 stays
+# loose until 1.5/2.5/4.0R and pairs with the ATR floor in the verdict.
 LIVE_PEAK_LOCK_RUNGS_R: tuple[tuple[float, float], ...] = (
     (0.5, 0.50),
-    (0.65, 0.60),
-    (0.85, 0.70),
-    (1.0, 0.80),
+    (0.75, 0.40),
+    (1.0, 0.50),
+    (1.5, 0.55),
+    (2.5, 0.65),
+    (4.0, 0.75),
 )
+LIVE_PEAK_ATR_K = 1.25
+FEE_BE_MULT = 2.2
 
 
 def ratchet_mfe_peak_usd_live(bracket: dict, upnl: Any) -> float | None:
@@ -1208,6 +1212,32 @@ def _live_peak_floor_usd(
     return float(floor_usd), detail
 
 
+def fee_positive_be(
+        side: Any, entry: Any, *,
+        fee_rate: float = 0.00045,
+        mult: float = FEE_BE_MULT,
+) -> float | None:
+    """Profit-side BE covering ~2.2× one-way taker (round-trip pad).
+
+    Buy → entry × (1 + mult×fee); sell → entry × (1 − mult×fee).
+    None on unparseable/zero entry.
+    """
+    e, fr = _f(entry), _f(fee_rate)
+    if e is None or fr is None or e <= 0:
+        return None
+    try:
+        m = float(mult)
+    except (TypeError, ValueError):
+        m = FEE_BE_MULT
+    pad = abs(e) * abs(m) * abs(fr)
+    s = str(side or "").lower()
+    if s in ("buy", "long"):
+        return e + pad
+    if s in ("sell", "short"):
+        return e - pad
+    return None
+
+
 def live_peak_lock_verdict(
         profile: str, bracket: dict, mark: Any, venue_qty: Any,
         live_upnl: Any, *,
@@ -1217,6 +1247,10 @@ def live_peak_lock_verdict(
         min_floor_usd: float = LIVE_PEAK_LOCK_MIN_FLOOR_USD,
         upnl_waiver_enabled: bool = True,
         residual_floor: bool = False,
+        atr: Any = None,
+        atr_k: float = LIVE_PEAK_ATR_K,
+        fee_rate: float = 0.00045,
+        fee_be_mult: float = FEE_BE_MULT,
         detail_out: dict | None = None,
 ) -> float | None:
     """Tighten-only stop locking a rung-fraction of the LIVE / R peak.
@@ -1296,6 +1330,52 @@ def live_peak_lock_verdict(
         target = entry + floor_usd / float(qty)
     else:
         return None
+    # Zone-2 ATR floor (2026-12-01): never tighter than k×ATR from mark,
+    # clamped ≥ fee-positive BE. Gives 1.0R Mid trades ~0.50R room and
+    # lets 3R runners survive wick noise without giving back past BE.
+    atr_f = _f(atr)
+    if atr_f is None:
+        atr_f = _f(bracket.get("atr") or bracket.get("atr_abs"))
+    fee_be = fee_positive_be(side, entry, fee_rate=fee_rate, mult=fee_be_mult)
+    try:
+        k = float(atr_k)
+    except (TypeError, ValueError):
+        k = LIVE_PEAK_ATR_K
+    if mark_f is not None and atr_f is not None and atr_f > 0 and k > 0:
+        if side == "buy":
+            atr_stop = mark_f - k * atr_f
+            capped = min(target, atr_stop)
+            if fee_be is not None:
+                capped = max(fee_be, capped)
+            if abs(capped - target) > 1e-12:
+                if detail_out is not None:
+                    detail_out["atr_floor_applied"] = True
+                    detail_out["peak_lock_raw"] = target
+                    detail_out["atr_stop"] = atr_stop
+                    detail_out["fee_be"] = fee_be
+                target = capped
+        elif side == "sell":
+            atr_stop = mark_f + k * atr_f
+            capped = max(target, atr_stop)
+            if fee_be is not None:
+                capped = min(fee_be, capped)
+            if abs(capped - target) > 1e-12:
+                if detail_out is not None:
+                    detail_out["atr_floor_applied"] = True
+                    detail_out["peak_lock_raw"] = target
+                    detail_out["atr_stop"] = atr_stop
+                    detail_out["fee_be"] = fee_be
+                target = capped
+    elif fee_be is not None:
+        # No ATR: still never place peak-lock below fee-BE on Mid arms.
+        if side == "buy" and target < fee_be:
+            target = fee_be
+            if detail_out is not None:
+                detail_out["fee_be_floor"] = True
+        elif side == "sell" and target > fee_be:
+            target = fee_be
+            if detail_out is not None:
+                detail_out["fee_be_floor"] = True
     # Universal through-mark guard (2026-11-24): the waiver (and the base
     # path) trust venue uPnL, which can disagree with the mark plane — a
     # stop placed through the current mark is an instant stop-out. Refuse

@@ -791,11 +791,31 @@ class Harness:
                     changed = True
                     continue
                 # Stamp uPnL for co-move underwater-flip shadow (book truth).
+                # MFP often posts unrealizedPnl="0" — derive from mark×qty
+                # so flip_predicate / mixed_book kappa_pnl stay alive.
                 if isinstance(pos, dict):
                     try:
                         upnl = float(pos.get("unrealizedPnl"))
                     except (TypeError, ValueError):
                         upnl = None
+                    if (str(getattr(self.config, "venue", "propr")
+                            or "").lower() == "mfp"
+                            and (upnl is None or upnl == 0.0)):
+                        try:
+                            _mfn = getattr(self, "_mark_fn", None) or getattr(
+                                self.executor, "mark_fn", None)
+                            _mk = _mfn(bracket["asset"]) if callable(_mfn) else None
+                            _en = float(bracket.get("entry_ref"))
+                            _qty = float(pos.get("quantity") or 0)
+                            if (_mk is not None and _en > 0 and _qty > 0
+                                    and bracket.get("side") in (
+                                        "buy", "long", "sell", "short")):
+                                if bracket.get("side") in ("buy", "long"):
+                                    upnl = (_mk - _en) * _qty
+                                else:
+                                    upnl = (_en - _mk) * _qty
+                        except Exception:
+                            pass
                     if upnl is not None and upnl == upnl:
                         prev = bracket.get("last_upnl")
                         bracket["last_upnl"] = upnl
@@ -2426,6 +2446,23 @@ class Harness:
                 asset=sig.get("asset"),
                 crypto_tp_tighten_enabled=bool(getattr(
                     self.config, "crypto_tp_tighten_enabled", True)))
+            # MFP resting-order cap (2026-12-01): wire dead mfp_tp_rungs —
+            # truncate + renormalize fracs so take_limit count ≤ N.
+            if (str(getattr(self.config, "venue", "propr") or "").lower()
+                    == "mfp"):
+                _n_tp = int(getattr(self.config, "mfp_tp_rungs", 3) or 0)
+                if _n_tp > 0 and len(ladder) > _n_tp:
+                    _kept = list(ladder[:_n_tp])
+                    try:
+                        _sum = sum(float(fr) for _, fr in _kept)
+                    except (TypeError, ValueError):
+                        _sum = 0.0
+                    if _sum > 0:
+                        ladder = tuple(
+                            (trig, str(float(fr) / _sum))
+                            for trig, fr in _kept)
+                    else:
+                        ladder = tuple(_kept)
         # Rung ladder (2026-11-19 state window, tighten-only): scrape day
         # (realized ≤ −0.5×budget or ≥2 loss latches) → 0.70×, CAUTIOUS
         # band → 0.85× admitted risk. R4/R5 are would-stamps only — never
