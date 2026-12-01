@@ -187,6 +187,21 @@ class TestFamilyCap:
                                entry_ref=2.0, stop_price=2.04)
         assert res.ok, res.reason
 
+    def test_index_basket_xyz100_blocks_nvda_same_side(self, tmp_path):
+        # Sleeve-local §12.1: XYZ100 (index) vs NVDA (equity_semis) is
+        # NOT family_cap (different families) — index_basket is the
+        # unique gate. Opposite side stays legal.
+        client = _Client()
+        ex = _executor(tmp_path, client, mixed_book_arbiter_enabled=False)
+        self._hold(ex, "xyz:XYZ100", "buy", 20000.0, 19600.0)
+        res = ex.place_bracket("xyz:NVDA", "buy", risk_usd=5.0,
+                               entry_ref=200.0, stop_price=196.0)
+        assert not res.ok
+        assert res.reason == "index_basket: xyz:XYZ100 vs xyz:NVDA"
+        res_opp = ex.place_bracket("xyz:NVDA", "sell", risk_usd=5.0,
+                                   entry_ref=200.0, stop_price=204.0)
+        assert res_opp.ok, res_opp.reason
+
 
 class TestFamilyMap:
     def test_known_assets(self):
