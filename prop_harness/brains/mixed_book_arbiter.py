@@ -167,6 +167,10 @@ def account_rung_threshold_mult(account_rung: Any) -> tuple[float, float]:
     return 1.00, 1.00
 
 
+# E4 cortex soft prior (consciousness). Default weight small; 0 = off path.
+W_TIER_PRIOR = 0.10
+
+
 def dominance_score(
         leg: dict,
         *,
@@ -176,12 +180,17 @@ def dominance_score(
         w_rung: float = W_RUNG,
         w_age: float = W_AGE,
         w_mae: float = W_MAE,
+        w_tier: float = 0.0,
 ) -> float:
     """Multi-criteria dominance score.
 
     Higher = stronger thesis (signal, continuous MFE, discrete rung proof,
     tenure, less adverse excursion). Missing evidence → 0 for that
     component (fail-closed: absence ≠ strength).
+
+    E4: when ``w_tier>0`` and leg carries ``dominant_tier`` birth stamp,
+    add a small Schelling bump (cortex-backed thesis). Dark stamp (stock
+    common) → no bump / fail-OPEN bit-for-bit with pre-E4.
     """
     coh = _f(leg.get("coherence_at_entry"))
     if coh is None:
@@ -204,7 +213,15 @@ def dominance_score(
     mae_abs = min(abs(float(mae or 0)), 1.0)
     mae_term = w_mae * mae_abs
 
-    return coh_term + mfe_term + rung_term + age_term - mae_term
+    tier_term = 0.0
+    try:
+        wt = float(w_tier or 0.0)
+    except (TypeError, ValueError):
+        wt = 0.0
+    if wt > 0 and str(leg.get("dominant_tier") or "").strip():
+        tier_term = wt
+
+    return coh_term + mfe_term + rung_term + age_term - mae_term + tier_term
 
 
 def side_dominance(
@@ -217,6 +234,7 @@ def side_dominance(
         w_rung: float = W_RUNG,
         w_age: float = W_AGE,
         w_mae: float = W_MAE,
+        w_tier: float = 0.0,
 ) -> tuple[float, float, int]:
     """Risk-weighted dominance of one side. Returns (D, total_risk, n_legs)."""
     num = 0.0
@@ -233,7 +251,7 @@ def side_dominance(
         d = dominance_score(
             leg, now=now,
             w_coh=w_coh, w_mfe=w_mfe, w_rung=w_rung,
-            w_age=w_age, w_mae=w_mae)
+            w_age=w_age, w_mae=w_mae, w_tier=w_tier)
         num += r * d
         den += r
         n += 1
@@ -257,6 +275,7 @@ def mixed_book_verdict(
         w_rung: float = W_RUNG,
         w_age: float = W_AGE,
         w_mae: float = W_MAE,
+        w_tier: float = 0.0,
 ) -> list[dict[str, Any]]:
     """Per-family mixed-book verdicts across the open book.
 
@@ -266,6 +285,7 @@ def mixed_book_verdict(
 
     Empty list = no mixed books or all below threshold (legacy behavior).
     Kill: enabled=False → [].
+    w_tier>0 (E4): cortex-stamped legs get Schelling bump.
     """
     if not enabled or not open_brackets:
         return []
@@ -274,7 +294,8 @@ def mixed_book_verdict(
     kappa_eff = float(kappa_min) * float(k_mult)
     delta_eff = float(delta_min) * float(d_mult)
     w_kwargs = dict(
-        w_coh=w_coh, w_mfe=w_mfe, w_rung=w_rung, w_age=w_age, w_mae=w_mae)
+        w_coh=w_coh, w_mfe=w_mfe, w_rung=w_rung, w_age=w_age, w_mae=w_mae,
+        w_tier=w_tier)
 
     # Group by family
     families: dict[str, list[dict]] = {}

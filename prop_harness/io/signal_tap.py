@@ -250,12 +250,16 @@ class SignalTap:
                  seen_confirm_enabled: bool = True,
                  ttl_prune_enabled: bool = True,
                  skew_guard_enabled: bool | None = None,
-                 allow_sides: frozenset[str] | None = None):
+                 allow_sides: frozenset[str] | None = None,
+                 tap_arbiter_meta_enabled: bool = True):
         # asset_class (Governor 2026-11-07 sleeve split): "crypto" keeps only
         # non-xyz: assets, "tradfi" keeps only xyz: assets, "all" = bit-for-bit.
         if asset_class not in ("all", "crypto", "tradfi"):
             raise ValueError(f"bad asset_class {asset_class!r}")
         self.asset_class = asset_class
+        # E0: forward dominant_tier/arbiter_rule/regime when outbox carries
+        # them. PROP_TAP_ARBITER_META=0 → ATR-only legacy. Stock often dark.
+        self.tap_arbiter_meta_enabled = bool(tap_arbiter_meta_enabled)
         # families (Governor 2026-11-08 two-turbo partition): when set, only
         # assets whose theme family is listed pass — each family lives on
         # exactly one account so the family cap's one-representative rule
@@ -542,6 +546,32 @@ class SignalTap:
                 "atr": rec.get("atr") or rec.get("atr_abs"),
                 "atr_pct": rec.get("atr_pct"),
             })
+            # E0 consciousness: forward SignalArbiter meta when present.
+            # Stock outbox often dark — omit keys (fail-OPEN), never invent.
+            if getattr(self, "tap_arbiter_meta_enabled", True):
+                _meta_hit = False
+                for _mk, _rk in (
+                        ("dominant_tier", "dominant_tier"),
+                        ("arbiter_rule", "arbiter_rule"),
+                        ("suppressed_n", "suppressed_n"),
+                        ("regime", "regime"),
+                        ("cascade_z", "cascade_z"),
+                ):
+                    _v = rec.get(_rk)
+                    if _v is None or _v == "":
+                        continue
+                    signals[-1][_mk] = _v
+                    _meta_hit = True
+                if _meta_hit:
+                    events.append({
+                        "type": "arbiter_meta_received",
+                        "id": rec["id"],
+                        "symbol": rec["symbol"],
+                        "dominant_tier": signals[-1].get("dominant_tier"),
+                        "arbiter_rule": signals[-1].get("arbiter_rule"),
+                        "suppressed_n": signals[-1].get("suppressed_n"),
+                        "regime": signals[-1].get("regime"),
+                    })
             # L7: the anchor tracks the newest ACCEPTED row only — expired /
             # filtered / duplicate rows never move it (replay safety).
             if self.skew_guard_enabled:

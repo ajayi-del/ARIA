@@ -40,6 +40,7 @@ from .brains import time_stop as ts_mod
 from .brains import cluster_weak_harvest as cwh
 from .brains import coh_retreat as cr
 from .brains import venue_trend_z as vtz
+from .brains import arbiter_edge as aedge
 from .brains import mixed_book_arbiter as mba
 from .brains import mixed_book_learn as mbl
 from .brains import harvest_basket_tp as hbt
@@ -306,7 +307,10 @@ class Harness:
                               # Army: longs-only hold seat / shorts on archer.
                               allow_sides=parse_allow_sides(
                                   getattr(self.config, "allow_sides", "")
-                                  or ""))
+                                  or ""),
+                              # E0: forward arbiter meta when outbox has it.
+                              tap_arbiter_meta_enabled=bool(getattr(
+                                  config, "tap_arbiter_meta_enabled", True)))
                     if config.outbox_enabled else None)
         _is_mfp = getattr(config, "venue", "propr") == "mfp"
         self.hl_marks = (None if _is_mfp else
@@ -335,9 +339,14 @@ class Harness:
         self._hl_live_logged = False
         # Venue-mark windowed z (MFP abort sense). Cap ≈ 3× window so
         # trend_z has sample room; oldest dropped. Fail-OPEN when thin.
+        # E2: persist hist+phases+family cooloffs across boot (no amnesia).
         self._venue_mark_hist: dict[str, deque] = {}
+        self._venue_trend_phases: dict[str, dict] = {}
+        self._venue_family_cooloffs: dict[str, float] = {}
         self._venue_trend_abort_ts: dict[str, float] = {}
+        self._venue_trend_persist_ts = 0.0
         self._mba_hold_ts: dict[str, float] = {}
+        self._boot_venue_trend_state()
         self._next: dict[str, float] = {}
         self._boot_replay_event: dict | None = None
         # Tradfi owner hot-cursor (Graph 7): rewind once at construct so the
@@ -1129,16 +1138,41 @@ class Harness:
                             self._push_venue_mark(
                                 bracket["asset"], _vmark)
                         _vrow = self._venue_trend_row(bracket["asset"])
+                        _vph = self._trend_phase_for(
+                            bracket["asset"], now=time.time())
                         _vab = vtz.abort_check(
                             _vrow, bracket.get("side"),
                             threshold=float(getattr(
                                 self.config, "venue_trend_abort_score",
                                 0.75) or 0.75))
+                        # E2: TRIGGER = would_* only (Case A first-tick);
+                        # EXPANSION+ arms real abort. Lifecycle OFF = legacy.
+                        # LIVE E2: TRIGGER journals only; EXPANSION+ aborts.
+                        # Kill ACTUATE=0 → legacy hot-threshold abort.
+                        _life_on = bool(getattr(
+                            self.config,
+                            "venue_trend_lifecycle_enabled", True))
+                        _life_act = _life_on and bool(getattr(
+                            self.config,
+                            "venue_trend_lifecycle_actuate", True))
+                        if (_vab is not None and _life_act
+                                and not vtz.abort_armed(_vph, _life_on)):
+                            _vab_shadow = dict(_vab)
+                            _vab_shadow["phase"] = (
+                                (_vph or {}).get("phase")
+                                or vtz.PHASE_TRIGGER)
+                            _vab = None  # TRIGGER: no act
+                        else:
+                            _vab_shadow = None
                     except Exception:
                         _vab = None
-                    if _vab is not None:
+                        _vab_shadow = None
+                        _vph = None
+                    _vab_journal = _vab or _vab_shadow
+                    if _vab_journal is not None:
                         _vab_key = (
-                            f"{bracket.get('asset')}:{_vab['dir']}")
+                            f"{bracket.get('asset')}:"
+                            f"{_vab_journal['dir']}")
                         _vab_now = time.time()
                         if (_vab_now - self._venue_trend_abort_ts.get(
                                 _vab_key, 0.0) >= 300.0):
@@ -1151,17 +1185,38 @@ class Harness:
                                 "side": bracket.get("side"),
                                 "mfe_peak_r": bracket.get("mfe_peak_r"),
                                 "risk_usd": bracket.get("risk_usd"),
-                                **_vab})
-                        if bool(getattr(
+                                "phase": ((_vph or {}).get("phase")
+                                          if _vph else None),
+                                **_vab_journal})
+                        if (_vab is not None and bool(getattr(
                                 self.config,
-                                "venue_trend_abort_enabled", True)):
+                                "venue_trend_abort_enabled", True))):
                             try:
                                 self.client.close_position(
                                     bracket["asset"])
+                                # Fear enacted → EXHAUSTION + family cooloff
+                                _post = self._trend_phase_for(
+                                    bracket["asset"], committed=True,
+                                    now=_vab_now)
+                                self._venue_family_cooloffs = (
+                                    vtz.family_refractory_arm(
+                                        self._venue_family_cooloffs,
+                                        bracket.get("family")
+                                        or family_of(bracket["asset"]),
+                                        (_post or {}).get("dir")
+                                        or _vab.get("dir"),
+                                        _vab_now,
+                                        ttl_s=float(getattr(
+                                            self.config,
+                                            "venue_trend_family_refractory_s",
+                                            600.0) or 600.0)))
+                                self._stamp_trend_phase_exit(bracket)
+                                self._persist_venue_trend_state(_vab_now)
                                 append_event(self.journal, {
                                     "type": "venue_trend_aborted",
                                     "semantic_id": bracket.get(
                                         "semantic_id"),
+                                    "phase": (_post or {}).get("phase"),
                                     **_vab})
                                 continue
                             except Exception as _vab_exc:
@@ -1173,6 +1228,7 @@ class Harness:
                 # Floor-coh underwater retreat (2026-11-30): park/archer
                 # or coh≤3.6 + mae≤−0.4R + never-proved → market close
                 # before the 4h time-stop. Kill PROP_COH_RETREAT=0.
+                # BOOK emotion (MAE/coh) — separate from tape abort above.
                 if bool(getattr(
                         self.config, "coh_retreat_enabled", True)):
                     try:
@@ -1386,6 +1442,17 @@ class Harness:
                                 "rung_id")
                         except Exception:
                             _arung = None
+                        _w_tier = (
+                            float(getattr(
+                                self.config, "mba_arbiter_prior_w", 0.10)
+                                or 0.10)
+                            if (bool(getattr(
+                                    self.config,
+                                    "mba_arbiter_prior_enabled", True))
+                                and bool(getattr(
+                                    self.config,
+                                    "mba_arbiter_prior_actuate", True)))
+                            else 0.0)
                         _mba_vs = mba.mixed_book_verdict(
                             True, _open_legs, now=time.time(),
                             kappa_min=float(_mba_lp["kappa_min"]),
@@ -1397,7 +1464,8 @@ class Harness:
                             w_mfe=float(_mba_lp["w_mfe"]),
                             w_rung=float(_mba_lp["w_rung"]),
                             w_age=float(_mba_lp["w_age"]),
-                            w_mae=float(_mba_lp["w_mae"]))
+                            w_mae=float(_mba_lp["w_mae"]),
+                            w_tier=_w_tier)
                     except Exception:
                         _mba_vs = []
                     _sid = bracket.get("semantic_id")
@@ -1965,6 +2033,47 @@ class Harness:
         if self.config.loss_veto_asset_grain_enabled:
             payload["schema"] = 2
         atomic_write_json(self.config.loss_veto_write_artifact, payload)
+        # E3: publish harness-local arbiter_edge (seat phase + optional
+        # cortex). Stock SoT = stamped fills; ARIA outbox not required.
+        self.publish_arbiter_edge(closed)
+
+    def publish_arbiter_edge(self, closed: list[dict] | None = None) -> None:
+        """E3/H1–H2 + H4 belief artifacts from stamped registry closes.
+
+        Never events.jsonl. Seat grain works when ARIA stock cortex dark.
+        Rows carry shrunk_net_r · n_eff · posterior (ATS-379).
+        """
+        if not bool(getattr(self.config, "arbiter_edge_enabled", True)):
+            return
+        try:
+            rows = closed
+            if rows is None:
+                reg = self.executor._registry() or {}
+                rows = [b for b in (reg.get("brackets") or [])
+                        if b.get("status") == "closed_external"]
+            for b in rows or []:
+                if not b.get("trend_phase_at_exit"):
+                    self._stamp_trend_phase_exit(b)
+            _min_n = int(getattr(self.config, "arbiter_edge_min_n", 5) or 5)
+            _epoch = float(getattr(
+                self.config, "cohort_epoch_ts", 0.0) or 0.0)
+            stats = aedge.build_edge_stats(
+                rows, min_n=_min_n, epoch_ts=_epoch)
+            art = aedge.make_artifact(stats)
+            atomic_write_json(self.config.arbiter_edge_artifact, art)
+            # H4 dedicated phase×side rollup (Case A serial abort learning).
+            pstats = aedge.build_phase_stats(
+                rows, min_n=_min_n, epoch_ts=_epoch)
+            atomic_write_json(
+                self.config.trend_phase_stats_artifact,
+                aedge.make_artifact(pstats, grain="phase_side"))
+        except Exception as _ae_exc:
+            try:
+                append_event(self.journal, {
+                    "type": "arbiter_edge_publish_error",
+                    "error": str(_ae_exc)[:160]})
+            except Exception:
+                return
 
     def publish_positions(self) -> None:
         mark_fn = getattr(self, "_mark_fn", None)
@@ -2246,6 +2355,75 @@ class Harness:
                 "type": opreload.OPPOSITE_RELOAD_BLOCK, "id": sig["id"],
                 "coherence": sig.get("coherence"), **_or_detail})
             return "resolved"
+        # E2 tape-emotion admission LIVE: EXPANSION veto + EXHAUSTION /
+        # family refractory. TRIGGER no act. Fail-OPEN when hist dark.
+        # Separate from BOOK retreat (coh_retreat / family_flip).
+        if (bool(getattr(self.config, "venue_trend_z_enabled", True))
+                and str(getattr(self.config, "venue", "")).lower()
+                == "mfp"
+                and bool(getattr(
+                    self.config, "venue_trend_lifecycle_actuate", True))):
+            try:
+                _adm_ph = self._trend_phase_for(sig["asset"], now=_now)
+                _life_on = bool(getattr(
+                    self.config, "venue_trend_lifecycle_enabled", True))
+                _exh = (vtz.exhaustion_reentry_block(_adm_ph, sig["side"])
+                        if _life_on else None)
+                if _exh is None:
+                    _exh = vtz.family_refractory_block(
+                        self._venue_family_cooloffs,
+                        family_of(sig["asset"]), sig["side"], _now)
+                if _exh is not None:
+                    append_event(self.journal, {
+                        "type": "venue_trend_refractory_block",
+                        "id": sig["id"], "asset": sig["asset"],
+                        "side": sig["side"],
+                        "coherence": sig.get("coherence"), **_exh})
+                    return "resolved"
+                _adm_vt = vtz.veto_check(
+                    self._venue_trend_row(sig["asset"]), sig["side"],
+                    threshold=float(getattr(
+                        self.config, "venue_trend_abort_score", 0.75)
+                        or 0.75))
+                if (_adm_vt is not None
+                        and vtz.abort_armed(_adm_ph, _life_on)):
+                    append_event(self.journal, {
+                        "type": "venue_trend_veto",
+                        "id": sig["id"], "asset": sig["asset"],
+                        "side": sig["side"],
+                        "phase": (_adm_ph or {}).get("phase"),
+                        "coherence": sig.get("coherence"), **_adm_vt})
+                    return "resolved"
+            except Exception:
+                pass
+        # E3 H0→H1→H2→H4 belief veto LIVE. Fail-OPEN dark. Never events.jsonl.
+        if (bool(getattr(self.config, "arbiter_edge_enabled", True))
+                and bool(getattr(
+                    self.config, "arbiter_edge_actuate", True))):
+            try:
+                _ae = aedge.veto_for_candidate(
+                    read_json(self.config.arbiter_edge_artifact, None),
+                    family=family_of(sig["asset"]),
+                    side=sig["side"],
+                    trend_phase=(
+                        (self._venue_trend_phases.get(sig["asset"])
+                         or {}).get("phase")),
+                    dominant_tier=sig.get("dominant_tier"),
+                    regime=sig.get("regime"),
+                    now=_now,
+                    loss_veto_artifact=read_json(
+                        self.config.loss_veto_artifact, None),
+                    phase_stats_artifact=read_json(
+                        self.config.trend_phase_stats_artifact, None))
+                if _ae is not None:
+                    append_event(self.journal, {
+                        "type": aedge.ARBITER_EDGE_BLOCK,
+                        "id": sig["id"], "asset": sig["asset"],
+                        "side": sig["side"],
+                        "coherence": sig.get("coherence"), **_ae})
+                    return "resolved"
+            except Exception:
+                pass
         # Company conflict block (Phase-2, CEO 2026-11-18 item 3b — LIVE,
         # Governor 2026-11-18): refuse a fresh entry when a peer sleeve
         # holds the OPPOSITE side of this asset. Fail-OPEN on stale peer
@@ -2946,17 +3124,30 @@ class Harness:
                     "coherence": sig.get("coherence"), "late": True,
                     **_tw2})
                 return "resolved"
+        # E1: birth trend phase stamp (QUIET if dark / lifecycle off).
+        _birth_phase = vtz.PHASE_QUIET
+        try:
+            _bps = self._trend_phase_for(sig["asset"], now=_now)
+            if isinstance(_bps, dict) and _bps.get("phase"):
+                _birth_phase = str(_bps["phase"])
+        except Exception:
+            _birth_phase = vtz.PHASE_QUIET
+        _sig_meta = {k: sig[k] for k in
+                     ("signal_id", "signal_ts", "epoch",
+                      "atr", "atr_abs", "atr_pct",
+                      "dominant_tier", "arbiter_rule", "suppressed_n",
+                      "cascade_z")
+                     if sig.get(k) is not None}
+        if sig.get("regime") is not None:
+            _sig_meta["regime_at_entry"] = sig.get("regime")
+        _sig_meta["trend_phase_at_entry"] = _birth_phase
         res = self.executor.place_bracket(
             asset=sig["asset"], side=sig["side"], risk_usd=risk,
             entry_ref=sig["entry_ref"], stop_price=sig["stop_price"],
             ladder=ladder, coherence=sig.get("coherence"),
             formation=_fm_tag,
-            # Envelope v2 ids ride the registry row (additive, executor
-            # :787-813); absent fields stay off legacy rows.
-            signal_meta=({k: sig[k] for k in
-                          ("signal_id", "signal_ts", "epoch",
-                           "atr", "atr_abs", "atr_pct")
-                          if sig.get(k) is not None} or None))
+            # Envelope v2 ids + E1 consciousness stamps ride the row.
+            signal_meta=(_sig_meta or None))
         _bc = sig.get("block_class") or "aria_exec"
         # HL1 would-veto + MFP venue-trend would-veto — BOTH LIVE on MFP
         # (cascade plane + venue z). xyz: HL lookup fails open; crypto hits.
@@ -2973,12 +3164,24 @@ class Harness:
         if (bool(getattr(self.config, "venue_trend_z_enabled", True))
                 and _venue_place == "mfp"):
             try:
+                _vt_row = self._venue_trend_row(sig["asset"])
+                _vt_ph = self._trend_phase_for(sig["asset"], now=_now)
                 _vt_wv = vtz.veto_check(
-                    self._venue_trend_row(sig["asset"]),
-                    sig["side"],
+                    _vt_row, sig["side"],
                     threshold=float(getattr(
                         self.config, "venue_trend_abort_score", 0.75)
                         or 0.75))
+                # LIVE: TRIGGER journals would_*; EXPANSION+ may veto.
+                # ACTUATE=0 → always arm (legacy hot abort at place).
+                _life_on = bool(getattr(
+                    self.config, "venue_trend_lifecycle_enabled", True))
+                _life_act = _life_on and bool(getattr(
+                    self.config, "venue_trend_lifecycle_actuate", True))
+                if (_vt_wv is not None and _life_act
+                        and not vtz.abort_armed(_vt_ph, _life_on)):
+                    _vt_wv = {**_vt_wv,
+                              "phase": (_vt_ph or {}).get("phase"),
+                              "shadow": True}
             except Exception:
                 _vt_wv = None
         append_event(self.journal, {
@@ -3177,8 +3380,76 @@ class Harness:
         except Exception:
             return None
 
+    def _boot_venue_trend_state(self) -> None:
+        """E2: restore mark hist + phases from disk (Case A: no amnesia)."""
+        if not bool(getattr(self.config, "venue_trend_lifecycle_enabled", True)):
+            return
+        try:
+            blob = read_json(self.config.venue_trend_state_path, None)
+            hist, phases, cool = vtz.load_persist(blob)
+        except Exception:
+            return
+        w = int(getattr(self.config, "venue_trend_window_n", 10) or 10)
+        cap = max(32, 3 * max(1, w) + 4)
+        for asset, pts in hist.items():
+            self._venue_mark_hist[asset] = deque(pts, maxlen=cap)
+        self._venue_trend_phases = phases
+        self._venue_family_cooloffs = cool
+        if hist or phases or cool:
+            append_event(self.journal, {
+                "type": "venue_trend_state_restored",
+                "n_assets": len(hist),
+                "n_phases": len(phases),
+                "n_family_cooloffs": len(cool),
+            })
+
+    def _persist_venue_trend_state(self, now: float | None = None) -> None:
+        if not bool(getattr(self.config, "venue_trend_lifecycle_enabled", True)):
+            return
+        ts = time.time() if now is None else float(now)
+        if ts - self._venue_trend_persist_ts < 30.0:
+            return
+        self._venue_trend_persist_ts = ts
+        try:
+            hist = {a: list(dq) for a, dq in self._venue_mark_hist.items()}
+            blob = vtz.dump_persist(
+                hist, self._venue_trend_phases,
+                self._venue_family_cooloffs, now=ts)
+            atomic_write_json(self.config.venue_trend_state_path, blob)
+        except Exception:
+            return
+
+    def _trend_phase_for(self, asset: str, *, committed: bool = False,
+                         now: float | None = None) -> dict | None:
+        """Advance lifecycle for asset; return phase state (or None if off)."""
+        if not bool(getattr(self.config, "venue_trend_lifecycle_enabled", True)):
+            return None
+        ts = time.time() if now is None else float(now)
+        row = self._venue_trend_row(asset)
+        prev = self._venue_trend_phases.get(asset)
+        st = vtz.lifecycle_step(
+            prev, row, ts,
+            expansion_ticks=int(getattr(
+                self.config, "venue_trend_expansion_ticks", 2) or 2),
+            aftermath_s=float(getattr(
+                self.config, "venue_trend_aftermath_s", 600.0) or 600.0),
+            committed=committed)
+        self._venue_trend_phases[asset] = st
+        return st
+
+    def _stamp_trend_phase_exit(self, bracket: dict) -> None:
+        """Join tape emotion phase onto close for arbiter_edge grain."""
+        try:
+            asset = str(bracket.get("asset") or "")
+            st = self._venue_trend_phases.get(asset) or {}
+            phase = st.get("phase") or vtz.PHASE_QUIET
+            bracket["trend_phase_at_exit"] = phase
+        except Exception:
+            return
+
     def heartbeat(self) -> None:
         _now = time.time()
+        self._persist_venue_trend_state(_now)
         atomic_write_json(self.config.state_root / "heartbeat.json", {
             "ts": _now,
             "account_id": self.client.account_id,
