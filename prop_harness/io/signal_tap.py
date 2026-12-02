@@ -55,17 +55,17 @@ SYMBOL_MAP = {
     "APT-USD": "APT", "TRX-USD": "TRX", "XLM-USD": "XLM",
     "FARTCOIN-USD": "FARTCOIN", "ASTER-USD": "ASTER", "WLD-USD": "WLD",
     "ICP-USD": "ICP", "XMR-USD": "XMR", "WLFI-USD": "WLFI",
-    "LIT-USD": "LIT", "PAXG-USD": "PAXG",
+    "LIT-USD": "LIT", "PAXG-USD": "PAXG", "WIF-USD": "WIF",
     "1000PEPE-USD": "kPEPE", "1000BONK-USD": "kBONK",
     # equities (ARIA SoDEX names → venue xyz: listings)
-    "LITE-USD": "xyz:LITE", "SAMSUNG-USD": "xyz:SMSN",
-    "SKHX-USD": "xyz:SKHX", "UNITREE-USD": "xyz:UNITREE",
+    "LITE-USD": "xyz:LITE", "SAMSUNG-USD": "xyz:SAMSUNG",
+    "SKHX-USD": "xyz:SKHYNIX", "UNITREE-USD": "xyz:UNITREE",
     "DRAM-USD": "xyz:DRAM",
     # commodities (XAUT is ARIA's gold vehicle)
     "XAUT-USD": "xyz:GOLD", "SILVER-USD": "xyz:SILVER",
     "COPPER-USD": "xyz:COPPER", "CL-USD": "xyz:CL",
-    # indices
-    "SPCX-USD": "xyz:SP500", "USTECH100-USD": "xyz:XYZ100",
+    # indices + SpaceX (verified live outbox ~136.7 == binance|SPCXUSDT)
+    "SPCX-USD": "xyz:SPCX", "USTECH100-USD": "xyz:XYZ100",
     # single-name stocks (venue-probed listed 2026-11-07)
     "NVDA-USD": "xyz:NVDA", "TSLA-USD": "xyz:TSLA", "AMD-USD": "xyz:AMD",
     "MSFT-USD": "xyz:MSFT", "META-USD": "xyz:META", "AAPL-USD": "xyz:AAPL",
@@ -175,7 +175,6 @@ def parse_crypto_deny_symbols(raw: str | None) -> frozenset[str]:
 REFUSE_SYMBOLS: dict[str, str] = {
     # Aster incubation / explosive watchlist — propr HL unlisted
     "KAITO-USD": "venue_unlisted",
-    "WIF-USD": "venue_unlisted",
     "VELVET-USD": "venue_unlisted",
     "AKE-USD": "venue_unlisted",
     "CYS-USD": "venue_unlisted",
