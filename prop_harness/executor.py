@@ -554,6 +554,14 @@ class ProprExecutor:
             p1 = self.client.place_orders(
                 {"orders": [entry_order], "orderGroupId": group_id})
         except _VENUE_API_ERROR as exc:
+            if (bool(getattr(self.config,
+                             "maker_marketable_fallback_enabled", True))
+                    and self._is_marketable_limit_reject(exc)):
+                return self._maker_marketable_fallback(
+                    exc, asset=asset, side=side, quantity=quantity,
+                    entry=entry, stop=stop, ladder=ladder,
+                    risk_usd=risk_usd, sid=sid, t0=t0, ts_ms=ts_ms,
+                    fallback=fallback)
             realized = self._mfp_flattened_realized(asset, t0, exc)
             self.budget.release(risk_usd, realized)
             self._note_trigger_reject(asset, exc)
@@ -609,61 +617,10 @@ class ProprExecutor:
                     "wait_s": round(fill_s, 2),
                 })
                 return None, {"reason": "maker_entry_unfilled_standdown"}
-            # Stale-geometry abort (fee-bleed): re-validate stop vs mark
-            # before taker chase on MFP.
-            if str(getattr(self.config, "venue", "propr") or "").lower() == "mfp":
-                td_refuse = self._mfp_trigger_preflight(
-                    asset, side, stop, sid, stage="taker_fallback")
-                if td_refuse:
-                    self.budget.release(risk_usd, 0.0)
-                    append_event(self.journal, {
-                        "type": "maker_entry_unfilled_taker_abort",
-                        "semantic_id": sid, "asset": asset, "side": side,
-                        "wait_s": round(fill_s, 2), "reason": td_refuse,
-                    })
-                    return None, {"reason": td_refuse}
-            fb_ts = int(time.time() * 1000)
-            fb_body = build_bracket(
-                account_id=self.client.account_id, asset=asset, side=side,
-                quantity=str(quantity), entry_ref=str(entry),
-                stop_price=str(stop), ts_ms=fb_ts, quote=self.config.quote,
-                entry_type="market", ladder=ladder,
-                fee_rate=str(self.config.taker_fee_rate))
-            try:
-                placed = self.client.place_orders(fb_body)
-            except _VENUE_API_ERROR as exc:
-                realized = self._mfp_flattened_realized(asset, t0, exc)
-                self.budget.release(risk_usd, realized)
-                self._note_trigger_reject(asset, exc)
-                append_event(self.journal, {
-                    "type": "bracket_place_rejected", "semantic_id": sid,
-                    "asset": asset, "side": side, "phase": "taker_fallback",
-                    "error": str(exc), "status_code": exc.status_code,
-                    "realized_booked": realized,
-                    **self._reject_geometry_context(asset, stop),
-                    **self._err_extra(exc),
-                })
-                return None, {"reason": f"place rejected: {exc}"}
-            except _VENUE_UNKNOWN as exc:
-                fb_intent = fb_body["orders"][0]["intentId"]
-                found = _find(fb_intent)
-                append_event(self.journal, {
-                    "type": "bracket_unknown", "semantic_id": sid,
-                    "phase": "taker_fallback",
-                    "error": str(exc), "reconciled": bool(found),
-                })
-                if not found:
-                    self.budget.release(risk_usd, 0.0)
-                    return None, {"reason": f"UNKNOWN then absent: {exc}"}
-                placed = [found]
-            append_event(self.journal, {
-                "type": "maker_entry_unfilled_taker_fallback",
-                "semantic_id": sid, "asset": asset, "side": side,
-                "wait_s": round(fill_s, 2),
-            })
-            return placed, {"body": fb_body,
-                            "group_id": fb_body["orderGroupId"],
-                            "entry_type": "market", "fill_s": fill_s}
+            return self._maker_taker_fallback(
+                asset=asset, side=side, quantity=quantity, entry=entry,
+                stop=stop, ladder=ladder, risk_usd=risk_usd, sid=sid,
+                t0=t0, ts_ms=ts_ms, fill_s=fill_s)
 
         # Filled (maybe partially): size protection to the ACTUAL position.
         actual_qty: Decimal | None = None
@@ -732,6 +689,132 @@ class ProprExecutor:
         return list(p1) + list(p2), {"body": sent, "group_id": group_id,
                                      "entry_type": "limit",
                                      "fill_s": fill_s}
+
+    @staticmethod
+    def _is_marketable_limit_reject(exc: Exception) -> bool:
+        """MFP Elite 422 on a limit that would cross the book:
+        rule_id=marketable-limit-confirmation-required. Matched on status AND
+        rule id/message so unrelated 422s (tif, max-resting-orders) keep
+        their legacy reject path."""
+        if getattr(exc, "status_code", None) != 422:
+            return False
+        needle = "marketable-limit-confirmation-required"
+        hay = " ".join(str(x) for x in (
+            getattr(exc, "rule_id", None), getattr(exc, "code", None),
+            getattr(exc, "message", None), getattr(exc, "raw_body", None),
+            exc)).lower().replace("_", "-")
+        return needle in hay
+
+    def _maker_marketable_fallback(
+            self, exc: Exception, *, asset: str, side: str,
+            quantity: Decimal, entry: Decimal, stop: Decimal, ladder,
+            risk_usd: float, sid: str, t0: float, ts_ms: int,
+            fallback: bool) -> tuple[list[dict] | None, dict[str, Any]]:
+        """Phase-1 limit rejected as marketable (the entry would cross, so
+        it cannot rest as maker): nothing was placed venue-side, so retry
+        ONCE as the full market bracket (stops ride the same batch — the
+        MFP client's flatten-at-birth covers a leg reject, no naked fill).
+        Taker fallback OFF -> stand down (journaled). Kill
+        PROP_MAKER_MARKETABLE_FALLBACK=0 is checked at the call site
+        (legacy reject)."""
+        extra = {"error": str(exc), "status_code": exc.status_code,
+                 **self._err_extra(exc)}
+        if not fallback:
+            self.budget.release(risk_usd, 0.0)
+            append_event(self.journal, {
+                "type": "maker_entry_marketable_standdown",
+                "semantic_id": sid, "asset": asset, "side": side, **extra})
+            return None, {"reason": "maker_entry_marketable_standdown"}
+        return self._maker_taker_fallback(
+            asset=asset, side=side, quantity=quantity, entry=entry,
+            stop=stop, ladder=ladder, risk_usd=risk_usd, sid=sid, t0=t0,
+            ts_ms=ts_ms, fill_s=time.time() - t0, via="marketable_limit",
+            extra=extra)
+
+    def _maker_taker_fallback(
+            self, *, asset: str, side: str, quantity: Decimal,
+            entry: Decimal, stop: Decimal, ladder, risk_usd: float,
+            sid: str, t0: float, ts_ms: int, fill_s: float,
+            via: str = "unfilled", extra: dict | None = None
+            ) -> tuple[list[dict] | None, dict[str, Any]]:
+        """Full market bracket after the maker leg failed (unfilled, or
+        rejected as marketable). Risk is already committed by the caller;
+        every failure path here releases it."""
+        extra = dict(extra or {})
+        if via == "marketable_limit":
+            phase = "marketable_fallback"
+            abort_ev = "maker_entry_marketable_taker_abort"
+            done_ev = "maker_entry_marketable_taker_fallback"
+        else:
+            phase = "taker_fallback"
+            abort_ev = "maker_entry_unfilled_taker_abort"
+            done_ev = "maker_entry_unfilled_taker_fallback"
+
+        def _find(intent: str) -> dict | None:
+            try:
+                return self.client.find_by_intent(intent)
+            except Exception:
+                return None
+
+        # Stale-geometry abort (fee-bleed): re-validate stop vs mark
+        # before taker chase on MFP.
+        if str(getattr(self.config, "venue", "propr") or "").lower() == "mfp":
+            td_refuse = self._mfp_trigger_preflight(
+                asset, side, stop, sid, stage=phase)
+            if td_refuse:
+                self.budget.release(risk_usd, 0.0)
+                append_event(self.journal, {
+                    "type": abort_ev,
+                    "semantic_id": sid, "asset": asset, "side": side,
+                    "wait_s": round(fill_s, 2), "reason": td_refuse,
+                    **extra,
+                })
+                return None, {"reason": td_refuse}
+        # Fresh intents even inside the same millisecond: a rejected
+        # intent/Idempotency-Key must never be replayed by the venue.
+        fb_ts = max(int(time.time() * 1000), ts_ms + 1)
+        fb_body = build_bracket(
+            account_id=self.client.account_id, asset=asset, side=side,
+            quantity=str(quantity), entry_ref=str(entry),
+            stop_price=str(stop), ts_ms=fb_ts, quote=self.config.quote,
+            entry_type="market", ladder=ladder,
+            fee_rate=str(self.config.taker_fee_rate))
+        try:
+            placed = self.client.place_orders(fb_body)
+        except _VENUE_API_ERROR as exc:
+            realized = self._mfp_flattened_realized(asset, t0, exc)
+            self.budget.release(risk_usd, realized)
+            self._note_trigger_reject(asset, exc)
+            append_event(self.journal, {
+                "type": "bracket_place_rejected", "semantic_id": sid,
+                "asset": asset, "side": side, "phase": phase,
+                "error": str(exc), "status_code": exc.status_code,
+                "realized_booked": realized,
+                **self._reject_geometry_context(asset, stop),
+                **self._err_extra(exc),
+            })
+            return None, {"reason": f"place rejected: {exc}"}
+        except _VENUE_UNKNOWN as exc:
+            fb_intent = fb_body["orders"][0]["intentId"]
+            found = _find(fb_intent)
+            append_event(self.journal, {
+                "type": "bracket_unknown", "semantic_id": sid,
+                "phase": phase,
+                "error": str(exc), "reconciled": bool(found),
+            })
+            if not found:
+                self.budget.release(risk_usd, 0.0)
+                return None, {"reason": f"UNKNOWN then absent: {exc}"}
+            placed = [found]
+        append_event(self.journal, {
+            "type": done_ev,
+            "semantic_id": sid, "asset": asset, "side": side,
+            "wait_s": round(fill_s, 2),
+            **extra,
+        })
+        return placed, {"body": fb_body,
+                        "group_id": fb_body["orderGroupId"],
+                        "entry_type": "market", "fill_s": fill_s}
 
     def _reject(self, sid: str, reason: str, **extra) -> BracketResult:
         payload = {
