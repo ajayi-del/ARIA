@@ -511,10 +511,15 @@ class TestResidualFloorSeal:
         monkeypatch.setenv("PROP_LIVE_PEAK_LOCK_RESIDUAL_FLOOR", "0")
         assert PropConfig.from_env().live_peak_lock_residual_floor is False
 
-    def test_propr_from_env_defaults_residual_off(self, monkeypatch, tmp_path):
+    def test_propr_from_env_defaults_residual_on_with_kill(
+            self, monkeypatch, tmp_path):
+        # W2 (2026-12-02): residual floor defaults ON across all venues so
+        # Propr small/Mid tickets lock honest peak*frac instead of FTM.
         monkeypatch.setenv("PROP_STATE_ROOT", str(tmp_path))
         monkeypatch.setenv("PROP_VENUE", "propr")
         monkeypatch.delenv("PROP_LIVE_PEAK_LOCK_RESIDUAL_FLOOR", raising=False)
+        assert PropConfig.from_env().live_peak_lock_residual_floor is True
+        monkeypatch.setenv("PROP_LIVE_PEAK_LOCK_RESIDUAL_FLOOR", "0")
         assert PropConfig.from_env().live_peak_lock_residual_floor is False
 
     def test_mfp_zero_string_uses_mark_implied(self, tmp_path):

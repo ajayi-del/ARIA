@@ -85,6 +85,7 @@ def early_tighten_allowed(
         stage: str | None = None,
         age_bypass_mfe_r: float = DEFAULT_AGE_BYPASS_MFE_R,
         age_bypass_stages: frozenset | set | None = DEFAULT_AGE_BYPASS_STAGES,
+        bank_fail_closed_missing_mfe: bool = True,
 ) -> tuple[bool, dict[str, Any]]:
     """True when a management tighten may raise the stop."""
     mfe_need = min_mfe_for_stage(stage, be_min_mfe_r, harvest_min_mfe_r)
@@ -135,6 +136,9 @@ def early_tighten_allowed(
     if mfe_need > 0:
         mfe = _f(bracket.get("mfe_peak_r"))
         if mfe is None:
+            if bank_fail_closed_missing_mfe and stage == "bank":
+                detail["reason"] = "missing_mfe_fail_closed"
+                return False, detail
             detail["reason"] = "missing_mfe_fail_open"
             return True, detail
         if mfe < mfe_need:

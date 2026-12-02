@@ -158,6 +158,8 @@ class ProprExecutor:
                 or 0.0),
             age_bypass_stages=bypass_stages,
             stage=stage,
+            bank_fail_closed_missing_mfe=bool(getattr(
+                self.config, "early_tighten_bank_fail_closed", True)),
         )
         if allowed:
             return True
@@ -182,6 +184,11 @@ class ProprExecutor:
             from .brains import book_view as bv
             from .io.journal import read_json
             view = read_json(self.config.book_view_artifact, {}) or {}
+            view = bv.filter_view_by_firm(
+                view,
+                getattr(self.config, "book_view_firm", ""),
+                enabled=bool(getattr(
+                    self.config, "book_view_firm_filter_enabled", True)))
             own = str(self.client.account_id or "acct1")
             company = bv.company_overlap(view, own, time.time())
             want = str(asset or "").strip().upper()
@@ -1524,7 +1531,11 @@ class ProprExecutor:
         prev = ep.rebase_entry_from_venue(
             bracket, position,
             min_rel_diff=float(getattr(
-                self.config, "rebase_min_rel_diff", 5e-4) or 5e-4))
+                self.config, "rebase_min_rel_diff", 5e-4) or 5e-4),
+            rel_tol_scale_invariant=bool(getattr(
+                self.config, "close_snapshot_rel_tol_enabled", True)),
+            sync_seed=bool(getattr(
+                self.config, "rebase_sync_seed_enabled", True)))
         if prev is None:
             return False
         append_event(self.journal, {
@@ -1697,14 +1708,18 @@ class ProprExecutor:
             return False
         min_bank = float(getattr(
             self.config, "bank_protect_min_usd", 20.0) or 20.0)
-        if not ep.bank_protect_criteria_met(bracket, min_bank_usd=min_bank):
+        req_profit = bool(getattr(
+            self.config, "bank_require_profit_lock_enabled", True))
+        if not ep.bank_protect_criteria_met(
+                bracket, min_bank_usd=min_bank,
+                require_profit_lock=req_profit):
             return False
         if not self._early_tighten_ok(bracket, "bank"):
             return False
         sid = bracket.get("semantic_id", "")
         target = ep.bank_protect_verdict(
             self.config.profile, bracket, enabled=True,
-            min_bank_usd=min_bank)
+            min_bank_usd=min_bank, require_profit_lock=req_profit)
         if target is None:
             # Already tighter than entry (trail/MFE past BE) — stamp only.
             if not ep.stop_locks_entry(
@@ -3206,7 +3221,7 @@ class ProprExecutor:
             upnl_waiver_enabled=bool(getattr(
                 self.config, "live_peak_lock_upnl_waiver", True)),
             residual_floor=bool(getattr(
-                self.config, "live_peak_lock_residual_floor", False)),
+                self.config, "live_peak_lock_residual_floor", True)),
             atr=bracket.get("atr") or bracket.get("atr_abs"),
             atr_k=float(getattr(self.config, "live_peak_atr_k", 1.25)
                         or 1.25),
@@ -3297,18 +3312,56 @@ class ProprExecutor:
             return False
         if not isinstance(position, dict) or not isinstance(bracket, dict):
             return False
-        # MFP single-owner TP (2026-12-01): resting take_limit rungs own
-        # the peel — stand down market offense_partial to kill double-peel
-        # + taker fee burn when mfp_tp_rungs > 0.
-        if (str(getattr(self.config, "venue", "propr") or "").lower() == "mfp"
-                and int(getattr(self.config, "mfp_tp_rungs", 0) or 0) > 0):
-            append_event(self.journal, {
-                "type": "offense_partial_standdown_mfp_tp",
-                "semantic_id": bracket.get("semantic_id"),
-                "asset": bracket.get("asset"),
-                "mfp_tp_rungs": int(self.config.mfp_tp_rungs),
-            })
+        # MFP single-owner TP (2026-12-01; W5 2026-12-02): multi-rung
+        # resting take_limit ladders (mfp_tp_rungs >= 2) own the peel —
+        # stand down market offense_partial to kill double-peel + taker fee
+        # burn. A single resting TP (mfp_tp_rungs == 1) is a full-exit cap,
+        # NOT a partial ladder, so offense_partial stays unlocked unless
+        # kill PROP_MFP_OFFENSE_PARTIAL_SINGLE_RUNG=0.
+        venue = str(getattr(self.config, "venue", "propr") or "").lower()
+        n_tp = int(getattr(self.config, "mfp_tp_rungs", 0) or 0)
+        min_standdown = (
+            2 if bool(getattr(
+                self.config, "mfp_offense_partial_single_rung_enabled", True))
+            else 1)
+        if venue == "mfp" and n_tp >= min_standdown:
+            now = time.time()
+            last = float(bracket.get("_offense_mfp_standdown_ts") or 0.0)
+            if now - last >= 60.0:
+                bracket["_offense_mfp_standdown_ts"] = now
+                append_event(self.journal, {
+                    "type": "offense_partial_standdown_mfp_tp",
+                    "semantic_id": bracket.get("semantic_id"),
+                    "asset": bracket.get("asset"),
+                    "mfp_tp_rungs": n_tp,
+                })
             return False
+        # W2c: live uPnL sanity check — never peel on phantom MFE when known
+        # venue uPnL is non-positive. Preserve MFP zero-string quirk ("0" →
+        # None / mark-implied fail-open).
+        if bool(getattr(self.config, "offense_partial_upnl_guard_enabled", True)):
+            upnl_f: float | None = None
+            raw_upnl = position.get("unrealizedPnl")
+            if raw_upnl is not None and raw_upnl != "":
+                try:
+                    upnl_f = float(raw_upnl)
+                except (TypeError, ValueError):
+                    upnl_f = None
+            if venue == "mfp" and upnl_f == 0.0:
+                upnl_f = None
+            if upnl_f is not None and upnl_f <= 0.0:
+                now = time.time()
+                last = float(bracket.get("_offense_upnl_standdown_ts") or 0.0)
+                if now - last >= 60.0:
+                    bracket["_offense_upnl_standdown_ts"] = now
+                    append_event(self.journal, {
+                        "type": "offense_partial_standdown_upnl",
+                        "semantic_id": bracket.get("semantic_id"),
+                        "asset": bracket.get("asset"),
+                        "live_upnl": upnl_f,
+                        "mfe_peak_r": bracket.get("mfe_peak_r"),
+                    })
+                return False
         is_apex = self._offense_apex(state, bracket)
         plan = ofs.r_partial_verdict(
             bracket, state,
@@ -3326,6 +3379,49 @@ class ProprExecutor:
         reduce_qty = float(plan["reduce_qty"])
         if reduce_qty <= 0:
             return False
+        # W2c: post-peel residual dust guard — never strand a sub-viable
+        # residual (ft_crypto ETH 0.005 dust close class). 0 = legacy off.
+        min_res_usd = float(getattr(
+            self.config, "offense_partial_min_residual_usd", 12.0) or 0.0)
+        if min_res_usd > 0.0:
+            qty_after = float(plan.get("qty_after") or 0.0)
+            ref_px = None
+            if callable(self.mark_fn):
+                try:
+                    ref_px = self.mark_fn(bracket["asset"])
+                except Exception:
+                    ref_px = None
+            if ref_px is None and hasattr(self.client, "mark"):
+                try:
+                    ref_px = self.client.mark(bracket["asset"])
+                except Exception:
+                    ref_px = None
+            if ref_px is None:
+                try:
+                    ref_px = float(bracket.get("entry_ref") or 0.0)
+                except (TypeError, ValueError):
+                    ref_px = None
+            try:
+                ref_px_f = float(ref_px) if ref_px is not None else None
+            except (TypeError, ValueError):
+                ref_px_f = None
+            if ref_px_f is not None and ref_px_f > 0.0:
+                res_usd = qty_after * ref_px_f
+                if res_usd < min_res_usd:
+                    now = time.time()
+                    last = float(bracket.get("_offense_dust_standdown_ts") or 0.0)
+                    if now - last >= 60.0:
+                        bracket["_offense_dust_standdown_ts"] = now
+                        append_event(self.journal, {
+                            "type": "offense_partial_standdown_dust",
+                            "semantic_id": bracket.get("semantic_id"),
+                            "asset": bracket.get("asset"),
+                            "qty_after": qty_after,
+                            "ref_px": ref_px_f,
+                            "residual_usd": round(res_usd, 4),
+                            "min_residual_usd": min_res_usd,
+                        })
+                    return False
         sid = bracket.get("semantic_id", "")
         try:
             self.client.reduce_position(bracket["asset"], reduce_qty)
@@ -4062,17 +4158,34 @@ class ProprExecutor:
     def _resize_mark_side_refusal(self, asset: str, side: str,
                                   trigger: str, sid: str) -> bool:
         """True → defer resize (return None upstream). Wrong-side target
-        vs live venue mark would 422 exit-direction after place.
-        Propr / kill / dark mark → False (fail-OPEN / legacy)."""
-        if str(getattr(self.config, "venue", "propr") or "").lower() != "mfp":
-            return False
-        if not bool(getattr(self.config, "mfp_resize_mark_guard", True)):
-            return False
-        try:
-            mark = self.client.mark(asset)
-            mark_f = float(mark) if mark is not None else None
-        except Exception:
+        vs live venue/reference mark would 422 exit-direction on MFP or
+        market-liquidate underwater on Propr (W1 ns_stock class).
+        Kill / dark mark → False (fail-OPEN / legacy)."""
+        venue = str(getattr(self.config, "venue", "propr") or "").lower()
+        if venue == "mfp":
+            if not bool(getattr(self.config, "mfp_resize_mark_guard", True)):
+                return False
+            try:
+                mark = self.client.mark(asset)
+                mark_f = float(mark) if mark is not None else None
+            except Exception:
+                mark_f = None
+        else:
+            if not bool(getattr(self.config, "propr_resize_mark_guard", True)):
+                return False
             mark_f = None
+            if callable(self.mark_fn):
+                try:
+                    m = self.mark_fn(asset)
+                    mark_f = float(m) if m is not None else None
+                except Exception:
+                    mark_f = None
+            if mark_f is None and hasattr(self.client, "mark"):
+                try:
+                    m = self.client.mark(asset)
+                    mark_f = float(m) if m is not None else None
+                except Exception:
+                    mark_f = None
         if mark_f is None or mark_f <= 0:
             return False
         try:
@@ -4092,7 +4205,7 @@ class ProprExecutor:
             append_event(self.journal, {
                 "type": "resize_mark_side_defer",
                 "semantic_id": sid, "asset": asset, "side": side,
-                "trigger": stop_f, "mark": mark_f})
+                "venue": venue, "trigger": stop_f, "mark": mark_f})
         return True
 
     def _note_trigger_reject(self, asset: str, exc: Exception) -> None:

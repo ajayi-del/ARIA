@@ -916,13 +916,24 @@ def mfe_peak_usd(bracket: dict, *, residual: bool = False) -> float | None:
     return peak_r * risk
 
 
-def residual_stop_lock_usd(bracket: dict) -> float | None:
-    """Honest lock $ = residual qty × |current_stop − entry|."""
+def residual_stop_lock_usd(
+        bracket: dict, *,
+        require_profit_lock: bool = True,
+) -> float | None:
+    """Honest lock $ = residual qty × |current_stop − entry|.
+
+    W1 (2026-12-02): when ``require_profit_lock`` is True (default), a stop
+    still on the LOSS side of entry locks $0.0 profit (never treats birth
+    stop-risk as banked profit). Kill ``require_profit_lock=False`` → legacy
+    unsigned behavior bit-for-bit."""
     qty = _f(bracket.get("quantity"))
     entry = _f(bracket.get("entry_ref"))
     stop = _f(bracket.get("current_stop")) or _f(bracket.get("stop_price"))
     if qty is None or entry is None or stop is None or qty <= 0:
         return None
+    if require_profit_lock and not stop_locks_entry(
+            bracket.get("side"), stop, entry):
+        return 0.0
     return abs(float(stop) - float(entry)) * float(qty)
 
 
@@ -1579,6 +1590,7 @@ def ladder_for_signal(
 def bank_protect_criteria_met(
         bracket: dict, *,
         min_bank_usd: float = BANK_PROTECT_MIN_USD,
+        require_profit_lock: bool = True,
 ) -> bool:
     """True when realized bank OR residual/MFE lock warrants bank_protect.
 
@@ -1588,7 +1600,8 @@ def bank_protect_criteria_met(
     locked $ on the runner)."""
     if _banked(bracket, min_bank_usd):
         return True
-    lock = residual_stop_lock_usd(bracket)
+    lock = residual_stop_lock_usd(
+        bracket, require_profit_lock=require_profit_lock)
     if lock is not None and lock >= min_bank_usd:
         return True
     if not bracket.get("mfe_floor_armed"):
@@ -1606,6 +1619,7 @@ def bank_protect_verdict(
         profile: str, bracket: dict, *,
         enabled: bool = True,
         min_bank_usd: float = BANK_PROTECT_MIN_USD,
+        require_profit_lock: bool = True,
 ) -> float | None:
     """After bank criteria met, lock remainder at entry (resize target).
 
@@ -1617,7 +1631,9 @@ def bank_protect_verdict(
     criteria unmet → None. Never places TP."""
     if not enabled or profile != PROFILE_EVALUATION:
         return None
-    if not bank_protect_criteria_met(bracket, min_bank_usd=min_bank_usd):
+    if not bank_protect_criteria_met(
+            bracket, min_bank_usd=min_bank_usd,
+            require_profit_lock=require_profit_lock):
         return None
     entry = _f(bracket.get("entry_ref"))
     if entry is None:
@@ -1911,7 +1927,9 @@ def mark_moved_r(bracket: dict, mark: Any) -> float | None:
 
 def rebase_entry_from_venue(
         bracket: dict, position: dict | None, *,
-        min_rel_diff: float = 5e-4) -> str | None:
+        min_rel_diff: float = 5e-4,
+        rel_tol_scale_invariant: bool = True,
+        sync_seed: bool = True) -> str | None:
     """Stamp entry_ref from venue entryPrice when signal ≠ fill (BTC #2).
 
     Live wound: signal entry_ref 74507 vs Propr entryPrice 75190 → false
@@ -1926,7 +1944,11 @@ def rebase_entry_from_venue(
     latch — partial-close venue drift NEVER re-fires, the ft_crypto 4×
     bug); sub-5bps drift ignored (default min_rel_diff); never after the
     bank plane acted (realized_booked / risk_released / bank_protected);
-    signal_entry_ref preserves the birth signal entry."""
+    signal_entry_ref preserves the birth signal entry.
+
+    W2/W3 (2026-12-02): scale-invariant relative epsilon (1e-12 floor for
+    sub-$1 coins) and birth seed re-anchor (when reloads == 0) so stale
+    signal quotes cannot trip seed_tp1_reached on birth fill drift."""
     if not isinstance(position, dict):
         return None
     venue = _f(position.get("entryPrice"))
@@ -1945,7 +1967,8 @@ def rebase_entry_from_venue(
     if bracket.get("bank_protected"):
         return None
     # Relative epsilon — ignore pure float noise; catch real fill gaps.
-    if abs(venue - prev) <= max(abs(prev), 1.0) * min_rel_diff:
+    denom = max(abs(prev), 1e-12) if rel_tol_scale_invariant else max(abs(prev), 1.0)
+    if abs(venue - prev) <= denom * min_rel_diff:
         return None
     old = str(bracket.get("entry_ref"))
     bracket["signal_entry_ref"] = old
@@ -1956,6 +1979,22 @@ def rebase_entry_from_venue(
     # WHY pop not set: knob-off keeps legacy rows bit-for-bit — the key
     # never materializes on the bracket unless the MAE tracker is armed.
     bracket.pop("mae_trough_r", None)
+    if sync_seed and not bracket.get("reloads"):
+        seed = bracket.get("seed")
+        if isinstance(seed, dict):
+            old_tp1 = _f(seed.get("tp1_price"))
+            seed["signal_entry_ref"] = str(seed.get("entry_ref", old))
+            seed["entry_ref"] = str(venue)
+            if old_tp1 is not None:
+                dist = abs(old_tp1 - prev)
+                if bracket.get("side") == "sell":
+                    seed["tp1_price"] = str(venue - dist)
+                elif bracket.get("side") == "buy":
+                    seed["tp1_price"] = str(venue + dist)
+            if "seed_mfe_r" in bracket:
+                bracket["seed_mfe_r"] = 0.0
+            if bracket.get("seed_tp1_reached"):
+                bracket["seed_tp1_reached"] = False
     return old
 
 

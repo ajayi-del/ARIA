@@ -103,8 +103,13 @@ def cooloff_verdict(
         asset: str,
         side: str | None,
         now: float,
+        *,
+        asset_ttl_s: float = 0.0,
 ) -> tuple[str | None, dict[str, Any]]:
-    """Block same-(asset, side) entries while the latch is hot.
+    """Block same-(asset, side) entries while the latch is hot, and (when
+    ``asset_ttl_s > 0``) block opposite-side entries on the same normalized
+    asset within ``asset_ttl_s`` of the loss (W4: stops NBIS buy<->sell flip
+    thrash without adding duplicate latch keys).
 
     Returns (reason_or_None, detail). Kill off / no latch / latch
     expired → allow. Fail-closed ONLY on the enabled+latch-hot path.
@@ -116,28 +121,76 @@ def cooloff_verdict(
         return None, detail
     key = latch_key(asset, side)
     latch = latches.get(key)
-    if not latch_active(latch, now):
-        return None, detail
-    assert latch is not None
-    detail = _block_detail(latch, asset, side, now)
-    return COOLOFF_BLOCK, detail
+    if latch_active(latch, now):
+        assert latch is not None
+        detail = _block_detail(latch, asset, side, now,
+                               scope="same_side", matched_key=key)
+        return COOLOFF_BLOCK, detail
+    try:
+        a_ttl = float(asset_ttl_s or 0.0)
+    except (TypeError, ValueError):
+        a_ttl = 0.0
+    if a_ttl > 0.0:
+        want_asset = norm_asset(asset)
+        want_side = (side or "").lower()
+        best_exp = 0.0
+        best_key: str | None = None
+        best_latch: dict | None = None
+        for k, v in latches.items():
+            if not isinstance(v, dict) or not v.get("armed"):
+                continue
+            if norm_asset(v.get("asset")) != want_asset:
+                continue
+            if str(v.get("side") or "").lower() == want_side:
+                continue
+            armed_at = _f(v.get("armed_at"))
+            exp = _f(v.get("expires_at"))
+            if armed_at is not None and armed_at > 0:
+                cross_exp = armed_at + a_ttl
+                if exp is not None and exp > 0:
+                    cross_exp = min(cross_exp, exp)
+            elif exp is not None and exp > 0:
+                cross_exp = exp
+            else:
+                continue
+            if float(now) < cross_exp and cross_exp > best_exp:
+                best_exp = cross_exp
+                best_key = k
+                best_latch = v
+        if best_latch is not None and best_key is not None:
+            detail = _block_detail(
+                best_latch, asset, side, now,
+                scope="asset_cross_side",
+                matched_key=best_key,
+                override_exp=best_exp,
+            )
+            return COOLOFF_BLOCK, detail
+    return None, detail
 
 
 def note_cooloff_block(latches: dict[str, dict],
                        asset: str,
-                       side: str | None) -> dict[str, dict]:
-    key = latch_key(asset, side)
-    latch = latches.get(key)
+                       side: str | None,
+                       *,
+                       key: str | None = None) -> dict[str, dict]:
+    target_key = key if key is not None else latch_key(asset, side)
+    latch = latches.get(target_key)
     if isinstance(latch, dict):
         latch["blocks"] = int(latch.get("blocks") or 0) + 1
     return latches
 
 
 def _block_detail(latch: dict, asset: str,
-                  side: str | None, now: float) -> dict[str, Any]:
-    exp = _f(latch.get("expires_at")) or 0.0
+                  side: str | None, now: float,
+                  *,
+                  scope: str = "same_side",
+                  matched_key: str | None = None,
+                  override_exp: float | None = None) -> dict[str, Any]:
+    exp = float(override_exp) if override_exp is not None else (_f(latch.get("expires_at")) or 0.0)
     return {
         "reason": COOLOFF_BLOCK,
+        "scope": scope,
+        "latch_key": matched_key or latch_key(latch.get("asset"), latch.get("side")),
         "asset": asset,
         "side": (side or "").lower(),
         "latch_asset": latch.get("asset"),
