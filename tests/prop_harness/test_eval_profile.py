@@ -321,9 +321,10 @@ class TestMarginCap:
         # ATS-16: pass family-map keys → wave-3 names provision, not just 27
         # 164 = 162 + xyz:KORU (index) + xyz:ANT (pre_ipo_ai) — venue-listed
         # 2026-11-20 (xyz meta probed live).
+        # 168 = 164 + xyz:SAMSUNG/xyz:SKHYNIX/xyz:SPCX/WIF (MFP migration)
         from prop_harness.families import family_assets
         fam = family_assets()
-        assert len(fam) == 164
+        assert len(fam) == 168
         crypto = ep.provision_assets_for("crypto", fam)
         tradfi = ep.provision_assets_for("tradfi", fam)
         assert "TIA" in crypto and "BCH" in crypto and "BTC" in crypto
