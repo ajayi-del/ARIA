@@ -31,7 +31,7 @@ BASE_URL = "https://developers.myfundedperpetuals.com"
 # Hyperliquid-sourced on MFP (xyz: prefix on BOTH sides of the map).
 _STOCK_BINANCE = (
     "AMD AVGO BABA BMNR COIN CRCL CRWV DRAM GOOGL HOOD INTC META MRVL MSTR "
-    "MU NBIS NVDA ORCL PLTR SAMSUNG SKHYNIX SNDK SPCX TSLA TSM VVV WDC"
+    "MU NBIS NVDA ORCL PLTR SAMSUNG SKHYNIX SNDK SOXL SPCX TSLA TSM VVV WDC"
 ).split()
 _STOCK_HL = ("AAPL", "AMZN", "MSFT")
 _CRYPTO_BINANCE = (
@@ -44,10 +44,30 @@ _SPECIAL: dict[str, str] = {
     "kBONK": "binance|1000BONKUSDT",
     "kPEPE": "binance|1000PEPEUSDT",
     "1000SHIB": "binance|1000SHIBUSDT",
-    # Index perps (catalog 2026-11-28): XYZ100 = composite feed, lev 12.
-    # SP500 (hyperliquid|xyz:SP500) is catalog-live but deliberately
-    # UNMAPPED — no ARIA emit path consumes it (LEAVE ruling 2026-11-28).
+    # Index perps (catalog 2026-11-28 / 2026-12-02): XYZ100 = composite feed,
+    # JP225 = Hyperliquid xyz. SP500 (hyperliquid|xyz:SP500) is catalog-live
+    # but deliberately UNMAPPED — no ARIA emit path consumes it (LEAVE ruling
+    # 2026-11-28; ARIA SPCX-USD = SpaceX ~136.7 = binance|SPCXUSDT).
     "xyz:XYZ100": "composite|XYZ100",
+    "xyz:JP225": "hyperliquid|xyz:JP225",
+    # Commodities / metals (verified live /v1/markets 2026-12-02).
+    # Metals (GOLD/COPPER/PLATINUM/PALLADIUM) trade on 5k mfp_crypto (coh 2.8);
+    # SILVER remains upstream entry_blocked_symbols in ARIA.
+    "xyz:GOLD": "binance|XAUUSDT",
+    "xyz:SILVER": "binance|XAGUSDT",
+    "xyz:COPPER": "binance|COPPERUSDT",
+    "xyz:PLATINUM": "binance|XPTUSDT",
+    "xyz:PALLADIUM": "binance|XPDUSDT",
+    "xyz:CL": "binance|CLUSDT",
+    "xyz:BRENTOIL": "hyperliquid|xyz:BRENTOIL",
+    "xyz:NATGAS": "binance|NATGASUSDT",
+    # FX (base/USD quote-aligned; JPY-USD stays unmapped pending USDJPY inversion check)
+    "xyz:EUR": "veranta|EURUSD",
+    "xyz:GBP": "veranta|GBPUSD",
+}
+_ASSET_ALIASES: dict[str, str] = {
+    "xyz:SMSN": "xyz:SAMSUNG",
+    "xyz:SKHX": "xyz:SKHYNIX",
 }
 
 ASSET_TO_MARKET: dict[str, str] = {
@@ -62,7 +82,7 @@ MARKET_TO_ASSET: dict[str, str] = {v: k for k, v in ASSET_TO_MARKET.items()}
 # per-market max_leverage (catalog 2026-11-28: most markets 2x, some 3x,
 # SOL 5, ETH 8, BTC 10) clamps lower at translation time.
 LEVERAGE: dict[str, float] = {"stock": 5.0, "crypto": 3.0, "index": 5.0,
-                              "commodity": 5.0}
+                              "commodity": 5.0, "fx": 5.0}
 # Dark-catalog fallback = the venue's most common max (64/91 mapped markets).
 _DEFAULT_MAX_LEV = 2.0
 
@@ -109,8 +129,15 @@ class MfpUnknownState(Exception):
     """5xx/timeout: the order may or may not exist. Reconcile by intent."""
 
 
+def is_supported_asset(asset: str) -> bool:
+    """True iff `asset` resolves to a verified MFP /v1/markets entry."""
+    resolved = _ASSET_ALIASES.get(asset, asset)
+    return resolved in ASSET_TO_MARKET
+
+
 def market_id_for(asset: str) -> str:
-    mid = ASSET_TO_MARKET.get(asset)
+    resolved = _ASSET_ALIASES.get(asset, asset)
+    mid = ASSET_TO_MARKET.get(resolved)
     if not mid:
         raise KeyError(f"no MFP market mapping for {asset!r} — hard refuse")
     return mid
@@ -121,8 +148,11 @@ def _asset_class(asset: str) -> str:
         t = asset.split(":", 1)[1]
         if t in ("QQQ", "SP500", "JP225", "XYZ100"):
             return "index"
-        if t in ("BRENTOIL",):
+        if t in ("GOLD", "SILVER", "COPPER", "PLATINUM", "PALLADIUM",
+                 "CL", "BRENTOIL", "NATGAS"):
             return "commodity"
+        if t in ("EUR", "GBP", "JPY"):
+            return "fx"
         return "stock"
     if asset in ("CL", "NATGAS", "COPPER", "XAG", "XAU", "XPD", "XPT", "DJI"):
         return "commodity" if asset != "DJI" else "index"
