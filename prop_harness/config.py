@@ -929,6 +929,21 @@ class PropConfig:
     # W5: allow offense_partial peel on MFP seats with single resting TP (rungs<=1)
     mfp_offense_partial_single_rung_enabled: bool = True
 
+    # Wiring safety fixes (2026-12-02 forensic audit, all default ON / LIVE):
+    # #2: fail-closed None coherence on arcus_below_min_notional (tap + 4 gates)
+    tap_reject_arcus_none_coh_enabled: bool = True
+    fail_closed_none_coh_enabled: bool = True
+    # #3: release budget.committed immediately on family_flip_long_harvested
+    family_flip_release_on_harvest_enabled: bool = True
+    # #4: sync bracket risk_usd/quantity & budget.commit in rebase_entry_from_venue
+    rebase_risk_sync_enabled: bool = True
+    # #5: clear spent_threshold day_latch when resync/budget growth resolves it
+    day_latch_resync_clear_enabled: bool = True
+    # #6: seed 0.0 MFE on first valid mark + live_r-gated 0.25R-0.50R blind-spot retreat
+    mfe_seed_zero_enabled: bool = True
+    blind_spot_live_retreat_enabled: bool = True
+    blind_spot_mfe_max: float = 0.50
+
     @property
     def floor_line(self) -> float:
         return self.initial_balance - self.internal_floor_usd
@@ -1482,4 +1497,15 @@ class PropConfig:
                 "POST_LOSS_COOLOFF_ASSET_TTL_S", 900.0),
             mfp_offense_partial_single_rung_enabled=b(
                 "MFP_OFFENSE_PARTIAL_SINGLE_RUNG", True),
+            tap_reject_arcus_none_coh_enabled=b(
+                "TAP_REJECT_ARCUS_NONE_COH", True),
+            fail_closed_none_coh_enabled=b("FAIL_CLOSED_NONE_COH", True),
+            family_flip_release_on_harvest_enabled=b(
+                "FAMILY_FLIP_RELEASE_ON_HARVEST", True),
+            rebase_risk_sync_enabled=b("REBASE_RISK_SYNC_ENABLED", True),
+            day_latch_resync_clear_enabled=b("DAY_LATCH_RESYNC_CLEAR", True),
+            mfe_seed_zero_enabled=b("MFE_SEED_ZERO", True),
+            blind_spot_live_retreat_enabled=b(
+                "BLIND_SPOT_LIVE_RETREAT", True),
+            blind_spot_mfe_max=f("BLIND_SPOT_MFE_MAX", 0.50),
         )

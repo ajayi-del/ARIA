@@ -47,6 +47,8 @@ def coh_retreat_verdict(
         mae_deep_r: float = DEFAULT_MAE_DEEP_R,
         mfe_weak_max: float = DEFAULT_MFE_WEAK_MAX,
         age_min_s: float = DEFAULT_AGE_MIN_S,
+        live_r: Any = None,
+        blind_spot_mfe_max: float | None = None,
 ) -> dict[str, Any] | None:
     """Return harvest detail or None (keep). Fail-OPEN on missing evidence."""
     if not enabled or not isinstance(bracket, dict):
@@ -69,7 +71,15 @@ def coh_retreat_verdict(
     mfe = _f(bracket.get("mfe_peak_r"))
     if mfe is None:
         return None
-    if mfe >= float(mfe_weak_max):
+    lr = _f(live_r)
+    blind_max = _f(blind_spot_mfe_max)
+    in_blind_giveback = (
+        blind_max is not None
+        and float(mfe_weak_max) <= mfe < float(blind_max)
+        and lr is not None
+        and lr <= float(mae_deep_r)
+    )
+    if mfe >= float(mfe_weak_max) and not in_blind_giveback:
         return None
     unit = str(bracket.get("formation_unit") or "").strip().lower()
     coh = _f(bracket.get("coherence_at_entry"))
@@ -85,7 +95,9 @@ def coh_retreat_verdict(
         "age_s": age,
         "mae_trough_r": mae,
         "mfe_peak_r": mfe,
+        "live_r": lr,
         "coherence_at_entry": coh,
         "formation_unit": unit or None,
-        "reason": "coh_retreat_floor_mae",
+        "reason": ("coh_retreat_blind_spot_giveback" if in_blind_giveback
+                   else "coh_retreat_floor_mae"),
     }

@@ -315,17 +315,20 @@ def trigger_mae_abort_armed(
         enabled: bool = True,
         mae_floor_r: float = DEFAULT_TRIGGER_MAE_R,
         mfe_weak_max: float = DEFAULT_TRIGGER_MFE_WEAK_MAX,
+        live_r: Any = None,
+        blind_spot_mfe_max: float | None = None,
 ) -> bool:
     """True when a TRIGGER tick should abort an already-underwater unproven leg.
 
     Closes the NBIS/HOOD withhold hole: healthy/proved or shallow-MAE legs
     still withhold on tick-1 TRIGGER (preserving Case A winners), while a leg
-    already past mae_floor_r with mfe < mfe_weak_max aborts immediately so E2
-    owns the close and arms EXHAUSTION + family refractory.
+    already past mae_floor_r with mfe < mfe_weak_max (or in the 0.25R-0.50R
+    blind spot and currently underwater at live_r <= mae_floor_r) aborts
+    immediately so E2 owns the close and arms EXHAUSTION + family refractory.
     Fail-OPEN when excursion evidence is dark.
     """
-    if not enabled or not isinstance(phase_state, dict) or not isinstance(
-            bracket, dict):
+    if not enabled or isinstance(phase_state, dict) is False or isinstance(
+            bracket, dict) is False:
         return False
     if str(phase_state.get("phase") or "") != PHASE_TRIGGER:
         return False
@@ -334,7 +337,16 @@ def trigger_mae_abort_armed(
         return False
     mfe = _f(bracket.get("mfe_peak_r"))
     if mfe is not None and mfe >= float(mfe_weak_max):
-        return False
+        lr = _f(live_r)
+        blind_max = _f(blind_spot_mfe_max)
+        in_blind_giveback = (
+            blind_max is not None
+            and mfe < float(blind_max)
+            and lr is not None
+            and lr <= float(mae_floor_r)
+        )
+        if not in_blind_giveback:
+            return False
     return True
 
 
