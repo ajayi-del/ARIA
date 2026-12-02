@@ -17,6 +17,7 @@ from prop_harness.brains.budget import BudgetBrain
 from prop_harness.brains.drawdown import DrawdownBrain
 from prop_harness.config import PropConfig
 from prop_harness.executor import ProprExecutor
+from prop_harness.io.mfp_client import MfpAPIError
 from prop_harness.io.propr_client import ProprAPIError
 
 
@@ -277,3 +278,179 @@ class TestConfigParse:
         assert cfg.maker_entry_enabled is True
         assert cfg.maker_entry_timeout_s == 12.0
         assert cfg.maker_entry_taker_fallback is False
+
+
+_MARKETABLE = dict(
+    status_code=422, code="validation_error",
+    message="limit order would cross the book; confirmation required",
+    rule_id="marketable-limit-confirmation-required")
+
+
+def _marketable_err(**over):
+    kw = dict(_MARKETABLE)
+    kw.update(over)
+    return MfpAPIError(kw.pop("status_code"), kw.pop("code"),
+                       kw.pop("message"), **kw)
+
+
+class _MarketableClient(_MakerClient):
+    """MFP Elite: a single-leg limit entry is rejected 422 marketable;
+    the full market bracket is accepted."""
+
+    def __init__(self, limit_error, market_error=None):
+        super().__init__(fill_after=1)
+        self.limit_error = limit_error
+        self.market_error = market_error
+
+    def place_orders(self, body):
+        orders = body["orders"]
+        if len(orders) == 1 and orders[0]["type"] == "limit":
+            self.calls.append(body)
+            raise self.limit_error
+        if orders[0]["type"] == "market" and self.market_error:
+            self.calls.append(body)
+            raise self.market_error
+        return super().place_orders(body)
+
+
+class TestMarketableLimitFallback:
+    """2026-12-02: PROP_MAKER_ENTRY=1 on MFP Elite shorts died with 422
+    marketable-limit-confirmation-required (36 lifetime) — no fallback."""
+
+    def test_422_falls_back_to_market_bracket_with_stops(self, tmp_path):
+        client = _MarketableClient(_marketable_err())
+        ex = _exec(tmp_path, client, maker_entry_enabled=True, venue="mfp")
+        before = ex.budget.remaining
+        res = ex.place_bracket("BTC", "sell", 14.0, 100.0, 108.0,
+                               coherence=5.0)
+        assert res.ok is True
+        assert len(client.calls) == 2
+        assert client.calls[0]["orders"][0]["type"] == "limit"
+        fb = client.calls[1]
+        assert fb["orders"][0]["type"] == "market"
+        # stops arm in the SAME batch as the entry — never a naked fill
+        assert any(o["type"] == "stop_market" and o["reduceOnly"]
+                   for o in fb["orders"])
+        assert len(fb["orders"]) == 5
+        # burnt limit intent never reused
+        assert (fb["orders"][0]["intentId"]
+                != client.calls[0]["orders"][0]["intentId"])
+        assert ex.budget.remaining < before  # risk stays committed
+        evs = _events(tmp_path)
+        fbe = [e for e in evs
+               if e["type"] == "maker_entry_marketable_taker_fallback"][0]
+        assert fbe["rule_id"] == "marketable-limit-confirmation-required"
+        assert fbe["status_code"] == 422
+        placed = [e for e in evs if e["type"] == "bracket_placed"][0]
+        assert placed["entry_type"] == "market"
+        assert not any(e["type"] == "bracket_place_rejected" for e in evs)
+
+    def test_registry_row_is_market_entry(self, tmp_path):
+        client = _MarketableClient(_marketable_err())
+        ex = _exec(tmp_path, client, maker_entry_enabled=True)
+        res = ex.place_bracket("BTC", "sell", 14.0, 100.0, 108.0,
+                               coherence=5.0)
+        reg = json.loads((tmp_path / "accounts" / "acct1"
+                          / "registry.json").read_text())
+        row = [b for b in reg["brackets"]
+               if b["semantic_id"] == res.semantic_id][0]
+        assert row["entry_type"] == "market"
+        assert len(row["intents"]) == 5
+
+    def test_matches_on_message_when_rule_id_absent(self, tmp_path):
+        err = _marketable_err(
+            rule_id=None, message="marketable_limit_confirmation_required")
+        client = _MarketableClient(err)
+        ex = _exec(tmp_path, client, maker_entry_enabled=True)
+        assert ex.place_bracket("BTC", "sell", 14.0, 100.0, 108.0,
+                                coherence=5.0).ok is True
+        assert client.calls[1]["orders"][0]["type"] == "market"
+
+    def test_kill_switch_off_is_legacy_reject(self, tmp_path):
+        client = _MarketableClient(_marketable_err())
+        ex = _exec(tmp_path, client, maker_entry_enabled=True,
+                   maker_marketable_fallback_enabled=False)
+        before = ex.budget.remaining
+        res = ex.place_bracket("BTC", "sell", 14.0, 100.0, 108.0,
+                               coherence=5.0)
+        assert res.ok is False
+        assert res.reason.startswith("place rejected")
+        assert len(client.calls) == 1
+        assert ex.budget.remaining == before
+        evs = _events(tmp_path)
+        assert any(e["type"] == "bracket_place_rejected"
+                   and e["phase"] == "maker_entry" for e in evs)
+
+    def test_taker_fallback_off_stands_down_journaled(self, tmp_path):
+        client = _MarketableClient(_marketable_err())
+        ex = _exec(tmp_path, client, maker_entry_enabled=True,
+                   maker_entry_taker_fallback=False)
+        before = ex.budget.remaining
+        res = ex.place_bracket("BTC", "sell", 14.0, 100.0, 108.0,
+                               coherence=5.0)
+        assert res.ok is False
+        assert res.reason == "maker_entry_marketable_standdown"
+        assert len(client.calls) == 1
+        assert ex.budget.remaining == before
+        assert any(e["type"] == "maker_entry_marketable_standdown"
+                   for e in _events(tmp_path))
+
+    def test_unrelated_422_keeps_legacy_reject(self, tmp_path):
+        err = _marketable_err(rule_id="max-resting-orders",
+                              message="too many resting orders")
+        client = _MarketableClient(err)
+        ex = _exec(tmp_path, client, maker_entry_enabled=True)
+        before = ex.budget.remaining
+        res = ex.place_bracket("BTC", "sell", 14.0, 100.0, 108.0,
+                               coherence=5.0)
+        assert res.ok is False
+        assert len(client.calls) == 1
+        assert ex.budget.remaining == before
+
+    def test_non_422_with_same_rule_text_not_matched(self, tmp_path):
+        err = _marketable_err(status_code=400)
+        client = _MarketableClient(err)
+        ex = _exec(tmp_path, client, maker_entry_enabled=True)
+        assert ex.place_bracket("BTC", "sell", 14.0, 100.0, 108.0,
+                                coherence=5.0).ok is False
+        assert len(client.calls) == 1
+
+    def test_market_fallback_reject_releases_budget(self, tmp_path):
+        client = _MarketableClient(
+            _marketable_err(),
+            market_error=MfpAPIError(422, "validation_error", "nope",
+                                     rule_id="max-resting-orders"))
+        ex = _exec(tmp_path, client, maker_entry_enabled=True)
+        before = ex.budget.remaining
+        res = ex.place_bracket("BTC", "sell", 14.0, 100.0, 108.0,
+                               coherence=5.0)
+        assert res.ok is False
+        assert ex.budget.remaining == before
+        assert any(e["type"] == "bracket_place_rejected"
+                   and e["phase"] == "marketable_fallback"
+                   for e in _events(tmp_path))
+
+    def test_unfilled_fallback_events_unchanged(self, tmp_path,
+                                                monkeypatch):
+        monkeypatch.setattr("time.sleep", lambda s: None)
+        client = _MakerClient(fill_after=None)
+        ex = _exec(tmp_path, client, maker_entry_enabled=True,
+                   maker_entry_timeout_s=0.05)
+        assert ex.place_bracket("BTC", "buy", 14.0, 100.0, 92.0,
+                                coherence=5.0).ok is True
+        types = {e["type"] for e in _events(tmp_path)}
+        assert "maker_entry_unfilled_taker_fallback" in types
+        assert "maker_entry_marketable_taker_fallback" not in types
+
+
+class TestMarketableConfigParse:
+    def test_default_on(self, monkeypatch, tmp_path):
+        monkeypatch.delenv("PROP_MAKER_MARKETABLE_FALLBACK", raising=False)
+        monkeypatch.setenv("PROP_STATE_ROOT", str(tmp_path))
+        assert PropConfig.from_env().maker_marketable_fallback_enabled is True
+
+    def test_env_zero_kills(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("PROP_STATE_ROOT", str(tmp_path))
+        monkeypatch.setenv("PROP_MAKER_MARKETABLE_FALLBACK", "0")
+        assert (PropConfig.from_env().maker_marketable_fallback_enabled
+                is False)

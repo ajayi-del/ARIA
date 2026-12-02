@@ -641,6 +641,11 @@ class PropConfig:
     maker_entry_enabled: bool = False
     maker_entry_timeout_s: float = 8.0
     maker_entry_taker_fallback: bool = True
+    # MFP Elite 422 marketable-limit-confirmation-required on the maker
+    # limit (it would cross the book): retry once as the full market
+    # bracket (stops in-batch). PROP_MAKER_MARKETABLE_FALLBACK=0 -> legacy
+    # reject (shorts dead on mfp_crypto, 36 lifetime).
+    maker_marketable_fallback_enabled: bool = True
     # Cost-to-expected-move gate (nine-trade P0/P1). Θ=0.25 shadow-from-
     # birth: live OFF so ATS-39 hard-cap 0.30 still clears ~0.35% ATR
     # probes; journals would-block for census before actuation.
@@ -1362,6 +1367,8 @@ class PropConfig:
             maker_entry_enabled=b("MAKER_ENTRY", False),
             maker_entry_timeout_s=f("MAKER_ENTRY_TIMEOUT_S", 8.0),
             maker_entry_taker_fallback=b("MAKER_ENTRY_TAKER_FALLBACK", True),
+            maker_marketable_fallback_enabled=b(
+                "MAKER_MARKETABLE_FALLBACK", True),
             cost_move_gate_enabled=b("COST_MOVE_GATE", True),
             cost_move_gate_live=b("COST_MOVE_LIVE", False),
             cost_move_theta=f("COST_MOVE_THETA", 0.25),
