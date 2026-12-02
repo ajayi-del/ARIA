@@ -251,7 +251,8 @@ class SignalTap:
                  skew_guard_enabled: bool | None = None,
                  allow_sides: frozenset[str] | None = None,
                  tap_arbiter_meta_enabled: bool = True,
-                 supported_asset_fn: Callable[[str], bool] | None = None):
+                 supported_asset_fn: Callable[[str], bool] | None = None,
+                 reject_arcus_none_coh_enabled: bool = True):
         # asset_class (Governor 2026-11-07 sleeve split): "crypto" keeps only
         # non-xyz: assets, "tradfi" keeps only xyz: assets, "all" = bit-for-bit.
         if asset_class not in ("all", "crypto", "tradfi"):
@@ -262,6 +263,7 @@ class SignalTap:
         # assets emit tap_filtered(reason="no_mfp_market") instead of hitting
         # market_id_for() and printing loop_error "hard refuse".
         self.supported_asset_fn = supported_asset_fn
+        self.reject_arcus_none_coh_enabled = bool(reject_arcus_none_coh_enabled)
         # E0: forward dominant_tier/arbiter_rule/regime when outbox carries
         # them. PROP_TAP_ARBITER_META=0 → ATR-only legacy. Stock often dark.
         self.tap_arbiter_meta_enabled = bool(tap_arbiter_meta_enabled)
@@ -528,6 +530,16 @@ class SignalTap:
             if block_class not in (BLOCK_EXEC, BLOCK_CAPITAL):
                 events.append({"type": "tap_malformed", "line": line[:120]})
                 continue
+            if (self.reject_arcus_none_coh_enabled
+                    and rec.get("src") == "arcus_below_min_notional"
+                    and rec.get("coherence") is None):
+                events.append({"type": "tap_filtered",
+                               "reason": "arcus_none_coherence",
+                               "id": rec["id"],
+                               "symbol": rec["symbol"],
+                               "src": rec.get("src")})
+                self.seen[self._dedup_key(rec)] = now_ms
+                continue
             # WHY (hole a): the claim is only a PENDING hold until the
             # execution attempt resolves — failure-to-execute must not
             # burn the id. Legacy knob off = immediate mark (bit-for-bit).
@@ -548,6 +560,7 @@ class SignalTap:
                 "ts_ms": int(rec["ts_ms"]),
                 "block_class": block_class,
                 "capital_reason": rec.get("capital_reason"),
+                "src": rec.get("src"),
                 # Envelope v2 propagation (hole d): registry rows inherit
                 # these via executor signal_meta; epoch-less legacy rows
                 # stay valid (None fields are absent downstream).

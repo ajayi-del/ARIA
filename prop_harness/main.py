@@ -278,11 +278,11 @@ class Harness:
         )
         self.executor = ProprExecutor(config, self.client, self.budget, self.drawdown)
         self.journal = config.journal_path
-        self._resync_committed("boot")
-        # H4 day-budget latch (SOL stack) — persists across ticks; clears
-        # on UTC budget.roll. Kill OFF → path never arms.
+        # H4 day-budget latch (SOL stack) — initialized before boot resync
+        # so _resync_committed("boot") can clear stale spent_threshold latches.
         self.day_latch_path = root / "accounts" / "acct1" / "day_latch.json"
         self._day_latch = read_json(self.day_latch_path, {}) or {}
+        self._resync_committed("boot")
         _is_mfp = getattr(config, "venue", "propr") == "mfp"
         _mfp_tap_filter = (
             mfp_is_supported_asset
@@ -319,7 +319,10 @@ class Harness:
                               # E0: forward arbiter meta when outbox has it.
                               tap_arbiter_meta_enabled=bool(getattr(
                                   config, "tap_arbiter_meta_enabled", True)),
-                              supported_asset_fn=_mfp_tap_filter)
+                              supported_asset_fn=_mfp_tap_filter,
+                              reject_arcus_none_coh_enabled=bool(getattr(
+                                  config, "tap_reject_arcus_none_coh_enabled",
+                                  True)))
                     if config.outbox_enabled else None)
         self.hl_marks = (None if _is_mfp else
                          HLMarkPlane(stale_s=config.hl_marks_stale_s)
@@ -663,6 +666,24 @@ class Harness:
             "prev_reason": prev.get("reason"), "prev_day": prev.get("day"),
         })
 
+    def _maybe_clear_spent_latch(self, why: str) -> bool:
+        """Clear DAY_LATCH_SPENT when resync/budget growth resolves spent_frac."""
+        if not bool(getattr(
+                self.config, "day_latch_resync_clear_enabled", True)):
+            return False
+        if not self._day_latched() or self.budget.state is None:
+            return False
+        if self._day_latch.get("reason") != ep.DAY_LATCH_SPENT:
+            return False
+        spent = ep.day_budget_spent_frac(
+            self.budget.state.budget, self.budget.remaining)
+        thr = float(getattr(
+            self.config, "day_budget_latch_spent_threshold", 0.70) or 0.70)
+        if spent is not None and spent < thr:
+            self._clear_day_latch(why)
+            return True
+        return False
+
     def _resync_committed(self, why: str) -> None:
         """Snap budget.committed to Σ open-bracket (risk − released).
 
@@ -690,18 +711,20 @@ class Harness:
                 total += max(0.0, float(b.get("risk_usd") or 0.0)
                              - float(b.get("risk_released") or 0.0))
             drift = float(self.budget.state.committed) - total
-            if abs(drift) <= 0.01:
-                return
-            before = float(self.budget.state.committed)
-            self.budget.state.committed = total
-            self.budget.state.ts = time.time()
-            atomic_write_json(self.budget.path, asdict(self.budget.state))
-            append_event(self.journal, {
-                "type": "committed_resync", "why": why,
-                "committed_before": round(before, 2),
-                "committed_after": round(total, 2),
-                "drift": round(drift, 2),
-            })
+            if abs(drift) > 0.01:
+                before = float(self.budget.state.committed)
+                self.budget.state.committed = total
+                self.budget.state.ts = time.time()
+                atomic_write_json(self.budget.path, asdict(self.budget.state))
+                append_event(self.journal, {
+                    "type": "committed_resync", "why": why,
+                    "committed_before": round(before, 2),
+                    "committed_after": round(total, 2),
+                    "drift": round(drift, 2),
+                })
+            _clr = getattr(self, "_maybe_clear_spent_latch", None)
+            if callable(_clr):
+                _clr(f"committed_resync:{why}")
         except Exception as exc:
             append_event(self.journal, {
                 "type": "committed_resync_failed", "why": why,
@@ -1193,6 +1216,17 @@ class Harness:
                                 self.config,
                                 "venue_trend_trigger_mfe_weak_max",
                                 vtz.DEFAULT_TRIGGER_MFE_WEAK_MAX)
+                            _bs_on = bool(getattr(
+                                self.config, "blind_spot_live_retreat_enabled",
+                                True))
+                            _bs_max = (
+                                float(getattr(
+                                    self.config, "blind_spot_mfe_max", 0.50)
+                                    or 0.50)
+                                if _bs_on else None)
+                            _vt_live_r = (
+                                ep.mark_moved_r(bracket, _vmark)
+                                if (_bs_on and _vmark is not None) else None)
                             if vtz.trigger_mae_abort_armed(
                                     _vph, bracket,
                                     enabled=bool(getattr(
@@ -1206,7 +1240,9 @@ class Harness:
                                     mfe_weak_max=(
                                         vtz.DEFAULT_TRIGGER_MFE_WEAK_MAX
                                         if _t_mfe_raw is None
-                                        else float(_t_mfe_raw))):
+                                        else float(_t_mfe_raw)),
+                                    live_r=_vt_live_r,
+                                    blind_spot_mfe_max=_bs_max):
                                 _vab = {
                                     **_vab,
                                     "arm_phase": vtz.PHASE_TRIGGER,
@@ -1295,6 +1331,17 @@ class Harness:
                 if bool(getattr(
                         self.config, "coh_retreat_enabled", True)):
                     try:
+                        _cr_bs_on = bool(getattr(
+                            self.config, "blind_spot_live_retreat_enabled",
+                            True))
+                        _cr_bs_max = (
+                            float(getattr(
+                                self.config, "blind_spot_mfe_max", 0.50)
+                                or 0.50)
+                            if _cr_bs_on else None)
+                        _cr_live_r = (
+                            ep.mark_moved_r(bracket, mark)
+                            if (_cr_bs_on and mark is not None) else None)
                         _crv = cr.coh_retreat_verdict(
                             True, bracket, now=time.time(),
                             coh_max=float(getattr(
@@ -1308,7 +1355,9 @@ class Harness:
                                 0.25) or 0.25),
                             age_min_s=float(getattr(
                                 self.config, "coh_retreat_age_min_s",
-                                600.0) or 600.0))
+                                600.0) or 600.0),
+                            live_r=_cr_live_r,
+                            blind_spot_mfe_max=_cr_bs_max)
                     except Exception:
                         _crv = None
                     if _crv is not None:
@@ -1328,13 +1377,15 @@ class Harness:
                 # lagging LONG vs ≥2 megacap/semi/ai shorts — giveback/
                 # MAE CLOSE; else TRAIL lock_frac×peak. Kill
                 # PROP_FAMILY_FLIP_LONG_HARVEST=0 (or MFP_CLOSE_LONG_FAMILY_FLIP=0).
-                if bool(getattr(
+                if (bool(getattr(
                         self.config,
-                        "family_flip_long_harvest_enabled", True)):
+                        "family_flip_long_harvest_enabled", True))
+                        and not bracket.get("opposite_reload_armed")):
                     try:
                         _open_ff = [
                             b for b in reg.get("brackets", [])
-                            if b.get("status") == "open"]
+                            if b.get("status") == "open"
+                            and not b.get("opposite_reload_armed")]
                         # live_r: brackets do not stamp r_moved; derive
                         # from the mark plane already peeled this tick
                         # (§0.D Y giveback = mfe − live_r).
@@ -1421,12 +1472,29 @@ class Harness:
                                         _ffv.get("reason")
                                         or "family_flip_long_harvested"))
                                 bracket.update(_arm)
-                                bracket["status"] = "closed_external"
-                                bracket["closed_ts"] = _arm[
-                                    "opposite_reload_exit_ts"]
+                                _rel_now = 0.0
+                                if bool(getattr(
+                                        self.config,
+                                        "family_flip_release_on_harvest_enabled",
+                                        True)):
+                                    _rem_risk = max(
+                                        0.0,
+                                        float(bracket.get("risk_usd") or 0.0)
+                                        - float(bracket.get("risk_released") or 0.0))
+                                    if (self.budget.state is not None
+                                            and _rem_risk > 0):
+                                        self.budget.release(_rem_risk, 0.0)
+                                        bracket["risk_released"] = float(
+                                            bracket.get("risk_usd") or 0.0)
+                                        _rel_now = _rem_risk
+                                else:
+                                    bracket["status"] = "closed_external"
+                                    bracket["closed_ts"] = _arm[
+                                        "opposite_reload_exit_ts"]
                                 changed = True
                                 append_event(self.journal, {
                                     "type": "family_flip_long_harvested",
+                                    "risk_released_now": round(_rel_now, 4),
                                     **_ffv})
                                 continue
                             except Exception as _ff_exc:
@@ -1465,7 +1533,8 @@ class Harness:
                     try:
                         _open_legs = [
                             b for b in reg.get("brackets", [])
-                            if b.get("status") == "open"]
+                            if b.get("status") == "open"
+                            and not b.get("opposite_reload_armed")]
                         _mba_lp = mbl.resolve_params(
                             read_json(
                                 self.config.state_root
@@ -2571,10 +2640,15 @@ class Harness:
         # Per-symbol fire floor (WS-A build 5): symbol-specific > class
         # floor. Consulted here (admission ownership) — the executor's
         # class-floor consult site is WS-B-owned.
+        _fail_closed_none_coh = (
+            bool(getattr(self.config, "fail_closed_none_coh_enabled", True))
+            and sig.get("src") == "arcus_below_min_notional"
+        )
         _sym_reason, _sym_floor = ep.symbol_min_coh_fire_verdict(
             sig.get("coherence"), sig.get("asset"), sig.get("symbol"),
             floor_map=ep.parse_symbol_min_coh_map(
-                getattr(self.config, "symbol_min_coh_fire", "")))
+                getattr(self.config, "symbol_min_coh_fire", "")),
+            fail_closed_none=_fail_closed_none_coh)
         if _sym_reason:
             append_event(self.journal, {
                 "type": "tap_signal", "id": sig["id"], "asset": sig["asset"],
@@ -3241,7 +3315,7 @@ class Harness:
             _birth_phase = vtz.PHASE_QUIET
         _sig_meta = {k: sig[k] for k in
                      ("signal_id", "signal_ts", "epoch",
-                      "atr", "atr_abs", "atr_pct",
+                      "atr", "atr_abs", "atr_pct", "src",
                       "dominant_tier", "arbiter_rule", "suppressed_n",
                       "cascade_z")
                      if sig.get(k) is not None}
@@ -3327,6 +3401,8 @@ class Harness:
         _prev_day = self.budget.state.day if self.budget.state else None
         _prev_realized = (self.budget.state.realized
                           if self.budget.state else None)
+        _prev_budget = (self.budget.state.budget
+                        if self.budget.state else None)
         rolled = self.budget.roll(self.drawdown.headroom)
         # Eval trend-day floor: the day is paying us (realized > 0) -> the
         # $50 ceiling; otherwise $40. Raise-only intraday, never shrinks.
@@ -3353,6 +3429,11 @@ class Harness:
                     "day": _prev_day,
                     "realized_usd": _prev_realized,
                 })
+        elif (_prev_budget is not None and self.budget.state
+              and self.budget.state.budget > _prev_budget):
+            _clr = getattr(self, "_maybe_clear_spent_latch", None)
+            if callable(_clr):
+                _clr("budget_grew")
 
     def _hl_plane_tick(self) -> None:
         """Tick HL cascade OI/mark plane + refresh scores.

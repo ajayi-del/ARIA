@@ -1022,9 +1022,16 @@ class ProprExecutor:
                 sid, f"loss veto {_vkey}: n={veto['n']} "
                      f"shrunk_exp=${veto['shrunk_expectancy']:.2f}")
         # H2 coh stamp invariant — refuse dishonest / unit-stain coh.
+        # Fail-closed for None coherence from arcus_below_min_notional emitter.
+        _fail_closed_none_coh = (
+            bool(getattr(self.config, "fail_closed_none_coh_enabled", True))
+            and isinstance(signal_meta, dict)
+            and signal_meta.get("src") == "arcus_below_min_notional"
+        )
         coh_reason = ep.coh_stamp_verdict(
             coherence, bool(getattr(
-                self.config, "coh_stamp_invariant_enabled", True)))
+                self.config, "coh_stamp_invariant_enabled", True)),
+            fail_closed_none=_fail_closed_none_coh)
         if coh_reason:
             return self._reject(sid, coh_reason)
         # ATS-103: crypto fire floor — mainly high-coh crypto executes
@@ -1034,7 +1041,8 @@ class ProprExecutor:
             enabled=bool(getattr(
                 self.config, "crypto_min_coh_fire_enabled", True)),
             min_coh=float(getattr(
-                self.config, "crypto_min_coh_fire", 7.5) or 0.0))
+                self.config, "crypto_min_coh_fire", 7.5) or 0.0),
+            fail_closed_none=_fail_closed_none_coh)
         if fire_reason:
             return self._reject(sid, fire_reason,
                                 coherence=coherence,
@@ -1048,7 +1056,8 @@ class ProprExecutor:
             enabled=bool(getattr(
                 self.config, "tradfi_min_coh_fire_enabled", True)),
             min_coh=float(getattr(
-                self.config, "tradfi_min_coh_fire", 0.0) or 0.0))
+                self.config, "tradfi_min_coh_fire", 0.0) or 0.0),
+            fail_closed_none=_fail_closed_none_coh)
         if tfire_reason:
             return self._reject(sid, tfire_reason,
                                 coherence=coherence,
@@ -1666,6 +1675,8 @@ class ProprExecutor:
         # the budget (TRX $7→$19.84). Fail-OPEN: reduce error → stay at
         # new_risk (same as today). Kill PROP_REBASE_DOWNSIZE_ENABLED=0 →
         # legacy (register only, no actuator).
+        _downsized = False
+        _final_risk = float(new_risk)
         if (bool(getattr(self.config, "rebase_downsize_enabled", True))
                 and old_risk > 0
                 and new_risk > old_risk * (1.0 + float(getattr(
@@ -1676,6 +1687,13 @@ class ProprExecutor:
             if _target > 0 and _excess > 0:
                 try:
                     self.client.reduce_position(bracket["asset"], _excess)
+                    if bool(getattr(self.config, "rebase_risk_sync_enabled", True)):
+                        _downsized = True
+                        _target_rounded = round(_target, 8)
+                        bracket["quantity"] = str(_target_rounded)
+                        _final_risk = round(_target_rounded * _denom, 4)
+                        if abs(_final_risk - old_risk) <= 0.01:
+                            _final_risk = old_risk
                     append_event(self.journal, {
                         "type": "rebase_risk_downsized",
                         "semantic_id": sid, "asset": bracket.get("asset"),
@@ -1688,6 +1706,22 @@ class ProprExecutor:
                     append_event(self.journal, {
                         "type": "rebase_downsize_error",
                         "semantic_id": sid, "error": str(exc)})
+        if bool(getattr(self.config, "rebase_risk_sync_enabled", True)):
+            _delta = _final_risk - old_risk
+            bracket["risk_usd"] = round(_final_risk, 4)
+            if abs(_delta) > 1e-6 and getattr(self.budget, "state", None) is not None:
+                if _delta > 0:
+                    self.budget.commit(_delta)
+                else:
+                    self.budget.release(-_delta, 0.0)
+                append_event(self.journal, {
+                    "type": "rebase_budget_synced",
+                    "semantic_id": sid, "asset": bracket.get("asset"),
+                    "old_risk": round(old_risk, 4),
+                    "new_risk": round(_final_risk, 4),
+                    "delta": round(_delta, 4),
+                    "downsized": _downsized,
+                })
         return True
 
     def protect_realized_bank(self, bracket: dict, position: dict,
@@ -3030,7 +3064,9 @@ class ProprExecutor:
             return False
         prev_peak = bracket.get("mfe_peak_r")
         prev_trough = bracket.get("mae_trough_r")
-        ep.ratchet_mfe_peak_r(bracket, mark)
+        ep.ratchet_mfe_peak_r(
+            bracket, mark,
+            seed_zero=bool(getattr(self.config, "mfe_seed_zero_enabled", True)))
         ep.ratchet_mae_trough_r(bracket, mark)
         return (bracket.get("mfe_peak_r") != prev_peak
                 or bracket.get("mae_trough_r") != prev_trough)

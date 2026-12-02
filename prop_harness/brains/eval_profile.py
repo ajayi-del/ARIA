@@ -288,13 +288,13 @@ TRADFI_MIN_COH_FIRE_STANDDOWN = "tradfi_min_coh_fire"
 
 def tradfi_min_coh_fire_verdict(
         coherence: Any, asset: Any, *,
-        enabled: bool = True, min_coh: float = 0.0) -> str | None:
+        enabled: bool = True, min_coh: float = 0.0,
+        fail_closed_none: bool = False) -> str | None:
     """Refuse xyz: entries below the stock fire floor. The sub-4 stock
     churn loop (GOLD x24 re-entries at coh 2-5, -$106 in the 3.x band)
     was the turbo2 bleed; the stock edge starts at 4.x. Crypto never
     binds (the crypto leg owns that side). min_coh<=0 / kill OFF ->
-    None (legacy). Dark coh -> allow (fail-open, H2 still refuses
-    dishonest stamps)."""
+    None (legacy). Dark coh -> allow unless fail_closed_none=True."""
     if not is_tradfi_asset(asset):
         return None
     if not enabled:
@@ -304,7 +304,7 @@ def tradfi_min_coh_fire_verdict(
         return None
     coh = _f(coherence)
     if coh is None:
-        return None
+        return TRADFI_MIN_COH_FIRE_STANDDOWN if fail_closed_none else None
     if coh < thr:
         return TRADFI_MIN_COH_FIRE_STANDDOWN
     return None
@@ -691,12 +691,12 @@ def _symbol_floor_keys(asset: Any, signal_symbol: Any) -> list[str]:
 
 def symbol_min_coh_fire_verdict(
         coherence: Any, asset: Any, signal_symbol: Any, *,
-        floor_map: dict[str, float] | None = None) -> tuple[str | None, float | None]:
+        floor_map: dict[str, float] | None = None,
+        fail_closed_none: bool = False) -> tuple[str | None, float | None]:
     """Refuse entries below the symbol-specific floor.
 
     Returns (reason_or_None, floor_used). Empty map → (None, None)
-    (legacy). Dark coh → allow (fail-open, H2 stamp still refuses
-    dishonest units)."""
+    (legacy). Dark coh → allow unless fail_closed_none=True."""
     if not floor_map:
         return None, None
     thr: float | None = None
@@ -709,7 +709,7 @@ def symbol_min_coh_fire_verdict(
         return None, None
     coh = _f(coherence)
     if coh is None:
-        return None, thr
+        return (SYMBOL_MIN_COH_FIRE_STANDDOWN if fail_closed_none else None), thr
     if coh < thr:
         return SYMBOL_MIN_COH_FIRE_STANDDOWN, thr
     return None, thr
@@ -722,12 +722,13 @@ CRYPTO_MIN_COH_FIRE_STANDDOWN = "crypto_min_coh_fire"
 def crypto_min_coh_fire_verdict(
         coherence: Any, asset: Any, *,
         enabled: bool = True,
-        min_coh: float = 7.5) -> str | None:
+        min_coh: float = 7.5,
+        fail_closed_none: bool = False) -> str | None:
     """Refuse crypto entries below the fire floor. xyz: stocks never bind.
 
     Kill OFF / min_coh<=0 → None (legacy). Dark/unparseable coh → allow
-    (fail-open; H2 stamp still refuses dishonest units). Parseable coh
-    below min → CRYPTO_MIN_COH_FIRE_STANDDOWN."""
+    unless fail_closed_none=True. Parseable coh below min →
+    CRYPTO_MIN_COH_FIRE_STANDDOWN."""
     if not enabled:
         return None
     thr = _f(min_coh)
@@ -737,7 +738,7 @@ def crypto_min_coh_fire_verdict(
         return None
     coh = _f(coherence)
     if coh is None:
-        return None
+        return CRYPTO_MIN_COH_FIRE_STANDDOWN if fail_closed_none else None
     if coh < thr:
         return CRYPTO_MIN_COH_FIRE_STANDDOWN
     return None
@@ -823,13 +824,20 @@ RUNNER_BANK_FLOOR_RUNGS: tuple[tuple[float, float], ...] = (
 )
 
 
-def ratchet_mfe_peak_r(bracket: dict, mark: Any) -> float | None:
-    """Raise-only birth-R peak on the bracket. None if mark unusable."""
+def ratchet_mfe_peak_r(bracket: dict, mark: Any, *,
+                       seed_zero: bool = True) -> float | None:
+    """Raise-only birth-R peak on the bracket. None if mark unusable.
+
+    When seed_zero=True, a first valid mark seeds 0.0 on straight-red trades
+    so coh_retreat distinguishes measured zero favorable move from dark marks."""
     moved = mark_moved_r(bracket, mark)
     if moved is None:
         return None
-    prev = _f(bracket.get("mfe_peak_r")) or 0.0
-    if moved > prev:
+    prev = _f(bracket.get("mfe_peak_r"))
+    if prev is None:
+        if seed_zero or moved > 0.0:
+            bracket["mfe_peak_r"] = max(0.0, float(moved))
+    elif moved > prev:
         bracket["mfe_peak_r"] = float(moved)
     return _f(bracket.get("mfe_peak_r"))
 
@@ -1888,17 +1896,19 @@ COH_STAMP_REFUSED = "coh_stamp_refused"
 COH_UNIT_STAIN_HI = 1.0  # exclusive: 0 < coh < 1.0
 
 
-def coh_stamp_verdict(coherence: Any, enabled: bool = True) -> str | None:
+def coh_stamp_verdict(coherence: Any, enabled: bool = True, *,
+                      fail_closed_none: bool = False) -> str | None:
     """Refuse place when stamped coh is outside honest 0–10 (or unit stain).
 
     Returns standdown reason, or None to allow. Kill switch off → None
-    (legacy bit-for-bit). None/absent coherence → allow (probe paths may
-    omit). NaN/inf / out of [0,10] / (0,1) stain → COH_STAMP_REFUSED.
+    (legacy bit-for-bit). None/absent coherence → allow unless
+    fail_closed_none=True. NaN/inf / out of [0,10] / (0,1) stain →
+    COH_STAMP_REFUSED.
     """
     if not enabled:
         return None
     if coherence is None:
-        return None
+        return COH_STAMP_REFUSED if fail_closed_none else None
     coh = _f(coherence)
     if coh is None:
         return COH_STAMP_REFUSED
