@@ -830,6 +830,21 @@ class _ReduceClient:
         return []
 
 
+class _FakeBudget:
+    # Fix 4 (2026-12-02): rebase now moves the budget on |Δ|>$1 — the fake
+    # must implement commit/release so the contract is exercised.
+    def __init__(self):
+        self.remaining = 1000.0
+        self.commits: list[float] = []
+        self.releases: list[tuple[float, float]] = []
+
+    def commit(self, amount):
+        self.commits.append(amount)
+
+    def release(self, amount, realized):
+        self.releases.append((amount, realized))
+
+
 def _rebase_fake(tmp_path: Path, **cfg_over):
     from prop_harness.executor import ProprExecutor
     cfg = SimpleNamespace(
@@ -841,7 +856,7 @@ def _rebase_fake(tmp_path: Path, **cfg_over):
         config=cfg,
         journal=tmp_path / "journal" / "events.jsonl",
         drawdown=SimpleNamespace(state=None, mult=1.0),
-        budget=SimpleNamespace(remaining=1000.0),
+        budget=_FakeBudget(),
         client=None)
     return fake, ProprExecutor.rebase_entry_from_venue
 
@@ -890,6 +905,8 @@ class TestRebaseDownsize:
         assert any(r.get("type") == "rebase_risk_recommitted" for r in rows)
         assert not any(r.get("type") == "rebase_risk_downsized"
                        for r in rows)
+        # Fix 4: risk 10 → 30, Δ=+20 > $1 → budget commits the difference.
+        assert fake.budget.commits == [pytest.approx(20.0)]
 
     def test_reduce_error_fails_open(self, tmp_path):
         fake, meth = _rebase_fake(tmp_path)
