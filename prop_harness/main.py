@@ -1137,9 +1137,15 @@ class Harness:
                         if _vmark is not None:
                             self._push_venue_mark(
                                 bracket["asset"], _vmark)
-                        _vrow = self._venue_trend_row(bracket["asset"])
+                        _v_now = time.time()
+                        _v_aft = float(getattr(
+                            self.config, "venue_trend_aftermath_s", 600.0)
+                            or 600.0)
+                        _v_stale = min(120.0, _v_aft) if _v_aft > 0 else 120.0
+                        _vrow = self._venue_trend_row(
+                            bracket["asset"], now=_v_now, max_age_s=_v_stale)
                         _vph = self._trend_phase_for(
-                            bracket["asset"], now=time.time())
+                            bracket["asset"], now=_v_now)
                         _vab = vtz.abort_check(
                             _vrow, bracket.get("side"),
                             threshold=float(getattr(
@@ -1147,8 +1153,10 @@ class Harness:
                                 0.75) or 0.75))
                         # E2: TRIGGER = would_* only (Case A first-tick);
                         # EXPANSION+ arms real abort. Lifecycle OFF = legacy.
-                        # LIVE E2: TRIGGER journals only; EXPANSION+ aborts.
-                        # Kill ACTUATE=0 → legacy hot-threshold abort.
+                        # Lever 3: TRIGGER escalates to real abort when leg is
+                        # already deep underwater (mae <= floor) and unproven,
+                        # so E2 owns the close + arms EXHAUSTION/refractory
+                        # instead of withholding into a late coh_retreat cut.
                         _life_on = bool(getattr(
                             self.config,
                             "venue_trend_lifecycle_enabled", True))
@@ -1157,11 +1165,42 @@ class Harness:
                             "venue_trend_lifecycle_actuate", True))
                         if (_vab is not None and _life_act
                                 and not vtz.abort_armed(_vph, _life_on)):
-                            _vab_shadow = dict(_vab)
-                            _vab_shadow["phase"] = (
-                                (_vph or {}).get("phase")
-                                or vtz.PHASE_TRIGGER)
-                            _vab = None  # TRIGGER: no act
+                            _t_mae_raw = getattr(
+                                self.config, "venue_trend_trigger_mae_r",
+                                vtz.DEFAULT_TRIGGER_MAE_R)
+                            _t_mfe_raw = getattr(
+                                self.config,
+                                "venue_trend_trigger_mfe_weak_max",
+                                vtz.DEFAULT_TRIGGER_MFE_WEAK_MAX)
+                            if vtz.trigger_mae_abort_armed(
+                                    _vph, bracket,
+                                    enabled=bool(getattr(
+                                        self.config,
+                                        "venue_trend_trigger_mae_abort_enabled",
+                                        True)),
+                                    mae_floor_r=(
+                                        vtz.DEFAULT_TRIGGER_MAE_R
+                                        if _t_mae_raw is None
+                                        else float(_t_mae_raw)),
+                                    mfe_weak_max=(
+                                        vtz.DEFAULT_TRIGGER_MFE_WEAK_MAX
+                                        if _t_mfe_raw is None
+                                        else float(_t_mfe_raw))):
+                                _vab = {
+                                    **_vab,
+                                    "arm_phase": vtz.PHASE_TRIGGER,
+                                    "trigger_mae_escalated": True,
+                                    "mae_trough_r": bracket.get(
+                                        "mae_trough_r"),
+                                    "mfe_peak_r": bracket.get("mfe_peak_r"),
+                                }
+                                _vab_shadow = None
+                            else:
+                                _vab_shadow = dict(_vab)
+                                _vab_shadow["phase"] = (
+                                    (_vph or {}).get("phase")
+                                    or vtz.PHASE_TRIGGER)
+                                _vab = None  # TRIGGER: no act
                         else:
                             _vab_shadow = None
                     except Exception:
@@ -1211,12 +1250,15 @@ class Harness:
                                             "venue_trend_family_refractory_s",
                                             600.0) or 600.0)))
                                 self._stamp_trend_phase_exit(bracket)
+                                changed = True
                                 self._persist_venue_trend_state(_vab_now)
                                 append_event(self.journal, {
                                     "type": "venue_trend_aborted",
                                     "semantic_id": bracket.get(
                                         "semantic_id"),
                                     "phase": (_post or {}).get("phase"),
+                                    "arm_phase": ((_vph or {}).get("phase")
+                                                  if _vph else None),
                                     **_vab})
                                 continue
                             except Exception as _vab_exc:
@@ -2062,8 +2104,11 @@ class Harness:
             art = aedge.make_artifact(stats)
             atomic_write_json(self.config.arbiter_edge_artifact, art)
             # H4 dedicated phase×side rollup (Case A serial abort learning).
+            _h4_skip_quiet = bool(getattr(
+                self.config, "arbiter_edge_h4_skip_quiet", True))
             pstats = aedge.build_phase_stats(
-                rows, min_n=_min_n, epoch_ts=_epoch)
+                rows, min_n=_min_n, epoch_ts=_epoch,
+                skip_quiet=_h4_skip_quiet)
             atomic_write_json(
                 self.config.trend_phase_stats_artifact,
                 aedge.make_artifact(pstats, grain="phase_side"))
@@ -2357,10 +2402,14 @@ class Harness:
             return "resolved"
         # E2 tape-emotion admission LIVE: EXPANSION veto + EXHAUSTION /
         # family refractory. TRIGGER no act. Fail-OPEN when hist dark.
+        # Lever 1: all venues (ns_stock/ft/mfp) when all_venues=True.
         # Separate from BOOK retreat (coh_retreat / family_flip).
         if (bool(getattr(self.config, "venue_trend_z_enabled", True))
-                and str(getattr(self.config, "venue", "")).lower()
-                == "mfp"
+                and vtz.admission_refractory_allowed(
+                    getattr(self.config, "venue", ""),
+                    all_venues=bool(getattr(
+                        self.config,
+                        "venue_trend_admission_all_venues_enabled", True)))
                 and bool(getattr(
                     self.config, "venue_trend_lifecycle_actuate", True))):
             try:
@@ -2380,8 +2429,13 @@ class Harness:
                         "side": sig["side"],
                         "coherence": sig.get("coherence"), **_exh})
                     return "resolved"
+                _aft_s = float(getattr(
+                    self.config, "venue_trend_aftermath_s", 600.0) or 600.0)
                 _adm_vt = vtz.veto_check(
-                    self._venue_trend_row(sig["asset"]), sig["side"],
+                    self._venue_trend_row(
+                        sig["asset"], now=_now,
+                        max_age_s=min(120.0, _aft_s) if _aft_s > 0 else 120.0),
+                    sig["side"],
                     threshold=float(getattr(
                         self.config, "venue_trend_abort_score", 0.75)
                         or 0.75))
@@ -2414,7 +2468,9 @@ class Harness:
                     loss_veto_artifact=read_json(
                         self.config.loss_veto_artifact, None),
                     phase_stats_artifact=read_json(
-                        self.config.trend_phase_stats_artifact, None))
+                        self.config.trend_phase_stats_artifact, None),
+                    h4_skip_quiet=bool(getattr(
+                        self.config, "arbiter_edge_h4_skip_quiet", True)))
                 if _ae is not None:
                     append_event(self.journal, {
                         "type": aedge.ARBITER_EDGE_BLOCK,
@@ -3162,9 +3218,17 @@ class Harness:
                 threshold=float(getattr(
                     self.config, "hl_cascade_veto_score", 0.75) or 0.75))
         if (bool(getattr(self.config, "venue_trend_z_enabled", True))
-                and _venue_place == "mfp"):
+                and vtz.admission_refractory_allowed(
+                    _venue_place,
+                    all_venues=bool(getattr(
+                        self.config,
+                        "venue_trend_admission_all_venues_enabled", True)))):
             try:
-                _vt_row = self._venue_trend_row(sig["asset"])
+                _aft_pl = float(getattr(
+                    self.config, "venue_trend_aftermath_s", 600.0) or 600.0)
+                _vt_row = self._venue_trend_row(
+                    sig["asset"], now=_now,
+                    max_age_s=min(120.0, _aft_pl) if _aft_pl > 0 else 120.0)
                 _vt_ph = self._trend_phase_for(sig["asset"], now=_now)
                 _vt_wv = vtz.veto_check(
                     _vt_row, sig["side"],
@@ -3361,13 +3425,22 @@ class Harness:
                 return
         hist.append((ts, m))
 
-    def _venue_trend_row(self, asset: str) -> dict | None:
-        """Trend-z row for asset, or None when hist thin / kill / fault."""
+    def _venue_trend_row(self, asset: str, *,
+                         now: float | None = None,
+                         max_age_s: float | None = None) -> dict | None:
+        """Trend-z row for asset, or None when hist thin / stale / kill / fault."""
         if not bool(getattr(self.config, "venue_trend_z_enabled", True)):
             return None
         hist = self._venue_mark_hist.get(asset)
         if not hist:
             return None
+        if now is not None and max_age_s is not None and float(max_age_s) > 0:
+            try:
+                last_ts = float(hist[-1][0])
+                if float(now) - last_ts > float(max_age_s):
+                    return None
+            except (TypeError, ValueError, IndexError):
+                return None
         try:
             return vtz.trend_z(
                 list(hist),
@@ -3425,15 +3498,23 @@ class Harness:
         if not bool(getattr(self.config, "venue_trend_lifecycle_enabled", True)):
             return None
         ts = time.time() if now is None else float(now)
-        row = self._venue_trend_row(asset)
+        _aftermath_s = float(getattr(
+            self.config, "venue_trend_aftermath_s", 600.0) or 600.0)
+        _stale_s = min(120.0, _aftermath_s) if _aftermath_s > 0 else 120.0
+        row = self._venue_trend_row(asset, now=ts, max_age_s=_stale_s)
         prev = self._venue_trend_phases.get(asset)
+        _reheat_raw = getattr(
+            self.config, "venue_trend_trigger_reheat_s",
+            vtz.DEFAULT_TRIGGER_REHEAT_S)
+        _reheat_s = (vtz.DEFAULT_TRIGGER_REHEAT_S
+                     if _reheat_raw is None else float(_reheat_raw))
         st = vtz.lifecycle_step(
             prev, row, ts,
             expansion_ticks=int(getattr(
                 self.config, "venue_trend_expansion_ticks", 2) or 2),
-            aftermath_s=float(getattr(
-                self.config, "venue_trend_aftermath_s", 600.0) or 600.0),
-            committed=committed)
+            aftermath_s=_aftermath_s,
+            committed=committed,
+            trigger_reheat_s=_reheat_s)
         self._venue_trend_phases[asset] = st
         return st
 
