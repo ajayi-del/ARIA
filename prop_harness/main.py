@@ -57,7 +57,8 @@ from .io.journal import append_event, atomic_write_json, read_json
 from .io.hl_marks import HLMarkPlane
 from .io.hl_plane import HLDataPlane
 from .brains import hl_cascade as hlc
-from .io.mfp_client import MfpAPIError, MfpUnknownState
+from .io.mfp_client import (MfpAPIError, MfpUnknownState,
+                            is_supported_asset as mfp_is_supported_asset)
 from .io.propr_client import ProprAPIError, ProprClient, ProprUnknownState
 from .io.signal_tap import (DEFAULT_REMOTE_OUTBOX, SignalTap,
                             fetch_local, fetch_ssh,
@@ -282,6 +283,13 @@ class Harness:
         # on UTC budget.roll. Kill OFF → path never arms.
         self.day_latch_path = root / "accounts" / "acct1" / "day_latch.json"
         self._day_latch = read_json(self.day_latch_path, {}) or {}
+        _is_mfp = getattr(config, "venue", "propr") == "mfp"
+        _mfp_tap_filter = (
+            mfp_is_supported_asset
+            if (_is_mfp and bool(getattr(
+                config, "tap_mfp_market_filter_enabled", True)))
+            else None
+        )
         self.tap = (SignalTap(root / "cursor.json", ttl_s=config.signal_ttl_s,
                               asset_class=config.asset_class,
                               families=(frozenset(f.strip() for f in
@@ -310,9 +318,9 @@ class Harness:
                                   or ""),
                               # E0: forward arbiter meta when outbox has it.
                               tap_arbiter_meta_enabled=bool(getattr(
-                                  config, "tap_arbiter_meta_enabled", True)))
+                                  config, "tap_arbiter_meta_enabled", True)),
+                              supported_asset_fn=_mfp_tap_filter)
                     if config.outbox_enabled else None)
-        _is_mfp = getattr(config, "venue", "propr") == "mfp"
         self.hl_marks = (None if _is_mfp else
                          HLMarkPlane(stale_s=config.hl_marks_stale_s)
                          if config.hl_marks_enabled else None)

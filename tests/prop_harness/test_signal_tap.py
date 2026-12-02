@@ -187,8 +187,11 @@ class TestConsume:
         # 4, indices 2, stocks 13. xyz: assets ride XYZ_DEFAULT_SPEC.
         assert SYMBOL_MAP["BTC-USD"] == "BTC"
         assert SYMBOL_MAP["AAVE-USD"] == "AAVE"
+        assert SYMBOL_MAP["WIF-USD"] == "WIF"
         assert SYMBOL_MAP["XAUT-USD"] == "xyz:GOLD"
-        assert SYMBOL_MAP["SPCX-USD"] == "xyz:SP500"
+        assert SYMBOL_MAP["SPCX-USD"] == "xyz:SPCX"
+        assert SYMBOL_MAP["SAMSUNG-USD"] == "xyz:SAMSUNG"
+        assert SYMBOL_MAP["SKHX-USD"] == "xyz:SKHYNIX"
         assert SYMBOL_MAP["NVDA-USD"] == "xyz:NVDA"
         assert SYMBOL_MAP["SMCI-USD"] == "xyz:SMCI"
         assert SYMBOL_MAP["CRCL-USD"] == "xyz:CRCL"
@@ -201,7 +204,7 @@ class TestConsume:
         assert SYMBOL_MAP["BRENTOIL-USD"] == "xyz:BRENTOIL"
         assert SYMBOL_MAP["KORU-USD"] == "xyz:KORU"
         assert SYMBOL_MAP["ANT-USD"] == "xyz:ANT"
-        assert len(SYMBOL_MAP) == 164
+        assert len(SYMBOL_MAP) == 165
         # Graph 7 hygiene: refuse table covers census gaps; never invents routes
         assert len(REFUSE_SYMBOLS) >= 21
         assert set(REFUSE_SYMBOLS).isdisjoint(SYMBOL_MAP)
