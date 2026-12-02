@@ -541,6 +541,25 @@ class PropConfig:
     venue_trend_z_min: float = 2.0
     venue_trend_z_ref: float = 4.0
     venue_trend_abort_score: float = 0.75
+    # Consciousness E0–E4 (2026-12-01). Governor OVERRIDE: ALL LIVE.
+    # Fail-OPEN only when sensor dark. Kill any *_ACTUATE=0 → legacy.
+    # E0: tap forwards dominant_tier/arbiter_rule/regime (stock often dark).
+    tap_arbiter_meta_enabled: bool = True
+    # E2: lifecycle LIVE — TRIGGER no abort; EXPANSION+ aborts; refractory
+    # blocks serial re-entry. Thin hist → fail-OPEN (no invented phase).
+    venue_trend_lifecycle_enabled: bool = True
+    venue_trend_lifecycle_actuate: bool = True
+    venue_trend_expansion_ticks: int = 2
+    venue_trend_aftermath_s: float = 600.0
+    venue_trend_family_refractory_s: float = 600.0
+    # E3: publish + admission veto LIVE (dark artifact → fail-OPEN).
+    arbiter_edge_enabled: bool = True
+    arbiter_edge_actuate: bool = True
+    arbiter_edge_min_n: int = 5
+    # E4: MBA Schelling bump LIVE when dominant_tier stamped.
+    mba_arbiter_prior_enabled: bool = True
+    mba_arbiter_prior_actuate: bool = True
+    mba_arbiter_prior_w: float = 0.10
     # Weak-stop BIRTH floor (2026-11-19): widen-ONLY at place_bracket.
     # Live hold<90s scrapes median birth_stop_pct≈0.35% (=3.9×RT) — fee-
     # tick death band. Crypto 0.75% (=8.3×RT) / tradfi 0.50% (=5.6×RT);
@@ -916,6 +935,21 @@ class PropConfig:
     def journal_path(self) -> Path:
         return self.state_root / "journal" / "events.jsonl"
 
+    @property
+    def arbiter_edge_artifact(self) -> Path:
+        """E3/H1–H2 belief artifact — seat-local; never events.jsonl."""
+        return self.state_root / "program" / "arbiter_edge.json"
+
+    @property
+    def trend_phase_stats_artifact(self) -> Path:
+        """H4 phase×side expectancy — Case A serial-abort learning."""
+        return self.state_root / "program" / "trend_phase_stats.json"
+
+    @property
+    def venue_trend_state_path(self) -> Path:
+        """E2 persist — mark hist + phases across boot (no amnesia)."""
+        return self.state_root / "venue_trend_state.json"
+
     @classmethod
     def from_env(cls) -> "PropConfig":
         state_root = Path(os.environ.get("PROP_STATE_ROOT", DEFAULT_STATE_ROOT)).expanduser()
@@ -1222,6 +1256,20 @@ class PropConfig:
             venue_trend_z_min=f("VENUE_TREND_Z_MIN", 2.0),
             venue_trend_z_ref=f("VENUE_TREND_Z_REF", 4.0),
             venue_trend_abort_score=f("VENUE_TREND_ABORT_SCORE", 0.75),
+            tap_arbiter_meta_enabled=b("TAP_ARBITER_META", True),
+            venue_trend_lifecycle_enabled=b("VENUE_TREND_LIFECYCLE", True),
+            venue_trend_lifecycle_actuate=b(
+                "VENUE_TREND_LIFECYCLE_ACTUATE", True),
+            venue_trend_expansion_ticks=i("VENUE_TREND_EXPANSION_TICKS", 2),
+            venue_trend_aftermath_s=f("VENUE_TREND_AFTERMATH_S", 600.0),
+            venue_trend_family_refractory_s=f(
+                "VENUE_TREND_FAMILY_REFRACTORY_S", 600.0),
+            arbiter_edge_enabled=b("ARBITER_EDGE", True),
+            arbiter_edge_actuate=b("ARBITER_EDGE_ACTUATE", True),
+            arbiter_edge_min_n=i("ARBITER_EDGE_MIN_N", 5),
+            mba_arbiter_prior_enabled=b("MBA_ARBITER_PRIOR", True),
+            mba_arbiter_prior_actuate=b("MBA_ARBITER_PRIOR_ACTUATE", True),
+            mba_arbiter_prior_w=f("MBA_ARBITER_PRIOR_W", 0.10),
             stop_floor_enabled=b("STOP_FLOOR", True),
             stop_floor_pct_crypto=f("STOP_FLOOR_PCT_CRYPTO", 0.75),
             stop_floor_pct_tradfi=f("STOP_FLOOR_PCT_TRADFI", 0.50),

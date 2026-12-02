@@ -1341,6 +1341,13 @@ class ProprExecutor:
             **({k: signal_meta[k]
                 for k in ("signal_id", "signal_ts", "epoch")
                 if signal_meta and signal_meta.get(k) is not None}),
+            # E1 birth identity (consciousness) — cortex may be dark on
+            # stock; QUIET/absent is honest fail-OPEN.
+            **({k: signal_meta[k]
+                for k in ("dominant_tier", "arbiter_rule", "suppressed_n",
+                          "regime_at_entry", "trend_phase_at_entry",
+                          "cascade_z")
+                if signal_meta and signal_meta.get(k) is not None}),
         })
         self._save_registry(reg)
         # Accumulate proximate re-spend when a place cleared the latch budget.
