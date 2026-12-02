@@ -167,6 +167,46 @@ def _snapshot_r_moved(side: str, entry: float, stop: float,
     return None
 
 
+def _post_clip_floor_usd(config, asset) -> float:
+    """Final min-viable floor at the point where size is final.
+
+    The risk_for_signal floor runs BEFORE the shrink chain (rung tighten,
+    rem clip, company rung, G1 cap) — re-check after all layers. Reuses the
+    existing knobs; tradfi (xyz:) maxes in the eval tradfi floor.
+    """
+    floor = float(getattr(config, "min_viable_risk_usd", 7.0) or 7.0)
+    if (str(asset or "").startswith("xyz:")
+            and bool(getattr(config, "eval_tradfi_min_risk_enabled", False))):
+        floor = max(floor, float(getattr(
+            config, "eval_tradfi_min_risk_usd", 14.0) or 14.0))
+    return floor
+
+
+def _harvest_budget_release(config, budget, bracket: dict,
+                            exit_mark) -> tuple[float, float]:
+    """Release committed risk + realized leg after a harvest close.
+
+    Mirrors the reconcile close-path release semantics. Single-release
+    holds: venue sync skips brackets with closed_ts set.
+    """
+    remaining_risk = float(bracket.get("risk_usd") or 0.0) - float(
+        bracket.get("risk_released", 0.0) or 0.0)
+    realized_leg = 0.0
+    if bool(getattr(config, "budget_realized_enabled", False)) and exit_mark:
+        try:
+            qty = float(bracket.get("quantity") or 0.0)
+            entry = float(bracket.get("entry_ref") or 0.0)
+            sgn = (1.0 if str(bracket.get("side") or "").lower()
+                   in ("buy", "long") else -1.0)
+            realized_leg = qty * (float(exit_mark) - entry) * sgn
+            realized_leg -= float(bracket.get(
+                "budget_realized_released", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            realized_leg = 0.0
+    budget.release(max(0.0, remaining_risk), realized_leg)
+    return max(0.0, remaining_risk), realized_leg
+
+
 def build_positions_snapshot(brackets: list[dict], account_id: str,
                              sleeve: str, now: float,
                              max_positions: int = 3,
@@ -1428,6 +1468,14 @@ class Harness:
                                 append_event(self.journal, {
                                     "type": "family_flip_long_harvested",
                                     **_ffv})
+                                # Cannae release (2026-12-02): the harvest
+                                # closed the position — release the committed
+                                # risk + the realized leg, same semantics as
+                                # the reconcile close path. Single-release
+                                # holds: venue sync skips closed_ts brackets.
+                                _harvest_budget_release(
+                                    self.config, self.budget, bracket,
+                                    _exit_mark)
                                 continue
                             except Exception as _ff_exc:
                                 append_event(self.journal, {
@@ -1927,6 +1975,18 @@ class Harness:
         if self.config.profile != "evaluation" or not self.budget.state:
             return
         if self._day_latched():
+            # Recovery clear (2026-12-02): the spent latch armed with frozen
+            # remaining=0.0 never cleared intraday even after budget
+            # recovered (harvest release / rebase release). Hysteresis 0.05.
+            if self._day_latch.get("reason") == "spent_threshold":
+                spent = ep.day_budget_spent_frac(
+                    self.budget.state.budget, self.budget.remaining)
+                _thr = float(getattr(
+                    self.config, "day_budget_latch_spent_threshold", 0.70)
+                    or 0.70)
+                if spent < _thr - 0.05:
+                    self._clear_day_latch("spent_recovered")
+                    return
             return
         spent = ep.day_budget_spent_frac(
             self.budget.state.budget, self.budget.remaining)
@@ -2203,6 +2263,11 @@ class Harness:
         peer's publish can neither lose our merge nor race our tmp rename
         (D1 — Errno-2 loop_error class died here).
         """
+        if not bool(getattr(self.config, "enabled", True)):
+            # Disabled seats (PROP_ENABLED=false) must not publish — a
+            # disabled seat's fresh day_realized poisons the shared plane
+            # (C-80 haircuts computed over a company the seat isn't part of).
+            return
         if not bool(getattr(self.config, "book_view_enabled", True)):
             return
         now = time.time()
@@ -3108,6 +3173,7 @@ class Harness:
                     "scrape_day": _sc.get("scrape_day"),
                     "phase": _sc.get("phase"),
                     "reason": _sc.get("reason"),
+                    "rem_clipped": bool(_sc.get("rem_clipped")),
                 })
         # Company portfolio rung (2026-12-01): soft haircut on Σ sleeve
         # day_realized before hard G3 −$250 breaker. Require coh≥coh_big
@@ -3248,6 +3314,24 @@ class Harness:
         if sig.get("regime") is not None:
             _sig_meta["regime_at_entry"] = sig.get("regime")
         _sig_meta["trend_phase_at_entry"] = _birth_phase
+        # Final min-viable floor re-check (2026-12-02): the $7/tradfi floor
+        # runs in risk_for_signal BEFORE the shrink chain (rung tighten, rem
+        # clip, company rung, G1 cap) — a $16.80 signal can exit the chain at
+        # $2.10 and still place. Re-check the floor where size is final.
+        # Reuses existing knobs; no new policy.
+        if bool(getattr(self.config, "min_viable_deny_enabled", True)):
+            _floor = _post_clip_floor_usd(self.config, sig.get("asset"))
+            if 0 < float(risk) < _floor:
+                append_event(self.journal, {
+                    "type": "min_viable_deny", "id": sig["id"],
+                    "asset": sig["asset"], "side": sig["side"],
+                    "coherence": sig.get("coherence"),
+                    "stage": "post_clip",
+                    "risk_usd": float(risk), "floor": _floor,
+                    "remaining": self.budget.remaining,
+                    "headroom": self.drawdown.headroom,
+                })
+                return "resolved"
         res = self.executor.place_bracket(
             asset=sig["asset"], side=sig["side"], risk_usd=risk,
             entry_ref=sig["entry_ref"], stop_price=sig["stop_price"],

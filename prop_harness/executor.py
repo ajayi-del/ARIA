@@ -1624,8 +1624,17 @@ class ProprExecutor:
         if qty <= 0 or new_entry <= 0 or stop <= 0:
             return True
         new_risk = qty * abs(new_entry - stop)
-        if abs(new_risk - old_risk) <= 1.0:
+        delta = new_risk - old_risk
+        # Registry truth (2026-12-02): booked risk always reflects the venue
+        # geometry; sub-$1 drift updates the book without budget churn.
+        bracket["risk_usd"] = new_risk
+        if abs(delta) <= 1.0:
             return True
+        # |Δ| > $1: move the budget with the book so committed stays honest.
+        if delta > 0:
+            self.budget.commit(delta)
+        else:
+            self.budget.release(-delta, 0.0)
         _mult = (self.drawdown.mult
                  if self.drawdown.state is not None else None)
         append_event(self.journal, {
@@ -1898,9 +1907,11 @@ class ProprExecutor:
             cur = 0.0
         side = str(bracket.get("side") or "").lower()
         if cur > 0:
-            if side in ("buy", "long") and trig_f < cur:
+            # Equal trigger is NOT a tighten (2026-12-02): re-placing at the
+            # same price storms the venue (409 stale_snapshot → cancel_first).
+            if side in ("buy", "long") and trig_f <= cur:
                 return False
-            if side in ("sell", "short") and trig_f > cur:
+            if side in ("sell", "short") and trig_f >= cur:
                 return False
         ok = self._stop_resize(
             bracket, venue_qty, str(position.get("positionId") or ""),

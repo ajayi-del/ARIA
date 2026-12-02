@@ -316,12 +316,18 @@ def apply_rem_clip(
     if not enabled or r <= 0:
         return r, detail
     scaled = r * float(detail["size_mult"])
+    pre_clip = scaled
     rem = detail.get("risk_remaining")
     frac = float(detail.get("rem_cap_frac") or 1.0)
     if rem is not None and rem >= 0 and frac < 1.0 - 1e-12:
         scaled = min(scaled, float(rem) * frac)
     elif rem is not None and rem >= 0:
         scaled = min(scaled, float(rem))
+    if scaled < pre_clip - 1e-12:
+        detail["rem_clipped"] = True
+        detail["scaled"] = True
+        if not detail.get("reason"):
+            detail["reason"] = "rem_clip"
     detail["risk_before"] = r
     detail["risk_after"] = max(0.0, float(scaled))
     return detail["risk_after"], detail
