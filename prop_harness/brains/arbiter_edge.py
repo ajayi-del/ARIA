@@ -74,6 +74,12 @@ def grain_key_cortex(tier: Any, regime: Any, side: Any) -> str | None:
     return f"tier:{t}|{r}|{sd}"
 
 
+def _is_quiet_phase(trend_phase: Any) -> bool:
+    """True when phase is missing/blank or equals the QUIET dark default."""
+    phase = str(trend_phase or "").strip().upper()
+    return not phase or phase == PHASE_DARK
+
+
 def grain_key_phase(side: Any, trend_phase: Any) -> str | None:
     """H4 trend_phase_stats grain: phase|side."""
     sd = _norm_side(side)
@@ -212,8 +218,14 @@ def build_phase_stats(
         min_shrunk_r: float = DEFAULT_MIN_SHRUNK_R,
         min_abs_pnl: float = DEFAULT_MIN_ABS_PNL,
         posterior_min: float = DEFAULT_POSTERIOR_MIN,
+        skip_quiet: bool = True,
 ) -> dict[str, dict[str, Any]]:
-    """H4 dedicated trend_phase_stats — phase|side rollups."""
+    """H4 dedicated trend_phase_stats — phase|side rollups.
+
+    Lever 2 (2026-12-02): QUIET is the dark default (PHASE_DARK), not a
+    measured hot-tape phase. With skip_quiet=True (LIVE), QUIET|* rows still
+    publish telemetry metrics but never set veto=True.
+    """
     now_ts = time.time() if now is None else float(now)
     out: dict[str, dict[str, Any]] = {}
     for b in closed_brackets or []:
@@ -245,10 +257,14 @@ def build_phase_stats(
         if risk is not None and risk > 0:
             c["n_r"] += 1
             c["pnl_r"] += pnl / risk
-    for c in out.values():
+    for key, c in out.items():
         _finalize_cell(
             c, min_n=min_n, k=k, min_shrunk_r=min_shrunk_r,
             min_abs_pnl=min_abs_pnl, posterior_min=posterior_min)
+        if skip_quiet and key.upper().startswith(f"{PHASE_DARK}|"):
+            if c.get("veto"):
+                c["veto_suppressed_quiet"] = True
+            c["veto"] = False
     return out
 
 
@@ -275,11 +291,14 @@ def veto_for_candidate(
         now: float | None = None,
         loss_veto_artifact: dict | None = None,
         phase_stats_artifact: dict | None = None,
+        h4_skip_quiet: bool = True,
 ) -> dict[str, Any] | None:
     """H0→H1→H2→H4 precedence. Fail-OPEN on stale/missing.
 
     Parent H0 (loss_veto) checked first when provided — refuse is
     redundant-safe if child also toxic. Child may refuse alone.
+    H4 skips QUIET (dark default) when h4_skip_quiet=True so normal-tape
+    entries are never blanket-vetoed by an unmeasured QUIET|side cell.
     """
     # H0 parent
     if loss_veto_artifact is not None and artifact_fresh(
@@ -309,9 +328,11 @@ def veto_for_candidate(
         if isinstance(row, dict) and row.get("veto"):
             return {**row, "key": key, "hierarchy": hier}
 
-    # H4 phase×side
-    if phase_stats_artifact is not None and artifact_fresh(
-            phase_stats_artifact, max_age_s=max_age_s, now=now):
+    # H4 phase×side — never veto on QUIET dark default when h4_skip_quiet=True.
+    if (phase_stats_artifact is not None
+            and not (h4_skip_quiet and _is_quiet_phase(trend_phase))
+            and artifact_fresh(
+                phase_stats_artifact, max_age_s=max_age_s, now=now)):
         pk = grain_key_phase(side, trend_phase or PHASE_DARK)
         prow = ((phase_stats_artifact or {}).get("stats") or {}).get(pk or "")
         if isinstance(prow, dict) and prow.get("veto"):

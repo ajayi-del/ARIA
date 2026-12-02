@@ -43,6 +43,29 @@ DEFAULT_AFTERMATH_S = 600.0
 DEFAULT_EXHAUSTION_DZ = 0.35
 # Family×dir cooloff after COMMITTED abort (cross-asset serial shorts).
 DEFAULT_FAMILY_REFRACTORY_S = 600.0
+# Lever 3 (2026-12-02 NBIS forensic): escalate TRIGGER abort when leg is
+# already underwater past mae_floor_r and never proved (< mfe_weak_max),
+# or when an uncommitted TRIGGER re-heats in the same direction within
+# trigger_reheat_s (stops TRIGGER→AFTERMATH→TRIGGER infinite withhold).
+DEFAULT_TRIGGER_MAE_R = -0.40
+DEFAULT_TRIGGER_MFE_WEAK_MAX = 0.25
+DEFAULT_TRIGGER_REHEAT_S = 180.0
+
+
+def admission_refractory_allowed(
+        venue: Any,
+        *,
+        all_venues: bool = True,
+) -> bool:
+    """True when E2 admission refractory/veto runs for this venue.
+
+    Lever 1 (2026-12-02): manage-loop abort runs on all venues (ns_stock,
+    ft_crypto, mfp_free), so admission refractory must not be mfp-only.
+    all_venues=False restores legacy venue == "mfp" bit-for-bit.
+    """
+    if all_venues:
+        return True
+    return str(venue or "").strip().lower() == "mfp"
 
 
 def _f(x: Any) -> float | None:
@@ -127,10 +150,13 @@ def lifecycle_step(
         aftermath_s: float = DEFAULT_AFTERMATH_S,
         exhaustion_dz_frac: float = DEFAULT_EXHAUSTION_DZ,
         committed: bool = False,
+        trigger_reheat_s: float = DEFAULT_TRIGGER_REHEAT_S,
 ) -> dict[str, Any]:
     """Advance per-asset affect phase. Fail-OPEN → QUIET when row dark.
 
-    TRIGGER = first hot tick (shadow only). EXPANSION = sustained hot.
+    TRIGGER = first hot tick (shadow only unless MAE-escalated).
+    EXPANSION = sustained hot (2 consecutive hot ticks, or same-dir re-heat
+    from an uncommitted TRIGGER aftermath within trigger_reheat_s).
     COMMITTED latches after an abort/veto act. EXHAUSTION when |z| still
     hot but falling. AFTERMATH after cool under z_min for aftermath_s.
     """
@@ -140,6 +166,8 @@ def lifecycle_step(
     last_abs_z = _f(st.get("last_abs_z")) or 0.0
     phase_ts = _f(st.get("phase_ts")) or float(now)
     direction = st.get("dir")
+    from_trigger = bool(st.get("from_trigger"))
+    was_committed = bool(st.get("committed"))
 
     hot = bool(isinstance(row, dict) and row.get("hot"))
     z = _f(row.get("z")) if isinstance(row, dict) else None
@@ -168,32 +196,73 @@ def lifecycle_step(
         }
 
     if not hot:
-        if phase in (PHASE_TRIGGER, PHASE_EXPANSION, PHASE_COMMITTED,
-                     PHASE_EXHAUSTION):
-            phase = PHASE_AFTERMATH
-            phase_ts = float(now)
+        if phase == PHASE_EXHAUSTION:
+            if (float(now) - phase_ts) >= float(aftermath_s):
+                phase = PHASE_QUIET
+                phase_ts = float(now)
+                direction = None
+            else:
+                phase = PHASE_AFTERMATH
+                if not was_committed:
+                    phase_ts = float(now)
+            hot_ticks = 0
+            from_trigger = False
+        elif phase in (PHASE_TRIGGER, PHASE_EXPANSION, PHASE_COMMITTED):
+            was_trig = (phase == PHASE_TRIGGER)
+            if (float(now) - phase_ts) >= float(aftermath_s):
+                phase = PHASE_QUIET
+                phase_ts = float(now)
+                direction = None
+                from_trigger = False
+            else:
+                phase = PHASE_AFTERMATH
+                phase_ts = float(now)
+                from_trigger = was_trig
             hot_ticks = 0
         elif phase == PHASE_AFTERMATH:
             if (float(now) - phase_ts) >= float(aftermath_s):
                 phase = PHASE_QUIET
                 phase_ts = float(now)
                 direction = None
+                from_trigger = False
         else:
             phase = PHASE_QUIET
             hot_ticks = 0
+            from_trigger = False
     else:
         # Hot path.
-        if phase in (PHASE_QUIET, PHASE_AFTERMATH):
+        if phase == PHASE_QUIET:
             phase = PHASE_TRIGGER
             phase_ts = float(now)
             hot_ticks = 1
             direction = d
+            from_trigger = False
+        elif phase == PHASE_AFTERMATH:
+            # Same-direction re-heat after an uncommitted TRIGGER within
+            # trigger_reheat_s is sustained wave heat, not a fresh tick-1.
+            reheat_s = float(trigger_reheat_s or 0.0)
+            if (from_trigger and reheat_s > 0.0
+                    and d is not None and direction is not None
+                    and int(d) == int(direction)
+                    and (float(now) - phase_ts) <= reheat_s):
+                phase = PHASE_EXPANSION
+                phase_ts = float(now)
+                hot_ticks = max(2, int(expansion_ticks))
+                direction = d
+                from_trigger = False
+            else:
+                phase = PHASE_TRIGGER
+                phase_ts = float(now)
+                hot_ticks = 1
+                direction = d
+                from_trigger = False
         elif phase == PHASE_TRIGGER:
             hot_ticks += 1
             direction = d if d is not None else direction
             if hot_ticks >= max(1, int(expansion_ticks)):
                 phase = PHASE_EXPANSION
                 phase_ts = float(now)
+            from_trigger = False
         elif phase == PHASE_EXPANSION:
             hot_ticks += 1
             direction = d if d is not None else direction
@@ -202,16 +271,19 @@ def lifecycle_step(
                     1.0 - float(exhaustion_dz_frac)):
                 phase = PHASE_EXHAUSTION
                 phase_ts = float(now)
+            from_trigger = False
         elif phase == PHASE_COMMITTED:
             direction = d if d is not None else direction
             if last_abs_z > 0 and abs_z < last_abs_z * (
                     1.0 - float(exhaustion_dz_frac)):
                 phase = PHASE_EXHAUSTION
                 phase_ts = float(now)
+            from_trigger = False
         elif phase == PHASE_EXHAUSTION:
             direction = d if d is not None else direction
+            from_trigger = False
 
-    return {
+    out: dict[str, Any] = {
         "phase": phase,
         "dir": direction,
         "z": z,
@@ -222,6 +294,9 @@ def lifecycle_step(
         "phase_ts": phase_ts,
         "ts": float(now),
     }
+    if from_trigger:
+        out["from_trigger"] = True
+    return out
 
 
 def abort_armed(phase_state: dict | None, lifecycle_enabled: bool) -> bool:
@@ -231,6 +306,36 @@ def abort_armed(phase_state: dict | None, lifecycle_enabled: bool) -> bool:
     if not isinstance(phase_state, dict):
         return False
     return str(phase_state.get("phase") or "") in ABORT_PHASES
+
+
+def trigger_mae_abort_armed(
+        phase_state: dict | None,
+        bracket: dict | None,
+        *,
+        enabled: bool = True,
+        mae_floor_r: float = DEFAULT_TRIGGER_MAE_R,
+        mfe_weak_max: float = DEFAULT_TRIGGER_MFE_WEAK_MAX,
+) -> bool:
+    """True when a TRIGGER tick should abort an already-underwater unproven leg.
+
+    Closes the NBIS/HOOD withhold hole: healthy/proved or shallow-MAE legs
+    still withhold on tick-1 TRIGGER (preserving Case A winners), while a leg
+    already past mae_floor_r with mfe < mfe_weak_max aborts immediately so E2
+    owns the close and arms EXHAUSTION + family refractory.
+    Fail-OPEN when excursion evidence is dark.
+    """
+    if not enabled or not isinstance(phase_state, dict) or not isinstance(
+            bracket, dict):
+        return False
+    if str(phase_state.get("phase") or "") != PHASE_TRIGGER:
+        return False
+    mae = _f(bracket.get("mae_trough_r"))
+    if mae is None or mae > float(mae_floor_r):
+        return False
+    mfe = _f(bracket.get("mfe_peak_r"))
+    if mfe is not None and mfe >= float(mfe_weak_max):
+        return False
+    return True
 
 
 def exhaustion_reentry_block(

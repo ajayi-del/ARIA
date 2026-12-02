@@ -552,10 +552,21 @@ class PropConfig:
     venue_trend_expansion_ticks: int = 2
     venue_trend_aftermath_s: float = 600.0
     venue_trend_family_refractory_s: float = 600.0
+    # Lever 1 (2026-12-02): admission refractory+veto on ALL venues (not
+    # mfp-only) so ns_stock/ft_crypto get the same refractory as manage-loop.
+    venue_trend_admission_all_venues_enabled: bool = True
+    # Lever 3 (2026-12-02): TRIGGER abort escalation on deep-MAE unproven legs
+    # + same-dir TRIGGER→AFTERMATH re-heat escalation to EXPANSION.
+    venue_trend_trigger_mae_abort_enabled: bool = True
+    venue_trend_trigger_mae_r: float = -0.40
+    venue_trend_trigger_mfe_weak_max: float = 0.25
+    venue_trend_trigger_reheat_s: float = 180.0
     # E3: publish + admission veto LIVE (dark artifact → fail-OPEN).
     arbiter_edge_enabled: bool = True
     arbiter_edge_actuate: bool = True
     arbiter_edge_min_n: int = 5
+    # Lever 2 (2026-12-02): H4 never vetoes QUIET dark default.
+    arbiter_edge_h4_skip_quiet: bool = True
     # E4: MBA Schelling bump LIVE when dominant_tier stamped.
     mba_arbiter_prior_enabled: bool = True
     mba_arbiter_prior_actuate: bool = True
@@ -1264,9 +1275,19 @@ class PropConfig:
             venue_trend_aftermath_s=f("VENUE_TREND_AFTERMATH_S", 600.0),
             venue_trend_family_refractory_s=f(
                 "VENUE_TREND_FAMILY_REFRACTORY_S", 600.0),
+            venue_trend_admission_all_venues_enabled=b(
+                "VENUE_TREND_ADMISSION_ALL_VENUES", True),
+            venue_trend_trigger_mae_abort_enabled=b(
+                "VENUE_TREND_TRIGGER_MAE_ABORT", True),
+            venue_trend_trigger_mae_r=f("VENUE_TREND_TRIGGER_MAE_R", -0.40),
+            venue_trend_trigger_mfe_weak_max=f(
+                "VENUE_TREND_TRIGGER_MFE_WEAK_MAX", 0.25),
+            venue_trend_trigger_reheat_s=f(
+                "VENUE_TREND_TRIGGER_REHEAT_S", 180.0),
             arbiter_edge_enabled=b("ARBITER_EDGE", True),
             arbiter_edge_actuate=b("ARBITER_EDGE_ACTUATE", True),
             arbiter_edge_min_n=i("ARBITER_EDGE_MIN_N", 5),
+            arbiter_edge_h4_skip_quiet=b("ARBITER_EDGE_H4_SKIP_QUIET", True),
             mba_arbiter_prior_enabled=b("MBA_ARBITER_PRIOR", True),
             mba_arbiter_prior_actuate=b("MBA_ARBITER_PRIOR_ACTUATE", True),
             mba_arbiter_prior_w=f("MBA_ARBITER_PRIOR_W", 0.10),
