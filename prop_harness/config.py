@@ -283,10 +283,10 @@ class PropConfig:
     # to skip forever (giveback walked to 0). True → lock frac × live
     # uPnL instead of skipping. False → legacy skip (kill switch).
     live_peak_lock_upnl_waiver: bool = True
-    # Residual-aware min floor (2026-11-30 quant seal): when peak$ cannot
-    # afford min_floor/frac, lock peak×frac instead of max(min_floor, ·).
-    # Default True on MFP (from_env); False elsewhere = legacy absolute floor.
-    live_peak_lock_residual_floor: bool = False
+    # Residual-aware min floor (2026-11-30 quant seal; W2 2026-12-02 all-venue):
+    # when peak$ cannot afford min_floor/frac, lock peak×frac instead of
+    # max(min_floor, ·). Default True on ALL venues; PROP_*=0 restores legacy.
+    live_peak_lock_residual_floor: bool = True
     # Loss-as-signal veto (Build C): the probe account publishes
     # loss_veto.json; every consuming account refuses vetoed cohorts.
     # Fail-OPEN on stale/missing artifact — a dead probe never freezes
@@ -903,6 +903,24 @@ class PropConfig:
     hl_cascade_abort_score: float = 0.75
     hl_cascade_stamp_floor: float = 0.25
 
+    # Sweep weakness intent fixes (W1–W5, 2026-12-02). All default ON (LIVE);
+    # 0 / False restores pre-fix legacy behavior bit-for-bit.
+    # W1: bank profit-lock sign + bank missing-MFE fail-closed + Propr mark guard
+    bank_require_profit_lock_enabled: bool = True
+    early_tighten_bank_fail_closed: bool = True
+    propr_resize_mark_guard: bool = True
+    # W2: rebase before sync + birth seed sync + offense partial truth/dust guards
+    rebase_before_sync_enabled: bool = True
+    rebase_sync_seed_enabled: bool = True
+    offense_partial_upnl_guard_enabled: bool = True
+    offense_partial_min_residual_usd: float = 12.0
+    # W3: scale-invariant relative tolerance for sub-$1 stop_equals_entry & rebase
+    close_snapshot_rel_tol_enabled: bool = True
+    # W4: cross-side asset cooloff TTL after a losing close (0 = legacy side-only)
+    post_loss_cooloff_asset_ttl_s: float = 900.0
+    # W5: allow offense_partial peel on MFP seats with single resting TP (rungs<=1)
+    mfp_offense_partial_single_rung_enabled: bool = True
+
     @property
     def floor_line(self) -> float:
         return self.initial_balance - self.internal_floor_usd
@@ -1116,14 +1134,9 @@ class PropConfig:
             live_peak_atr_k=f("LIVE_PEAK_ATR_K", 1.25),
             fee_be_mult=f("FEE_BE_MULT", 2.2),
             live_peak_lock_upnl_waiver=b("LIVE_PEAK_LOCK_UPNL_WAIVER", True),
-            # MFP default-on: Mid/park tickets must lock; PROP_*=0 kills.
-            live_peak_lock_residual_floor=(
-                b("LIVE_PEAK_LOCK_RESIDUAL_FLOOR", True)
-                if (os.environ.get("PROP_VENUE", "propr").strip().lower()
-                    == "mfp"
-                    or "PROP_LIVE_PEAK_LOCK_RESIDUAL_FLOOR" in os.environ)
-                else b("LIVE_PEAK_LOCK_RESIDUAL_FLOOR", False)
-            ),
+            # W2 (2026-12-02): default-on across ALL venues so small/Mid Propr
+            # tickets lock honest peak*frac instead of FTM; PROP_*=0 kills.
+            live_peak_lock_residual_floor=b("LIVE_PEAK_LOCK_RESIDUAL_FLOOR", True),
             loss_veto_enabled=b("LOSS_VETO_ENABLED", True),
             loss_veto_path=os.environ.get("PROP_LOSS_VETO_PATH", ""),
             loss_veto_min_n=i("LOSS_VETO_MIN_N", 5),
@@ -1441,4 +1454,20 @@ class PropConfig:
             rebuild_max_scratches_per_day=i("REBUILD_MAX_SCRATCHES_PER_DAY", 3),
             rebuild_proven_risk_frac=f("REBUILD_PROVEN_RISK_FRAC", 0.5),
             rebuild_fee_budget_frac=f("REBUILD_FEE_BUDGET_FRAC", 0.25),
+            bank_require_profit_lock_enabled=b(
+                "BANK_REQUIRE_PROFIT_LOCK", True),
+            early_tighten_bank_fail_closed=b(
+                "EARLY_TIGHTEN_BANK_FAIL_CLOSED", True),
+            propr_resize_mark_guard=b("PROPR_RESIZE_MARK_GUARD", True),
+            rebase_before_sync_enabled=b("REBASE_BEFORE_SYNC", True),
+            rebase_sync_seed_enabled=b("REBASE_SYNC_SEED", True),
+            offense_partial_upnl_guard_enabled=b(
+                "OFFENSE_PARTIAL_UPNL_GUARD", True),
+            offense_partial_min_residual_usd=f(
+                "OFFENSE_PARTIAL_MIN_RESIDUAL_USD", 12.0),
+            close_snapshot_rel_tol_enabled=b("CLOSE_SNAPSHOT_REL_TOL", True),
+            post_loss_cooloff_asset_ttl_s=f(
+                "POST_LOSS_COOLOFF_ASSET_TTL_S", 900.0),
+            mfp_offense_partial_single_rung_enabled=b(
+                "MFP_OFFENSE_PARTIAL_SINGLE_RUNG", True),
         )

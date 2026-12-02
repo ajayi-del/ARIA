@@ -1781,14 +1781,24 @@ class TestResizeMarkGuard:
         assert ok is False  # legacy: venue rejects, churn proceeds
         assert client.bodies  # writes happened
 
-    def test_propr_venue_unguarded(self, tmp_path):
+    def test_propr_venue_guarded_by_default_and_kill_off_legacy(self, tmp_path):
+        # W1 (2026-12-02): Propr now guards wrong-side stop resizes by default
+        # (prevents underwater stop->entry market liquidation); kill=0 legacy.
         client = _TdClient(mark_px=1627.0)
         ex = _mfp_exec(tmp_path, client, venue="propr",
                        mfp_resize_settle_s=0.0)
         ok = ex.resize_protection(dict(self._BRACKET), Decimal("0.112"),
                                   position_id="",
                                   trigger_override="1617.025")
-        assert ok is True  # propr path never consults the guard
+        assert ok is None  # deferred on Propr when wrong-side of mark
+        assert client.bodies == []
+        ex_off = _mfp_exec(tmp_path, client, venue="propr",
+                           mfp_resize_settle_s=0.0,
+                           propr_resize_mark_guard=False)
+        ok_off = ex_off.resize_protection(dict(self._BRACKET), Decimal("0.112"),
+                                          position_id="",
+                                          trigger_override="1617.025")
+        assert ok_off is True  # propr path never consults the guard
 
 
 class TestTpResurrection:

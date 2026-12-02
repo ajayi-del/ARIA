@@ -970,6 +970,17 @@ class Harness:
                             changed = True
                         if prev != upnl:
                             changed = True
+                # W2a (2026-12-02): rebase entry_ref from venue BEFORE
+                # sync_bracket_size so tick-1 partial/TP1 fills cannot stamp
+                # risk_released > 0 and starve birth rebase (ft_crypto ETH
+                # phantom-MFE cascade). Kill PROP_REBASE_BEFORE_SYNC=0 → legacy.
+                _rebase_pre = bool(getattr(
+                    self.config, "rebase_before_sync_enabled", True))
+                if (_rebase_pre and self.config.profile == "evaluation"
+                        and isinstance(pos, dict)
+                        and self.executor.rebase_entry_from_venue(
+                            bracket, pos)):
+                    changed = True
                 trades_realized = None
                 if self.config.protection_resize_enabled and isinstance(pos, dict):
                     # TP partial PnL often lives on trades, not open
@@ -989,8 +1000,9 @@ class Harness:
                     # Venue fill owns R math — rebase signal entry_ref
                     # before BE/trail/MFE (BTC #2: 74507 signal vs 75190
                     # fill → false +2.6R birth trail → −$4.21).
-                    if isinstance(pos, dict) and self.executor.rebase_entry_from_venue(
-                            bracket, pos):
+                    if (not _rebase_pre and isinstance(pos, dict)
+                            and self.executor.rebase_entry_from_venue(
+                                bracket, pos)):
                         changed = True
                     # Stop arbiter (Build 1): the six stop writers below
                     # VOTE their floors inside this window; the flush after
@@ -1719,7 +1731,11 @@ class Harness:
                         "stop_equals_entry": (
                             _entry is not None and _stop is not None
                             and abs(_stop - _entry)
-                            <= max(abs(_entry), 1.0) * 5e-4),
+                            <= (max(abs(_entry), 1e-12)
+                                if bool(getattr(
+                                    self.config,
+                                    "close_snapshot_rel_tol_enabled", True))
+                                else max(abs(_entry), 1.0)) * 5e-4),
                         "plane_gap_bps": None,
                         "signal_age_s": (round(time.time() - _opened, 1)
                                          if _opened > 0 else None),
@@ -2352,15 +2368,19 @@ class Harness:
             append_event(self.journal, {
                 "type": "tap_skip_open", "asset": sig["asset"], "id": sig["id"]})
             return "resolved"
-        # M4' post-loss cooloff consult (admission path): refuse the same
-        # (asset, side) that just lost while its latch is hot.
+        # M4' post-loss cooloff consult (admission path): refuse same
+        # (asset, side) for full TTL AND opposite-side on same asset for
+        # asset_ttl_s (W4: stops NBIS buy<->sell flip thrash).
         _now = time.time()
         _pl_reason, _pl_detail = plc.cooloff_verdict(
             bool(getattr(self.config, "post_loss_cooloff_enabled", True)),
-            self._post_loss_latches, sig["asset"], sig["side"], _now)
+            self._post_loss_latches, sig["asset"], sig["side"], _now,
+            asset_ttl_s=float(getattr(
+                self.config, "post_loss_cooloff_asset_ttl_s", 900.0) or 0.0))
         if _pl_reason:
             self._post_loss_latches = plc.note_cooloff_block(
-                self._post_loss_latches, sig["asset"], sig["side"])
+                self._post_loss_latches, sig["asset"], sig["side"],
+                key=_pl_detail.get("latch_key"))
             atomic_write_json(self._post_loss_path, self._post_loss_latches)
             append_event(self.journal, {
                 "type": plc.COOLOFF_BLOCK, "id": sig["id"],
