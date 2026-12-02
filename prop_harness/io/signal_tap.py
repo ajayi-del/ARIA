@@ -29,7 +29,7 @@ import os
 import subprocess
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .journal import atomic_write_json, read_json
 from ..families import family_of
@@ -250,12 +250,18 @@ class SignalTap:
                  ttl_prune_enabled: bool = True,
                  skew_guard_enabled: bool | None = None,
                  allow_sides: frozenset[str] | None = None,
-                 tap_arbiter_meta_enabled: bool = True):
+                 tap_arbiter_meta_enabled: bool = True,
+                 supported_asset_fn: Callable[[str], bool] | None = None):
         # asset_class (Governor 2026-11-07 sleeve split): "crypto" keeps only
         # non-xyz: assets, "tradfi" keeps only xyz: assets, "all" = bit-for-bit.
         if asset_class not in ("all", "crypto", "tradfi"):
             raise ValueError(f"bad asset_class {asset_class!r}")
         self.asset_class = asset_class
+        # Venue catalog pre-filter (2026-12-02): MFP seats pass
+        # mfp_client.is_supported_asset so the 80+ Propr-only SYMBOL_MAP
+        # assets emit tap_filtered(reason="no_mfp_market") instead of hitting
+        # market_id_for() and printing loop_error "hard refuse".
+        self.supported_asset_fn = supported_asset_fn
         # E0: forward dominant_tier/arbiter_rule/regime when outbox carries
         # them. PROP_TAP_ARBITER_META=0 → ATR-only legacy. Stock often dark.
         self.tap_arbiter_meta_enabled = bool(tap_arbiter_meta_enabled)
@@ -466,6 +472,14 @@ class SignalTap:
                                "symbol": rec["symbol"], "id": rec["id"]})
                 continue
             asset = SYMBOL_MAP[rec["symbol"]]
+            if (self.supported_asset_fn is not None
+                    and not self.supported_asset_fn(asset)):
+                events.append({"type": "tap_filtered",
+                               "reason": "no_mfp_market",
+                               "symbol": rec["symbol"],
+                               "asset": asset,
+                               "id": rec["id"]})
+                continue
             is_tradfi = asset.startswith("xyz:")
             if ((self.asset_class == "crypto" and is_tradfi)
                     or (self.asset_class == "tradfi" and not is_tradfi)):

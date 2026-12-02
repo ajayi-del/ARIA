@@ -129,6 +129,12 @@ class MfpUnknownState(Exception):
     """5xx/timeout: the order may or may not exist. Reconcile by intent."""
 
 
+def is_supported_asset(asset: str) -> bool:
+    """True iff `asset` resolves to a verified MFP /v1/markets entry."""
+    resolved = _ASSET_ALIASES.get(asset, asset)
+    return resolved in ASSET_TO_MARKET
+
+
 def market_id_for(asset: str) -> str:
     resolved = _ASSET_ALIASES.get(asset, asset)
     mid = ASSET_TO_MARKET.get(resolved)

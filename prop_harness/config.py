@@ -405,6 +405,7 @@ class PropConfig:
     # PROP_TAP_TTL_PRUNE=0 / PROP_ARM_BOOT_REPLAY=1 → legacy behavior.
     tap_seen_confirm_enabled: bool = True
     tap_ttl_prune_enabled: bool = True
+    tap_mfp_market_filter_enabled: bool = True
     arm_boot_replay: bool = False
     # Per-symbol fire floor (2026-11-17, quant mandate XAUT 4.0): K:V map,
     # e.g. PROP_SYMBOL_MIN_COH_FIRE="XAUT:4.0,GOLD:4.0". Precedence:
@@ -1206,6 +1207,7 @@ class PropConfig:
             reentry_latch_ttl_s=f("REENTRY_LATCH_TTL_S", 1800.0),
             tap_seen_confirm_enabled=b("TAP_SEEN_CONFIRM", True),
             tap_ttl_prune_enabled=b("TAP_TTL_PRUNE", True),
+            tap_mfp_market_filter_enabled=b("TAP_MFP_MARKET_FILTER", True),
             arm_boot_replay=b("ARM_BOOT_REPLAY", False),
             symbol_min_coh_fire=os.environ.get(
                 "PROP_SYMBOL_MIN_COH_FIRE", "XAUT:4.0,GOLD:4.0"),

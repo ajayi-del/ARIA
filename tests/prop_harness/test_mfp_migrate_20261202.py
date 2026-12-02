@@ -180,3 +180,136 @@ class TestCrossAgentCyberneticInvariants:
         assert cfg.mfp_tp_rungs == 1
         assert cfg.post_loss_cooloff_asset_ttl_s == pytest.approx(900.0)
 
+
+class TestMfpTapMarketPreFilter:
+    @pytest.mark.parametrize(
+        "unmapped_symbol",
+        [
+            "LITE-USD", "CBRS-USD", "ANT-USD", "ARM-USD", "ASML-USD",
+            "NFLX-USD", "SMCI-USD", "ALUMINIUM-USD", "PAXG-USD",
+            "JPY-USD", "HOOD-USD",
+        ],
+    )
+    def test_unmapped_symbol_map_entries_fail_closed_in_is_supported_asset(
+            self, unmapped_symbol: str):
+        from prop_harness.io.mfp_client import is_supported_asset
+
+        if unmapped_symbol == "HOOD-USD":
+            assert is_supported_asset(SYMBOL_MAP[unmapped_symbol]) is True
+        else:
+            assert is_supported_asset(SYMBOL_MAP[unmapped_symbol]) is False
+
+    def test_tap_prefilter_blocks_80plus_unmapped_without_loop_error(self, tmp_path):
+        import json
+        import time
+        from prop_harness.io.mfp_client import is_supported_asset
+        from prop_harness.io.signal_tap import SignalTap
+
+        unmapped_syms = [
+            sym for sym, asset in SYMBOL_MAP.items()
+            if not is_supported_asset(asset)
+        ]
+        # Census check: all Propr-only SYMBOL_MAP assets (~83) are pre-filtered.
+        assert len(unmapped_syms) >= 75
+        for expected in (
+            "LITE-USD", "CBRS-USD", "ANT-USD", "ARM-USD", "ASML-USD",
+            "NFLX-USD", "SMCI-USD", "ALUMINIUM-USD", "PAXG-USD",
+        ):
+            assert expected in unmapped_syms
+
+        now_ms = int(time.time() * 1000)
+        rows = [
+            {"id": f"sig_{i}", "symbol": sym, "side": "buy",
+             "entry_ref": 100.0, "stop_price": 95.0, "ts_ms": now_ms, "coherence": 4.0}
+            for i, sym in enumerate(
+                ["LITE-USD", "CBRS-USD", "ANT-USD", "ARM-USD", "ASML-USD",
+                 "NFLX-USD", "SMCI-USD", "ALUMINIUM-USD", "PAXG-USD",
+                 "SPCX-USD", "WIF-USD", "XAUT-USD"]
+            )
+        ]
+        chunk = "\n".join(json.dumps(r) for r in rows) + "\n"
+        tap = SignalTap(
+            tmp_path / "cursor.json",
+            asset_class="all",
+            supported_asset_fn=is_supported_asset,
+        )
+        sigs, evs = tap.consume(len(chunk.encode("utf-8")), chunk, now_ms=now_ms)
+        assert [s["asset"] for s in sigs] == ["xyz:SPCX", "WIF", "xyz:GOLD"]
+        filtered = {
+            e["symbol"]: e["reason"]
+            for e in evs if e.get("type") == "tap_filtered"
+        }
+        for sym in (
+            "LITE-USD", "CBRS-USD", "ANT-USD", "ARM-USD", "ASML-USD",
+            "NFLX-USD", "SMCI-USD", "ALUMINIUM-USD", "PAXG-USD",
+        ):
+            assert filtered[sym] == "no_mfp_market"
+        assert len(tap._pending) == 3
+
+    def test_config_and_propr_vs_mfp_kill_switch(self, monkeypatch, tmp_path):
+        from prop_harness.config import PropConfig
+        from prop_harness.io.mfp_client import is_supported_asset
+        from prop_harness.io.signal_tap import SignalTap
+
+        monkeypatch.setenv("PROP_STATE_ROOT", str(tmp_path))
+        monkeypatch.delenv("PROP_TAP_MFP_MARKET_FILTER", raising=False)
+        cfg_default = PropConfig.from_env()
+        assert cfg_default.tap_mfp_market_filter_enabled is True
+
+        monkeypatch.setenv("PROP_TAP_MFP_MARKET_FILTER", "0")
+        cfg_off = PropConfig.from_env()
+        assert cfg_off.tap_mfp_market_filter_enabled is False
+
+        # Legacy/Propr (supported_asset_fn=None) leaves SMCI/ALUMINIUM/PAXG in signals.
+        now_ms = 1_700_000_000_000
+        import json
+        chunk = "\n".join(json.dumps({
+            "id": f"p_{s}", "symbol": s, "side": "buy",
+            "entry_ref": 100.0, "stop_price": 95.0, "ts_ms": now_ms,
+        }) for s in ("SMCI-USD", "ALUMINIUM-USD", "PAXG-USD")) + "\n"
+        tap_legacy = SignalTap(tmp_path / "c2.json", supported_asset_fn=None)
+        sigs_legacy, evs_legacy = tap_legacy.consume(
+            len(chunk.encode("utf-8")), chunk, now_ms=now_ms)
+        assert [s["asset"] for s in sigs_legacy] == [
+            "xyz:SMCI", "xyz:ALUMINIUM", "PAXG",
+        ]
+        assert not any(e.get("reason") == "no_mfp_market" for e in evs_legacy)
+
+        # Harness boot wiring check via PropHarness.tap constructor contract
+        tap_mfp = SignalTap(tmp_path / "c3.json", supported_asset_fn=is_supported_asset)
+        sigs_mfp, evs_mfp = tap_mfp.consume(
+            len(chunk.encode("utf-8")), chunk, now_ms=now_ms)
+        assert sigs_mfp == []
+        assert all(e.get("reason") == "no_mfp_market" for e in evs_mfp)
+
+    def test_harness_boot_wires_mfp_filter_only_when_mfp_and_enabled(
+            self, monkeypatch, tmp_path):
+        from unittest.mock import MagicMock, patch
+        import prop_harness.main as main_mod
+        from prop_harness.config import PropConfig
+        from prop_harness.io.mfp_client import is_supported_asset
+
+        def _boot_tap(venue: str, filter_on: bool):
+            d = tmp_path / f"{venue}_{filter_on}"
+            d.mkdir(parents=True, exist_ok=True)
+            monkeypatch.setenv("PROP_STATE_ROOT", str(d))
+            monkeypatch.setenv("PROP_VENUE", venue)
+            monkeypatch.setenv("PROP_API_KEY", "test_key")
+            monkeypatch.setenv("PROP_OUTBOX_ENABLED", "1")
+            monkeypatch.setenv("PROP_TAP_MFP_MARKET_FILTER", "1" if filter_on else "0")
+            monkeypatch.setenv("PROP_HL_PLANE", "0")
+            monkeypatch.setenv("PROP_HL_MARKS", "0")
+            cfg = PropConfig.from_env()
+            mock_client = MagicMock()
+            with patch("prop_harness.io.mfp_client.MyFundedPerpsClient", return_value=mock_client), \
+                 patch.object(main_mod, "ProprClient", return_value=mock_client), \
+                 patch.object(main_mod.Harness, "_resync_committed", return_value=None):
+                h = main_mod.Harness(cfg)
+            return h.tap
+
+        assert _boot_tap("mfp", True).supported_asset_fn is is_supported_asset
+        assert _boot_tap("mfp", False).supported_asset_fn is None
+        assert _boot_tap("propr", True).supported_asset_fn is None
+
+
+
