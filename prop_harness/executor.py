@@ -1936,11 +1936,59 @@ class ProprExecutor:
                 return False
             if side in ("sell", "short") and trig_f > cur:
                 return False
+        if bool(getattr(self.config, "family_flip_trail_skip_equal_enabled",
+                        True)):
+            # SUI 2026-12-02: an equal trigger re-ran _stop_resize every
+            # ~15s ([409] stale_snapshot → cancel_first, stop briefly
+            # off the book). Only a strictly tighter stop is worth a
+            # venue round-trip; a replace storm is also cooled down.
+            _now_t = time.time()
+            _memo = getattr(self, "_ff_trail_memo", None)
+            if _memo is None:
+                _memo = {}
+                self._ff_trail_memo = _memo
+            _m = _memo.get(sid) or {}
+            _tick = sf._tick_for(trig_f)
+            _skip = None
+            _ref = cur
+            _last = _m.get("trigger")
+            if _last is not None and (_ref <= 0 or (
+                    side in ("buy", "long") and _last > _ref) or (
+                    side in ("sell", "short") and _last < _ref)):
+                _ref = float(_last)
+            if _ref > 0 and abs(trig_f - _ref) <= _tick * 0.5 + 1e-12:
+                _skip = "equal_stop"
+            else:
+                _cd = float(getattr(
+                    self.config, "family_flip_trail_cooldown_s", 60.0)
+                    or 0.0)
+                if (_cd > 0
+                        and _now_t - float(_m.get("ts") or 0.0) < _cd):
+                    _skip = "cooldown"
+            if _skip is not None:
+                if _now_t - float(_m.get("skip_log_ts") or 0.0) >= 60.0:
+                    _m["skip_log_ts"] = _now_t
+                    _memo[sid] = _m
+                    append_event(self.journal, {
+                        "type": "family_flip_trail_skipped",
+                        "reason": _skip, "semantic_id": sid,
+                        "asset": bracket.get("asset"),
+                        "side": bracket.get("side"),
+                        "trigger": str(trig_f),
+                        "current_stop": bracket.get("current_stop")})
+                return False
         ok = self._stop_resize(
             bracket, venue_qty, str(position.get("positionId") or ""),
             str(trig_f), stage="family_flip_trail")
         if ok is None or ok == "held":
             return False
+        if bool(getattr(self.config, "family_flip_trail_skip_equal_enabled",
+                        True)):
+            _m = (getattr(self, "_ff_trail_memo", None) or {}).get(sid) or {}
+            _m["ts"] = time.time()
+            if ok:
+                _m["trigger"] = trig_f
+            self._ff_trail_memo[sid] = _m
         append_event(self.journal, {
             "type": ("family_flip_trail_armed" if ok
                      else "family_flip_trail_arm_failed"),

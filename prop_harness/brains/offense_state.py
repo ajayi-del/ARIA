@@ -327,6 +327,35 @@ def apply_rem_clip(
     return detail["risk_after"], detail
 
 
+def rem_clip_min_viable_verdict(
+        risk_before: float, risk_after: float, risk_remaining: Any,
+        min_viable: float,
+) -> tuple[str, float]:
+    """Post-clip min-viable guard. Returns (action, risk).
+
+    keep  — clip left a viable ticket (or the pre-clip ticket was already
+            sub-min-viable, or the clip is an intentional zero stand-down).
+    floor — the clip dropped a viable ticket below min-viable but the
+            remaining day budget still funds min-viable: lift to
+            min_viable (never above remaining, never above pre-clip).
+    deny  — remaining cannot fund min-viable: a dust ticket is refused
+            (same intent as min_viable_deny upstream).
+    Fail-OPEN keep on any bad input."""
+    try:
+        rb, ra, mv = float(risk_before), float(risk_after), float(min_viable)
+    except (TypeError, ValueError):
+        return "keep", risk_after
+    if mv <= 0 or ra <= 0 or ra >= mv or rb < mv:
+        return "keep", ra
+    try:
+        rem = None if risk_remaining is None else float(risk_remaining)
+    except (TypeError, ValueError):
+        rem = None
+    if rem is not None and rem < mv - 1e-9:
+        return "deny", 0.0
+    return "floor", min(mv, rb)
+
+
 def offense_act_allowed(
         state: Any, act: str, *,
         enabled: bool = True,

@@ -3183,6 +3183,39 @@ class Harness:
                     "phase": _sc.get("phase"),
                     "reason": _sc.get("reason"),
                 })
+            _clip_fired = _risk_pre - risk > 0.005
+            if (_clip_fired and bool(getattr(
+                    self.config, "rem_clip_observe_enabled", True))):
+                append_event(self.journal, {
+                    "type": "offense_rem_clip", "id": sig["id"],
+                    "asset": sig["asset"], "side": sig["side"],
+                    "coherence": sig.get("coherence"),
+                    "risk_before": _risk_pre, "risk_after": risk,
+                    "risk_remaining": _sc.get("risk_remaining"),
+                    "rem_cap_frac": _sc.get("rem_cap_frac"),
+                    "size_mult": _sc.get("size_mult"),
+                    "rung_id": _sc.get("rung_id"),
+                    "reason": _sc.get("reason")})
+            if (_clip_fired and bool(getattr(
+                    self.config, "rem_clip_min_viable_enabled", True))):
+                _mv = float(getattr(
+                    self.config, "min_viable_risk_usd", 7.0) or 7.0)
+                _mv_act, _mv_risk = ofs.rem_clip_min_viable_verdict(
+                    _risk_pre, risk, _sc.get("risk_remaining"), _mv)
+                if _mv_act != "keep":
+                    append_event(self.journal, {
+                        "type": ("offense_rem_clip_floored"
+                                 if _mv_act == "floor"
+                                 else "offense_rem_clip_deny"),
+                        "id": sig["id"], "asset": sig["asset"],
+                        "side": sig["side"],
+                        "coherence": sig.get("coherence"),
+                        "risk_before": _risk_pre, "risk_clipped": risk,
+                        "risk_after": _mv_risk, "min_viable": _mv,
+                        "risk_remaining": _sc.get("risk_remaining")})
+                    if _mv_act == "deny":
+                        return "resolved"
+                    risk = _mv_risk
         # Company portfolio rung (2026-12-01): soft haircut on Σ sleeve
         # day_realized before hard G3 −$250 breaker. Require coh≥coh_big
         # at the 0.50× step.

@@ -943,6 +943,12 @@ class PropConfig:
     mfe_seed_zero_enabled: bool = True
     blind_spot_live_retreat_enabled: bool = True
     blind_spot_mfe_max: float = 0.50
+    # Live audit 2026-12-02 (17:22 CET): silent remainder clip + family-flip
+    # trail replace storm. Default ON; env 0 = legacy bit-for-bit.
+    rem_clip_observe_enabled: bool = True
+    rem_clip_min_viable_enabled: bool = True
+    family_flip_trail_skip_equal_enabled: bool = True
+    family_flip_trail_cooldown_s: float = 60.0
 
     @property
     def floor_line(self) -> float:
@@ -1508,4 +1514,10 @@ class PropConfig:
             blind_spot_live_retreat_enabled=b(
                 "BLIND_SPOT_LIVE_RETREAT", True),
             blind_spot_mfe_max=f("BLIND_SPOT_MFE_MAX", 0.50),
+            rem_clip_observe_enabled=b("REM_CLIP_OBSERVE", True),
+            rem_clip_min_viable_enabled=b("REM_CLIP_MIN_VIABLE", True),
+            family_flip_trail_skip_equal_enabled=b(
+                "FAMILY_FLIP_TRAIL_SKIP_EQUAL", True),
+            family_flip_trail_cooldown_s=f(
+                "FAMILY_FLIP_TRAIL_COOLDOWN_S", 60.0),
         )
