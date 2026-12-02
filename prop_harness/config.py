@@ -417,6 +417,13 @@ class PropConfig:
     # PROP_BOOK_VIEW=0 → no writes, no reads (legacy).
     book_view_enabled: bool = True
     book_view_path: str = ""   # default: state_root/program/book_view.json
+    # Cross-firm book_view isolation (2026-12-02 cybernetic B->A fix):
+    # MFP seats carry PROP_BOOK_VIEW_FIRM=mfp while sharing book_view.json
+    # with disabled Propr seats. Without firm filtering, a disabled Propr
+    # wind-down holding poisons MFP anti_lock_block / company_twin_block /
+    # company_portfolio_rung. Empty firm or kill=0 -> legacy unfiltered.
+    book_view_firm: str = ""
+    book_view_firm_filter_enabled: bool = True
     # Phase-2 admission consult (CEO 2026-11-18 item 3b, Governor: LIVE):
     # refuse a fresh entry when a fresh (≤120s) peer sleeve holds the
     # opposite side of the asset. Blocks entries only, never exits;
@@ -1210,6 +1217,9 @@ class PropConfig:
             symbol_min_coh_fire=os.environ.get(
                 "PROP_SYMBOL_MIN_COH_FIRE", "XAUT:4.0,GOLD:4.0"),
             book_view_enabled=b("BOOK_VIEW", True),
+            book_view_firm=os.environ.get(
+                "PROP_BOOK_VIEW_FIRM", "").strip().lower(),
+            book_view_firm_filter_enabled=b("BOOK_VIEW_FIRM_FILTER", True),
             company_conflict_block_enabled=b(
                 "COMPANY_CONFLICT_BLOCK", True),
             company_twin_block_enabled=b("COMPANY_TWIN_BLOCK", True),

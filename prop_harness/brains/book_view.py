@@ -47,7 +47,8 @@ def _f(x: Any) -> float | None:
 def build_sleeve_entry(rows: list[dict] | None,
                        now: float | None = None,
                        equity: Any = None,
-                       day_realized: Any = None) -> dict[str, Any]:
+                       day_realized: Any = None,
+                       firm: str | None = None) -> dict[str, Any]:
     """Open (asset, side) exposure from this sleeve's registry rows.
 
     2026-11-22 ($75 plan): sleeve-level equity / day_realized + per-row
@@ -78,7 +79,33 @@ def build_sleeve_entry(rows: list[dict] | None,
         out["equity"] = _f(equity)
     if _f(day_realized) is not None:
         out["day_realized"] = _f(day_realized)
+    _firm = str(firm or "").strip().lower()
+    if _firm:
+        out["firm"] = _firm
     return out
+
+
+def filter_view_by_firm(view: dict[str, Any] | None,
+                        firm: str | None,
+                        enabled: bool = True) -> dict[str, Any]:
+    """Filter shared book_view to sleeves tagged with matching firm.
+
+    Empty firm or enabled=False returns view unchanged (legacy bit-for-bit).
+    """
+    if not isinstance(view, dict):
+        return {}
+    want = str(firm or "").strip().lower()
+    if not enabled or not want:
+        return view
+    sleeves = view.get("sleeves")
+    if not isinstance(sleeves, dict):
+        return {"schema": view.get("schema", SCHEMA), "sleeves": {}}
+    kept = {
+        str(k): v for k, v in sleeves.items()
+        if isinstance(v, dict)
+        and str(v.get("firm") or "").strip().lower() == want
+    }
+    return {"schema": view.get("schema", SCHEMA), "sleeves": kept}
 
 
 def merge_sleeve(view: dict[str, Any] | None,
@@ -298,7 +325,8 @@ def stamp_intent(view: dict[str, Any] | None,
                  own_sleeve: str,
                  asset: Any,
                  side: Any,
-                 now: float | None = None) -> dict[str, Any]:
+                 now: float | None = None,
+                 firm: str | None = None) -> dict[str, Any]:
     """Admission intent into own sleeve (caller holds the book_view flock):
     closes the sub-publish-cadence twin race — a peer consulting 1s later
     sees this row even though the registry publish lands ~60s out. The
@@ -320,6 +348,9 @@ def stamp_intent(view: dict[str, Any] | None,
     own["exposure"] = exposure
     if _f(own.get("ts")) is None:
         own["ts"] = ts
+    _firm = str(firm or "").strip().lower()
+    if _firm:
+        own["firm"] = _firm
     sleeves[str(own_sleeve)] = own
     out["sleeves"] = sleeves
     out["schema"] = SCHEMA

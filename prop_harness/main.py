@@ -413,7 +413,8 @@ class Harness:
             if (bool(getattr(self.config, "book_view_enabled", True))
                     and getattr(self.config, "book_view_artifact", None)):
                 try:
-                    view = read_json(self.config.book_view_artifact, {}) or {}
+                    view = self._filter_book_view(
+                        read_json(self.config.book_view_artifact, {}) or {})
                     if hasattr(bv, "company_overlap"):
                         company = bv.company_overlap(
                             view, str(self.client.account_id or "acct1"), now)
@@ -2170,6 +2171,20 @@ class Harness:
             self._post_loss_latches, now)
         atomic_write_json(self._post_loss_path, self._post_loss_latches)
 
+    def _book_view_firm(self) -> str:
+        return str(getattr(self.config, "book_view_firm", "") or "").strip().lower()
+
+    def _book_view_tag(self) -> str:
+        return (self._book_view_firm()
+                or str(getattr(self.config, "venue", "") or "").strip().lower())
+
+    def _filter_book_view(self, view: dict | None) -> dict:
+        return bv.filter_view_by_firm(
+            view,
+            self._book_view_firm(),
+            enabled=bool(getattr(
+                self.config, "book_view_firm_filter_enabled", True)))
+
     def publish_book_view(self) -> None:
         """Cross-sleeve conflict TELEMETRY (WS-A build 6) — never blocks.
 
@@ -2194,14 +2209,15 @@ class Harness:
             rows, now,
             equity=_dd_snap.get("equity") if isinstance(
                 _dd_snap, dict) else None,
-            day_realized=getattr(_bs, "realized", None) if _bs else None)
+            day_realized=getattr(_bs, "realized", None) if _bs else None,
+            firm=self._book_view_tag())
         lock_path = path.with_name(path.name + ".lock")
         with open(lock_path, "a") as lock_fh:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
             view = read_json(path, {}) or {}
             view = bv.merge_sleeve(view, sleeve, entry)
             atomic_write_json(path, view)
-        for conflict in bv.conflicts(view, sleeve, now):
+        for conflict in bv.conflicts(self._filter_book_view(view), sleeve, now):
             key = "%s:%s:%s" % (conflict["other_sleeve"],
                                 conflict["asset"], conflict["own_side"])
             if not bv.throttle_allows(self._book_view_last, key, now):
@@ -2259,6 +2275,7 @@ class Harness:
         if not (bool(getattr(self.config, "company_twin_block_enabled",
                              True))
                 and bool(getattr(self.config, "book_view_enabled", True))
+                and bool(getattr(self.config, "enabled", True))
                 and int(getattr(self.config, "max_positions", 0) or 0) > 0):
             return None
         twin = None
@@ -2270,7 +2287,8 @@ class Harness:
                 fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
                 view = read_json(self.config.book_view_artifact, {}) or {}
                 twin = bv.same_side_for_entry(
-                    view, str(self.client.account_id or "acct1"),
+                    self._filter_book_view(view),
+                    str(self.client.account_id or "acct1"),
                     sig["asset"], sig["side"], now,
                     window_s=float(getattr(
                         self.config, "company_twin_window_s", 120.0)
@@ -2280,7 +2298,8 @@ class Harness:
                         self.config.book_view_artifact,
                         bv.stamp_intent(
                             view, str(self.client.account_id or "acct1"),
-                            sig["asset"], sig["side"], now))
+                            sig["asset"], sig["side"], now,
+                            firm=self._book_view_tag()))
         except Exception as exc:
             if now - getattr(self, "_twin_err_ts", 0.0) >= 300.0:
                 self._twin_err_ts = now
@@ -2340,8 +2359,9 @@ class Harness:
                         _tr = None
                     if _tr is not None:
                         _cap, _cap_d = fg.portfolio_cap_usd(
-                            read_json(self.config.book_view_artifact, {})
-                            or {},
+                            self._filter_book_view(
+                                read_json(self.config.book_view_artifact, {})
+                                or {}),
                             str(self.client.account_id or "acct1"),
                             getattr(self.drawdown.state, "equity", None)
                             if self.drawdown.state else None,
@@ -2508,7 +2528,8 @@ class Harness:
         if (bool(getattr(self.config, "company_conflict_block_enabled",
                          True))
                 and bool(getattr(self.config, "book_view_enabled", True))):
-            _cc_view = read_json(self.config.book_view_artifact, {}) or {}
+            _cc_view = self._filter_book_view(
+                read_json(self.config.book_view_artifact, {}) or {})
             _cc = bv.conflict_for_entry(
                 _cc_view, str(self.client.account_id or "acct1"),
                 sig["asset"], sig["side"], _now)
@@ -2608,7 +2629,8 @@ class Harness:
         if (bool(getattr(self.config, "formation_breaker_enabled", True))
                 and bool(getattr(self.config, "book_view_enabled", True))):
             _brk, _brk_d = fg.breaker_active(
-                read_json(self.config.book_view_artifact, {}) or {},
+                self._filter_book_view(
+                    read_json(self.config.book_view_artifact, {}) or {}),
                 str(self.client.account_id or "acct1"),
                 getattr(self.budget.state, "realized", None)
                 if self.budget.state else None,
@@ -2645,7 +2667,8 @@ class Harness:
                     "coherence": sig.get("coherence"), "reason": _harv})
                 return "resolved"
         if bool(getattr(self.config, "book_view_enabled", True)):
-            _hv_view = read_json(self.config.book_view_artifact, {}) or {}
+            _hv_view = self._filter_book_view(
+                read_json(self.config.book_view_artifact, {}) or {})
             _hv_sleeve = str(self.client.account_id or "acct1")
             if bool(getattr(self.config, "anti_lock_enabled", True)):
                 _al_reason, _al_d = sal.anti_lock_verdict(
@@ -3085,8 +3108,8 @@ class Harness:
                 and bool(getattr(self.config, "book_view_enabled", True))
                 and risk > 0):
             try:
-                _cr_view = read_json(
-                    self.config.book_view_artifact, {}) or {}
+                _cr_view = self._filter_book_view(
+                    read_json(self.config.book_view_artifact, {}) or {})
                 _cr_sum = prung.company_day_realized(_cr_view, now=_now)
                 _cr_v = prung.company_portfolio_rung_verdict(
                     enabled=True,
@@ -3140,8 +3163,8 @@ class Harness:
                     self.config, "formation_cluster_cap_enabled", True)))
                 and bool(getattr(self.config, "book_view_enabled", True))
                 and risk > 0):
-            _fg_view = read_json(
-                self.config.book_view_artifact, {}) or {}
+            _fg_view = self._filter_book_view(
+                read_json(self.config.book_view_artifact, {}) or {})
             _fg_sleeve = str(self.client.account_id or "acct1")
             if bool(getattr(self.config, "portfolio_risk_gate_enabled",
                             True)):
@@ -3639,7 +3662,8 @@ class Harness:
             _view = None
             if (bool(getattr(self.config, "book_view_enabled", True))
                     and self.config.book_view_artifact):
-                _view = read_json(self.config.book_view_artifact, {}) or {}
+                _view = self._filter_book_view(
+                    read_json(self.config.book_view_artifact, {}) or {})
                 company = bv.company_overlap(
                     _view, str(self.client.account_id or "acct1"), now)
                 twin_hot = bool(company["twin"])

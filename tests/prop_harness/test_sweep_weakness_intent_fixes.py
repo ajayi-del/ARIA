@@ -538,3 +538,109 @@ class TestSweepWeaknessConfigLoaders:
         assert cfg_off.close_snapshot_rel_tol_enabled is False
         assert cfg_off.post_loss_cooloff_asset_ttl_s == 0.0
         assert cfg_off.mfp_offense_partial_single_rung_enabled is False
+
+
+# =====================================================================
+# Cybernetic B->A Fix — book_view Firm Isolation + PROP_ENABLED Guard
+# =====================================================================
+
+class TestCyberneticBookViewFirmIsolationAndEnabledGuard:
+    def test_disabled_propr_seat_cannot_poison_mfp_anti_lock_or_twin(self):
+        """Live 2026-12-02 reproduction: disabled Propr ns_stock (9bvPLAEoTAtr)
+        holding legacy AMZN long in shared book_view.json without a firm tag
+        caused directional_n=3 -> anti_lock_block on every MFP long and
+        company_twin_block on AMZN. Firm filter isolates MFP cleanly."""
+        from prop_harness.brains import book_view as bv
+        from prop_harness.brains import sleeve_anti_lock as sal
+
+        now = 1796173600.0
+        view = {"schema": 2, "sleeves": {
+            # Legacy Propr seat (disabled, unbounced, no firm tag)
+            "9bvPLAEoTAtr": {
+                "ts": now - 5.0,
+                "exposure": [{"asset": "AMZN", "side": "buy", "risk_usd": 41.73}],
+                "equity": 5163.0, "day_realized": -23.89,
+            },
+            # Active MFP seats tagged with firm="mfp"
+            "mfp_free": bv.build_sleeve_entry(
+                [{"status": "open", "asset": "xyz:AMZN", "side": "buy", "risk_usd": 6.3}],
+                now=now - 5.0, equity=9763.0, day_realized=1.5, firm="mfp"),
+            "mfp_crypto": bv.build_sleeve_entry(
+                [{"status": "open", "asset": "xyz:PLTR", "side": "buy", "risk_usd": 4.5}],
+                now=now - 5.0, equity=4819.0, day_realized=0.0, firm="mfp"),
+        }}
+        # Legacy unfiltered: 3 directional sleeves -> blocks APT long!
+        r_unfilt, d_unfilt = sal.anti_lock_verdict(
+            True, True, view, "mfp_crypto", "buy", now=now,
+            min_sleeves=3, candidate_asset="APT")
+        assert r_unfilt == sal.REASON
+        assert d_unfilt["directional_n"] == 3
+
+        # Firm-filtered ("mfp"): Propr seat excluded -> directional_n=2 < 3 -> PASS!
+        mfp_view = bv.filter_view_by_firm(view, "mfp", enabled=True)
+        assert "9bvPLAEoTAtr" not in mfp_view["sleeves"]
+        r_filt, d_filt = sal.anti_lock_verdict(
+            True, True, mfp_view, "mfp_crypto", "buy", now=now,
+            min_sleeves=3, candidate_asset="APT")
+        assert r_filt is None
+        assert d_filt["directional_n"] == 2
+
+        # Twin check: Propr-only TSLA does NOT block MFP; MFP PLTR STILL blocks!
+        view["sleeves"]["9bvPLAEoTAtr"]["exposure"].append(
+            {"asset": "TSLA", "side": "sell", "risk_usd": 10.0})
+        mfp_view2 = bv.filter_view_by_firm(view, "mfp", enabled=True)
+        assert bv.same_side_for_entry(
+            mfp_view2, "mfp_free", "xyz:TSLA", "sell", now) is None
+        twin_pltr = bv.same_side_for_entry(
+            mfp_view2, "mfp_free", "xyz:PLTR", "buy", now)
+        assert twin_pltr is not None
+        assert twin_pltr["other_sleeve"] == "mfp_crypto"
+
+        # Kill switch / empty firm -> legacy unfiltered bit-for-bit.
+        assert bv.filter_view_by_firm(view, "mfp", enabled=False) is view
+        assert bv.filter_view_by_firm(view, "", enabled=True) is view
+
+    def test_disabled_seat_never_stamps_twin_intent_even_with_max_pos_gt_0(
+        self, tmp_path
+    ):
+        import types
+        from prop_harness.io.journal import read_json
+        from prop_harness.main import Harness
+
+        bv_path = tmp_path / "book_view.json"
+        h = object.__new__(Harness)
+        h.config = PropConfig(
+            state_root=tmp_path, enabled=False, max_positions=8,
+            book_view_enabled=True, company_twin_block_enabled=True,
+            book_view_path=str(bv_path), book_view_firm="mfp")
+        h.client = types.SimpleNamespace(account_id="disabled_seat")
+        h.journal = tmp_path / "journal.jsonl"
+        res = h._twin_gate({"asset": "xyz:NVDA", "side": "buy"}, 1000.0, stamp=True)
+        assert res is None
+        assert not bv_path.exists() or read_json(bv_path, {}) == {}
+
+    def test_book_view_firm_config_env_loader_and_kill(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("PROP_STATE_ROOT", str(tmp_path))
+        monkeypatch.setenv("PROP_BOOK_VIEW_FIRM", "MFP")
+        monkeypatch.delenv("PROP_BOOK_VIEW_FIRM_FILTER", raising=False)
+        cfg = PropConfig.from_env()
+        assert cfg.book_view_firm == "mfp"
+        assert cfg.book_view_firm_filter_enabled is True
+        monkeypatch.setenv("PROP_BOOK_VIEW_FIRM_FILTER", "0")
+        cfg_off = PropConfig.from_env()
+        assert cfg_off.book_view_firm_filter_enabled is False
+
+    def test_metals_coh_2_8_never_bypasses_w4_post_loss_cooloff(self):
+        # Gold loss on buy arms W4 cross-side cooloff -> blocks sell AND buy
+        # regardless of PROP_SYMBOL_MIN_COH_FIRE=GOLD:2.8.
+        latches: dict[str, dict] = {}
+        plc.arm_latch(
+            latches, asset="xyz:GOLD", side="buy",
+            realized_pnl=-12.0, now=1000.0, ttl_s=1800.0, semantic_id="g1")
+        r_buy, _ = plc.cooloff_verdict(
+            True, latches, "xyz:GOLD", "buy", 1100.0, asset_ttl_s=900.0)
+        r_sell, _ = plc.cooloff_verdict(
+            True, latches, "xyz:GOLD", "sell", 1100.0, asset_ttl_s=900.0)
+        assert r_buy == plc.COOLOFF_BLOCK
+        assert r_sell == plc.COOLOFF_BLOCK
+

@@ -184,6 +184,11 @@ class ProprExecutor:
             from .brains import book_view as bv
             from .io.journal import read_json
             view = read_json(self.config.book_view_artifact, {}) or {}
+            view = bv.filter_view_by_firm(
+                view,
+                getattr(self.config, "book_view_firm", ""),
+                enabled=bool(getattr(
+                    self.config, "book_view_firm_filter_enabled", True)))
             own = str(self.client.account_id or "acct1")
             company = bv.company_overlap(view, own, time.time())
             want = str(asset or "").strip().upper()
