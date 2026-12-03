@@ -25,6 +25,7 @@ from types import SimpleNamespace
 import pytest
 
 from prop_harness.brains import book_view as bv
+from prop_harness.brains import eval_profile as ep
 from prop_harness.brains import offense_state as ofs
 from prop_harness.brains.budget import BudgetBrain
 from prop_harness.brains.drawdown import DrawdownBrain
@@ -370,6 +371,7 @@ class TestDeadzoneBELock:
 # ------------------------------------------------------- G4 (cannae sweep)
 
 
+
 class TestCannaeSweeper:
     def _fake(self, tmp_path, committed: float, **cfg_kw):
         root = tmp_path / "seat"
@@ -417,3 +419,34 @@ class TestCannaeSweeper:
                                   harvest_budget_release_enabled=False)
         Harness._cannae_sweep(fake, self._reg())
         assert budget.state.committed == pytest.approx(64.4)
+
+
+# ------------------------------------------- DEFENSIVE probe deny (12-04)
+
+
+class TestDefensiveProbeDeny:
+    """Dec-3 chop bleed: 5 coh-3.5 stock probes died at the tradfi floor
+    (~-$80) while the band read DEFENSIVE. The BANDS docstring promised
+    "A+ signals only" — this gate is the missing enforcement."""
+
+    def test_probe_denied_in_defensive(self):
+        assert ep.defensive_probe_deny_verdict("DEFENSIVE", 3.5, 7.5)
+
+    def test_giant_admitted_in_defensive(self):
+        assert not ep.defensive_probe_deny_verdict("DEFENSIVE", 8.9, 7.5)
+
+    def test_other_bands_untouched(self):
+        for band in ("ACTIVE", "CAUTIOUS", "SURVIVAL", "LOCKED", None, ""):
+            assert not ep.defensive_probe_deny_verdict(band, 3.5, 7.5)
+
+    def test_dark_coherence_fails_open(self):
+        assert not ep.defensive_probe_deny_verdict("DEFENSIVE", None, 7.5)
+
+    def test_kill_switch_is_legacy(self):
+        assert not ep.defensive_probe_deny_verdict(
+            "DEFENSIVE", 3.5, 7.5, enabled=False)
+
+    def test_tradfi_coh_big_bar_respected(self):
+        # xyz: runs its own lower coh_big (3.5) — a 3.5 is NOT above it.
+        assert ep.defensive_probe_deny_verdict("DEFENSIVE", 3.5, 3.5)
+        assert not ep.defensive_probe_deny_verdict("DEFENSIVE", 4.1, 3.5)

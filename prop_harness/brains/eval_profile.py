@@ -1754,6 +1754,25 @@ RUNGS = {"R0": 0.0, "R1": 0.70, "R2": 0.85, "R3": 1.00, "R4": 1.15,
          "R5": 1.30}
 
 
+def defensive_probe_deny_verdict(band: Any, coherence: Any,
+                                 coh_big: float,
+                                 enabled: bool = True) -> bool:
+    """DEFENSIVE band admits giant-class only (the BANDS docstring's
+    "A+ signals only" promise — never enforced until 2026-12-04).
+
+    Driver: Dec-3 chop bleed — 5 coh-3.5 stock probes died at the
+    tradfi floor (~-$80) while the band was already DEFENSIVE.
+    Fail-open: dark coherence plane -> admit (legacy)."""
+    if not enabled:
+        return False
+    if str(band or "").upper() != "DEFENSIVE":
+        return False
+    coh = _f(coherence)
+    if coh is None:
+        return False
+    return not (coh > float(coh_big))
+
+
 def rung_verdict(band: Any, headroom: Any, soft_box: Any,
                  day_realized: Any, day_budget: Any,
                  loss_latches_armed: Any,

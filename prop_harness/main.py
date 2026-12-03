@@ -2881,6 +2881,21 @@ class Harness:
                 tradfi=getattr(self.config, "eval_coh_big_tradfi", None),
                 tradfi_usopen=getattr(
                     self.config, "eval_coh_big_tradfi_usopen", None))
+            # DEFENSIVE band admits giant-class only (2026-12-04, Governor
+            # chop-bleed order): probe-class entries in chop were the Dec-3
+            # bleed (5 stock probes ≈ −$80 at the tradfi floor while the
+            # band read DEFENSIVE). Kill PROP_DEFENSIVE_PROBE_DENY=0.
+            _band_now = getattr(self.drawdown.state, "band", None)
+            if ep.defensive_probe_deny_verdict(
+                    _band_now, sig.get("coherence"), _coh_big,
+                    enabled=bool(getattr(
+                        self.config, "defensive_probe_deny_enabled", True))):
+                append_event(self.journal, {
+                    "type": "defensive_probe_deny", "id": sig["id"],
+                    "asset": sig.get("asset"), "side": sig.get("side"),
+                    "coherence": sig.get("coherence"),
+                    "coh_big": _coh_big, "band": _band_now})
+                return "resolved"
             eval_risk = ep.risk_for_signal(
                 self.config.profile, sig.get("coherence"),
                 self.budget.remaining, self.drawdown.headroom,

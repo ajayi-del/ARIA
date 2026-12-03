@@ -96,6 +96,12 @@ class PropConfig:
     # sweep — committed > Σ live remaining risk by >$1 → release the drift.
     # Kill: PROP_HARVEST_BUDGET_RELEASE=0.
     harvest_budget_release_enabled: bool = True
+    # DEFENSIVE band admits giant-class only (2026-12-04, Governor
+    # chop-bleed order): probe-class entries (coh <= coh_big) denied while
+    # the drawdown band reads DEFENSIVE — the BANDS docstring's
+    # "A+ signals only" promise, never enforced until now. Kill:
+    # PROP_DEFENSIVE_PROBE_DENY=0.
+    defensive_probe_deny_enabled: bool = True
     eval_max_reloads: int = 1
     # Sleeve-aware coh size bump (ATS-96): slight 1.25–1.5× risk above
     # measured journal thresholds. Stocks xyz: ≥3.5 → 1.40× (n=14 edge);
@@ -1050,6 +1056,7 @@ class PropConfig:
             deadzone_be_lock_enabled=b("DEADZONE_BE_LOCK", True),
             deadzone_be_lock_r=f("DEADZONE_BE_LOCK_R", 0.25),
             harvest_budget_release_enabled=b("HARVEST_BUDGET_RELEASE", True),
+            defensive_probe_deny_enabled=b("DEFENSIVE_PROBE_DENY", True),
             eval_max_reloads=i("EVAL_MAX_RELOADS", 1),
             coh_size_bump_enabled=b("COH_SIZE_BUMP", True),
             coh_size_bump_tradfi_threshold=f(
