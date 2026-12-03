@@ -1844,11 +1844,23 @@ class ProprExecutor:
             return False
         if not isinstance(position, dict):
             return False
+        stage = "breakeven_mark"
         if not ep.should_arm_breakeven_from_mark(
                 self.config.profile, bracket, mark,
                 self.config.eval_be_arm_r):
-            return False
-        if not self._early_tighten_ok(bracket, "breakeven_mark"):
+            # G1 Hot Gates (2026-12-02): the 0.25–0.50R dead zone locks
+            # fee-positive BE instead of round-tripping to the full stop.
+            if not bool(getattr(self.config, "deadzone_be_lock_enabled", True)):
+                return False
+            dz_r = float(getattr(self.config, "deadzone_be_lock_r", 0.25)
+                         or 0.25)
+            if dz_r >= float(self.config.eval_be_arm_r):
+                return False
+            if not ep.should_arm_breakeven_from_mark(
+                    self.config.profile, bracket, mark, dz_r):
+                return False
+            stage = "deadzone_be"
+        if not self._early_tighten_ok(bracket, stage):
             return False
         sid = bracket.get("semantic_id", "")
         entry = bracket["entry_ref"]
@@ -1865,14 +1877,14 @@ class ProprExecutor:
             return False
         ok = self._stop_resize(
             bracket, venue_qty, str(position.get("positionId") or ""),
-            trigger, stage="breakeven_mark")
+            trigger, stage=stage)
         if ok is None or ok == "held":
             return False
         append_event(self.journal, {
             "type": "breakeven_armed_mark" if ok else "breakeven_arm_mark_failed",
             "semantic_id": sid, "asset": bracket.get("asset"),
             "entry": str(entry), "trigger": trigger, "mark": mark,
-            "fee_be": fee_be})
+            "fee_be": fee_be, "stage": stage})
         if not ok:
             return False
         bracket["be_armed"] = True

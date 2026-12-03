@@ -22,6 +22,8 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+
 from prop_harness.brains import book_view as bv
 from prop_harness.brains import offense_state as ofs
 from prop_harness.brains.budget import BudgetBrain
@@ -322,3 +324,96 @@ class TestDisabledSeatPublishGate:
     def test_filter_off_is_legacy_bit_for_bit(self):
         view = {"sleeves": {"a": {"firm": "mfp"}, "b": {}}}
         assert bv.filter_view_by_firm(view, "mfp", enabled=False) is view
+
+
+# ------------------------------------------------------- G1 (dead-zone BE)
+
+
+class TestDeadzoneBELock:
+    def _bracket(self) -> dict:
+        # entry 100 / stop 90 → 1R = $10; mark 103 = +0.3R (dead zone),
+        # mark 106 = +0.6R (legacy band), mark 101 = +0.1R (below both).
+        return {"semantic_id": "prop-acct1-BTC-1", "asset": "BTC",
+                "side": "buy", "entry_ref": "100", "stop_price": "90",
+                "current_stop": "90", "status": "open"}
+
+    def _arm(self, tmp_path, mark: float, **cfg_kw):
+        ex, _ = _executor(tmp_path, **cfg_kw)
+        calls = []
+        ex._stop_resize = lambda *a, **k: (calls.append(k) or True)
+        ex._early_tighten_ok = lambda *a, **k: True
+        ok = ex.arm_breakeven_from_mark(
+            self._bracket(), {"quantity": "1.0", "positionId": "p1"}, mark)
+        return ok, calls
+
+    def test_deadzone_band_locks_be(self, tmp_path):
+        ok, calls = self._arm(tmp_path, 103.0)
+        assert ok is True
+        assert calls[0]["stage"] == "deadzone_be"
+
+    def test_legacy_band_keeps_legacy_stage(self, tmp_path):
+        ok, calls = self._arm(tmp_path, 106.0)
+        assert ok is True
+        assert calls[0]["stage"] == "breakeven_mark"
+
+    def test_below_deadzone_stays_silent(self, tmp_path):
+        ok, calls = self._arm(tmp_path, 101.0)
+        assert ok is False
+        assert calls == []
+
+    def test_kill_switch_is_legacy(self, tmp_path):
+        ok, calls = self._arm(tmp_path, 103.0, deadzone_be_lock_enabled=False)
+        assert ok is False
+        assert calls == []
+
+
+# ------------------------------------------------------- G4 (cannae sweep)
+
+
+class TestCannaeSweeper:
+    def _fake(self, tmp_path, committed: float, **cfg_kw):
+        root = tmp_path / "seat"
+        (root / "journal").mkdir(parents=True)
+        cfg = PropConfig(enabled=True, state_root=root,
+                         profile="evaluation", **cfg_kw)
+        budget = BudgetBrain(root / "budget.json")
+        budget.roll(headroom=150.0)
+        budget.state.budget = 100.0
+        if committed:
+            budget.commit(committed)
+        return SimpleNamespace(config=cfg, budget=budget,
+                               journal=cfg.journal_path), budget
+
+    @staticmethod
+    def _reg(*risks: float) -> dict:
+        return {"brackets": [{"status": "open", "risk_usd": r}
+                             for r in risks]}
+
+    def test_phantom_released(self, tmp_path):
+        fake, budget = self._fake(tmp_path, 64.4)
+        Harness._cannae_sweep(fake, self._reg(10.0, 5.0))
+        assert budget.state.committed == pytest.approx(15.0)
+
+    def test_sub_dollar_phantom_ignored(self, tmp_path):
+        fake, budget = self._fake(tmp_path, 15.5)
+        Harness._cannae_sweep(fake, self._reg(15.0))
+        assert budget.state.committed == pytest.approx(15.5)
+
+    def test_risk_released_reduces_live_risk(self, tmp_path):
+        fake, budget = self._fake(tmp_path, 30.0)
+        reg = {"brackets": [{"status": "open", "risk_usd": 30.0,
+                             "risk_released": 25.0}]}
+        Harness._cannae_sweep(fake, reg)
+        assert budget.state.committed == pytest.approx(5.0)
+
+    def test_closed_brackets_not_live(self, tmp_path):
+        fake, budget = self._fake(tmp_path, 30.0)
+        reg = {"brackets": [{"status": "closed", "risk_usd": 30.0}]}
+        Harness._cannae_sweep(fake, reg)
+        assert budget.state.committed == pytest.approx(0.0)
+
+    def test_kill_switch(self, tmp_path):
+        fake, budget = self._fake(tmp_path, 64.4,
+                                  harvest_budget_release_enabled=False)
+        Harness._cannae_sweep(fake, self._reg())
+        assert budget.state.committed == pytest.approx(64.4)

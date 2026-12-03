@@ -1956,6 +1956,7 @@ class Harness:
                 self._mba_learn_on_close(bracket)
         if changed:
             atomic_write_json(reg_path, reg)
+        self._cannae_sweep(reg)
         # B4 adoption + conveyor tick AFTER the registry write — adopt does
         # its own read-modify-write and must not be stomped by the loop's
         # stale `reg`. tick runs even with the kill switch OFF (armed venue
@@ -1968,6 +1969,30 @@ class Harness:
         self.publish_loss_veto()
         self.publish_positions()
         self.publish_book_view()
+
+    def _cannae_sweep(self, reg: dict) -> None:
+        """G4 Cannae sweeper (2026-12-03): harvest/external-close paths can
+        leave budget.committed above Σ live remaining risk (the $64.4
+        phantom-drift class). Release the excess once per reconcile tick.
+        Kill PROP_HARVEST_BUDGET_RELEASE=0. Fail-open: errors journal."""
+        if not bool(getattr(self.config, "harvest_budget_release_enabled",
+                            True)):
+            return
+        try:
+            live_risk = sum(
+                max(0.0, float(b.get("risk_usd") or 0.0)
+                    - float(b.get("risk_released") or 0.0))
+                for b in reg["brackets"] if b.get("status") == "open")
+            phantom = float(self.budget.state.committed) - live_risk
+            if phantom > 1.0:
+                self.budget.release(phantom, 0.0)
+                append_event(self.journal, {
+                    "type": "cannae_swept", "phantom": phantom,
+                    "live_risk": live_risk,
+                    "committed_after": self.budget.state.committed})
+        except Exception as exc:
+            append_event(self.journal, {
+                "type": "cannae_sweep_error", "error": str(exc)})
 
     def _maybe_arm_spent_latch(self) -> None:
         if not bool(getattr(self.config, "day_budget_latch_enabled", True)):

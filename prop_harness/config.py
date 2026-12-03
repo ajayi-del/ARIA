@@ -87,6 +87,15 @@ class PropConfig:
     eval_risk_frac: float = 0.70
     eval_margin_cap_frac: float = 0.30
     eval_be_arm_r: float = 0.5
+    # G1 Hot Gates (2026-12-02): dead-zone BE lock — arm fee-positive BE
+    # from 0.25R instead of waiting for 0.5R (91.6% stopped-went-green).
+    # Kill: PROP_DEADZONE_BE_LOCK=0.
+    deadzone_be_lock_enabled: bool = True
+    deadzone_be_lock_r: float = 0.25
+    # G4 Cannae sweeper (2026-12-02): reconcile-time phantom-committed
+    # sweep — committed > Σ live remaining risk by >$1 → release the drift.
+    # Kill: PROP_HARVEST_BUDGET_RELEASE=0.
+    harvest_budget_release_enabled: bool = True
     eval_max_reloads: int = 1
     # Sleeve-aware coh size bump (ATS-96): slight 1.25–1.5× risk above
     # measured journal thresholds. Stocks xyz: ≥3.5 → 1.40× (n=14 edge);
@@ -1038,6 +1047,9 @@ class PropConfig:
             eval_risk_frac=f("EVAL_RISK_FRAC", 0.70),
             eval_margin_cap_frac=f("EVAL_MARGIN_CAP_FRAC", 0.30),
             eval_be_arm_r=f("EVAL_BE_ARM_R", 0.5),
+            deadzone_be_lock_enabled=b("DEADZONE_BE_LOCK", True),
+            deadzone_be_lock_r=f("DEADZONE_BE_LOCK_R", 0.25),
+            harvest_budget_release_enabled=b("HARVEST_BUDGET_RELEASE", True),
             eval_max_reloads=i("EVAL_MAX_RELOADS", 1),
             coh_size_bump_enabled=b("COH_SIZE_BUMP", True),
             coh_size_bump_tradfi_threshold=f(
