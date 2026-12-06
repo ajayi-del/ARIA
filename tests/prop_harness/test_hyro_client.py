@@ -112,8 +112,19 @@ class TestSymbolMap:
 
     def test_crypto_complex_mapped(self):
         for t in ("BTC ETH SOL XRP DOGE LINK UNI AAVE NEAR TAO HYPE FARTCOIN "
-                  "PENGU WIF XMR ZEC SUI SEI INJ APT ARB OP LTC BNB").split():
+                  "PENGU WIF XMR ZEC SUI SEI INJ APT ARB OP LTC BNB "
+                  "QNT VIRTUAL").split():
             assert t in ASSET_TO_MARKET, t
+
+    def test_equity_perp_carveout_20261206(self):
+        # Governor order 2026-12-06: Hyro lists the Anthropic pre-IPO perp
+        # (ANTUSDT $127.55 ≈ xyz:ANT $126.2) and the Cerebras perp
+        # (CBRSUSDT $104.80 ≈ xyz:CBRS $104.2) as plain 24/7 linear perps,
+        # no STOCK dual. On MFP, ANT = Aragon — never cross-apply.
+        assert market_id_for("xyz:ANT") == "ANTUSDT"
+        assert market_id_for("xyz:CBRS") == "CBRSUSDT"
+        assert is_supported_asset("xyz:ANT")
+        assert is_supported_asset("xyz:CBRS")
 
     def test_stocks_unmapped_at_birth(self):
         # Hyro catalog carries ambiguous duals (AMDUSDT vs AMDSTOCKUSDT) —

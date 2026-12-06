@@ -44,7 +44,8 @@ _CRYPTO = (
     "AAVE ADA AVAX BTC DOGE ENA ETH FARTCOIN HYPE LINK LIT NEAR ONDO PUMP "
     "SOL SUI TAO UNI WLD XMR XPL XRP ZEC AERO APT ARB ASTER ATOM BCH BNB "
     "CRV DOT ETHFI FIL HBAR ICP INJ JUP LDO LTC OP PENGU POL SEI TRUMP TRX "
-    "WIF WLFI XLM DASH ETC FET GRASS JTO MON PENDLE PYTH RENDER"
+    "WIF WLFI XLM DASH ETC FET GRASS JTO MON PENDLE PYTH RENDER "
+    "QNT VIRTUAL"
 ).split()
 _SPECIAL: dict[str, str] = {
     "kBONK": "1000BONKUSDT",
@@ -53,6 +54,14 @@ _SPECIAL: dict[str, str] = {
     # Metals — unambiguous on the Hyro catalog (XAUUSDT/XAGUSDT).
     "xyz:GOLD": "XAUUSDT",
     "xyz:SILVER": "XAGUSDT",
+    # 2026-12-06 equity-perp carve-out (Governor order): Hyro lists the
+    # Anthropic pre-IPO perp as ANTUSDT ($127.55 ≈ xyz:ANT $126.2) and the
+    # Cerebras perp as CBRSUSDT ($104.80 ≈ xyz:CBRS $104.2), both as plain
+    # 24/7 linear perps with no STOCK dual. Price-verified against the
+    # outbox stream. NOTE: on MFP, ANT = Aragon — do NOT cross-apply.
+    # Seats admit these rows via PROP_TAP_CLASS_ALLOW.
+    "xyz:ANT": "ANTUSDT",
+    "xyz:CBRS": "CBRSUSDT",
 }
 
 ASSET_TO_MARKET: dict[str, str] = {

@@ -204,7 +204,10 @@ class TestConsume:
         assert SYMBOL_MAP["BRENTOIL-USD"] == "xyz:BRENTOIL"
         assert SYMBOL_MAP["KORU-USD"] == "xyz:KORU"
         assert SYMBOL_MAP["ANT-USD"] == "xyz:ANT"
-        assert len(SYMBOL_MAP) == 165
+        # 2026-12-06: QNT-USD promoted from venue_unlisted (Hyro QNTUSDT) —
+        # 165 + 1 = 166.
+        assert SYMBOL_MAP["QNT-USD"] == "QNT"
+        assert len(SYMBOL_MAP) == 166
         # Graph 7 hygiene: refuse table covers census gaps; never invents routes
         assert len(REFUSE_SYMBOLS) >= 21
         assert set(REFUSE_SYMBOLS).isdisjoint(SYMBOL_MAP)
@@ -389,6 +392,35 @@ class TestAssetClassFilter:
         import pytest
         with pytest.raises(ValueError):
             SignalTap(tmp_path / "cursor.json", asset_class="everything")
+
+    def test_class_allow_exempts_xyz_on_crypto(self, tmp_path):
+        # 2026-12-06 Hyro equity-perp carve-out: allowlisted outbox symbols
+        # bypass the asset_class drop (ANT/CBRS trade as plain 24/7 linear
+        # perps on Hyro). Non-allowlisted xyz rows still drop.
+        tap = SignalTap(tmp_path / "cursor.json", asset_class="crypto",
+                        class_allow=frozenset({"ANT-USD"}))
+        chunk = _line(symbol="ANT-USD", entry=126.0, stop=123.0)
+        sigs, events = tap.consume(len(chunk.encode()), chunk, now_ms=NOW)
+        assert [s["asset"] for s in sigs] == ["xyz:ANT"]
+        chunk = _line(symbol="NVDA-USD", entry=200.0, stop=199.0)
+        sigs, events = tap.consume(len(chunk.encode()), chunk, now_ms=NOW)
+        assert sigs == []
+        assert events[0]["reason"] == "asset_class"
+
+    def test_class_allow_absent_keeps_legacy_drop(self, tmp_path):
+        tap = SignalTap(tmp_path / "cursor.json", asset_class="crypto")
+        chunk = _line(symbol="ANT-USD", entry=126.0, stop=123.0)
+        sigs, events = tap.consume(len(chunk.encode()), chunk, now_ms=NOW)
+        assert sigs == []
+        assert events[0]["reason"] == "asset_class"
+
+    def test_class_allow_qnt_promoted_crypto(self, tmp_path):
+        # QNT-USD promoted from venue_unlisted 2026-12-06 (Hyro QNTUSDT).
+        assert SYMBOL_MAP["QNT-USD"] == "QNT"
+        tap = SignalTap(tmp_path / "cursor.json", asset_class="crypto")
+        chunk = _line(symbol="QNT-USD", entry=100.0, stop=99.0)
+        sigs, _ = tap.consume(len(chunk.encode()), chunk, now_ms=NOW)
+        assert [s["asset"] for s in sigs] == ["QNT"]
 
 
 

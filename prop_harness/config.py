@@ -973,6 +973,11 @@ class PropConfig:
     # PROP_CRYPTO_DENY_SYMBOLS empty → DEFAULT_CRYPTO_DENY_SYMBOLS.
     crypto_deny_enabled: bool = True
     crypto_deny_symbols: str = ""
+    # Class-override allowlist (2026-12-06 Hyro equity-perp carve-out):
+    # csv of OUTBOX symbols ("ANT-USD,CBRS-USD") exempt from the
+    # asset_class crypto/tradfi drop. Hyro lists ANT/CBRS as plain 24/7
+    # linear perps so the crypto seat may take them. Empty = legacy.
+    tap_class_allow: str = ""
     # L8/L10 latch persistence (CEO audit S4, 2026-11-17): persist the
     # ActBackoff 429 latch into the sleeve state dir; PROP_ACT_BACKOFF_PERSIST=0
     # → legacy memory-only bit-for-bit.
@@ -1575,6 +1580,7 @@ class PropConfig:
             families=os.environ.get("PROP_FAMILIES", ""),
             crypto_deny_enabled=b("CRYPTO_DENY", True),
             crypto_deny_symbols=os.environ.get("PROP_CRYPTO_DENY_SYMBOLS", ""),
+            tap_class_allow=os.environ.get("PROP_TAP_CLASS_ALLOW", ""),
             act_backoff_persist_enabled=b("ACT_BACKOFF_PERSIST", True),
             state_ttl_prune_enabled=b("STATE_TTL_PRUNE", True),
             tap_skew_guard_enabled=b("TAP_SKEW_GUARD", True),

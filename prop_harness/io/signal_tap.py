@@ -56,6 +56,9 @@ SYMBOL_MAP = {
     "FARTCOIN-USD": "FARTCOIN", "ASTER-USD": "ASTER", "WLD-USD": "WLD",
     "ICP-USD": "ICP", "XMR-USD": "XMR", "WLFI-USD": "WLFI",
     "LIT-USD": "LIT", "PAXG-USD": "PAXG", "WIF-USD": "WIF",
+    # 2026-12-06: Hyro lists QNTUSDT — promoted from venue_unlisted.
+    # Non-Hyro seats still drop it via supported_asset_fn (no_mfp_market).
+    "QNT-USD": "QNT",
     "1000PEPE-USD": "kPEPE", "1000BONK-USD": "kBONK",
     # equities (ARIA SoDEX names → venue xyz: listings)
     "LITE-USD": "xyz:LITE", "SAMSUNG-USD": "xyz:SAMSUNG",
@@ -185,7 +188,6 @@ REFUSE_SYMBOLS: dict[str, str] = {
     "HEMI-USD": "venue_unlisted",
     "AIO-USD": "venue_unlisted",
     "ARIA-USD": "venue_unlisted",
-    "QNT-USD": "venue_unlisted",
     "BOME-USD": "venue_unlisted",
     "ORDI-USD": "venue_unlisted",
     "FLOCK-USD": "venue_unlisted",
@@ -251,7 +253,8 @@ class SignalTap:
                  skew_guard_enabled: bool | None = None,
                  allow_sides: frozenset[str] | None = None,
                  tap_arbiter_meta_enabled: bool = True,
-                 supported_asset_fn: Callable[[str], bool] | None = None):
+                 supported_asset_fn: Callable[[str], bool] | None = None,
+                 class_allow: frozenset[str] | None = None):
         # asset_class (Governor 2026-11-07 sleeve split): "crypto" keeps only
         # non-xyz: assets, "tradfi" keeps only xyz: assets, "all" = bit-for-bit.
         if asset_class not in ("all", "crypto", "tradfi"):
@@ -274,6 +277,11 @@ class SignalTap:
         # Sleeve side gate (2026-11-30): route shorts to archer seat
         # (mfp_free) / longs-only on hold 10k (mfp_stock). None = both.
         self.allow_sides = allow_sides
+        # Class-override allowlist (2026-12-06 Hyro equity-perp carve-out):
+        # outbox symbols exempt from the asset_class crypto/tradfi drop.
+        # Hyro lists ANT/CBRS as plain 24/7 linear perps, so a crypto seat
+        # may take them. Empty = legacy bit-for-bit.
+        self.class_allow = class_allow or frozenset()
         # §7 S3: capital_block actionable only when surplus enabled; risk_block
         # always dropped. False = ignore surplus rows (legacy exec-only tap).
         self.capital_surplus_enabled = bool(capital_surplus_enabled)
@@ -481,8 +489,9 @@ class SignalTap:
                                "id": rec["id"]})
                 continue
             is_tradfi = asset.startswith("xyz:")
-            if ((self.asset_class == "crypto" and is_tradfi)
-                    or (self.asset_class == "tradfi" and not is_tradfi)):
+            if (rec["symbol"] not in self.class_allow
+                    and ((self.asset_class == "crypto" and is_tradfi)
+                         or (self.asset_class == "tradfi" and not is_tradfi))):
                 events.append({"type": "tap_filtered", "reason": "asset_class",
                                "symbol": rec["symbol"], "id": rec["id"]})
                 continue

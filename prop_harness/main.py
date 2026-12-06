@@ -398,6 +398,12 @@ class Harness:
                               # E0: forward arbiter meta when outbox has it.
                               tap_arbiter_meta_enabled=bool(getattr(
                                   config, "tap_arbiter_meta_enabled", True)),
+                              # Hyro equity-perp carve-out (2026-12-06):
+                              # outbox symbols exempt from the class drop.
+                              class_allow=(frozenset(
+                                  s.strip() for s in getattr(
+                                      config, "tap_class_allow", ""
+                                  ).split(",") if s.strip()) or None),
                               supported_asset_fn=_mfp_tap_filter)
                     if config.outbox_enabled else None)
         self.hl_marks = (None if _is_mfp else
