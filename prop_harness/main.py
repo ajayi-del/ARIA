@@ -59,6 +59,8 @@ from .io.journal import append_event, atomic_write_json, read_json
 from .io.hl_marks import HLMarkPlane
 from .io.hl_plane import HLDataPlane
 from .brains import hl_cascade as hlc
+from .io.hyro_client import (HyroAPIError, HyroUnknownState,
+                             is_supported_asset as hyro_is_supported_asset)
 from .io.mfp_client import (MfpAPIError, MfpUnknownState,
                             is_supported_asset as mfp_is_supported_asset)
 from .io.propr_client import ProprAPIError, ProprClient, ProprUnknownState
@@ -81,7 +83,7 @@ def _f_safe(x):
 def classify_loop_error(exc: Exception) -> str:
     """D1 taxonomy: one class per loop_error so venue outages, WAF
     throttles, and local FS races stop sharing an undifferentiated row."""
-    if isinstance(exc, (ProprAPIError, MfpAPIError)):
+    if isinstance(exc, (ProprAPIError, MfpAPIError, HyroAPIError)):
         code = getattr(exc, "status_code", None)
         if code == 403:
             return "http_403"
@@ -90,7 +92,7 @@ def classify_loop_error(exc: Exception) -> str:
         if isinstance(code, int) and code >= 500:
             return "http_5xx"
         return "http_4xx"
-    if isinstance(exc, (ProprUnknownState, MfpUnknownState)):
+    if isinstance(exc, (ProprUnknownState, MfpUnknownState, HyroUnknownState)):
         if isinstance(exc.__cause__, requests.RequestException):
             return "conn"
         # venue 5xx arrives wrapped as "503 <body>" (client line ~52)
@@ -108,7 +110,7 @@ def seat_mark_fn(venue: str, hl_marks, client):
     from venue quotes (hl_marks is None there — gating the tick block on
     hl_marks left mfe_peak_r/BE/trail dark on every MFP bracket). Propr
     seats keep the HL reference plane; dark plane → None → legacy skip."""
-    if venue == "mfp":
+    if venue in ("mfp", "hyro"):
         return getattr(client, "mark", None)
     return hl_marks.mark if hl_marks is not None else None
 
@@ -296,6 +298,15 @@ class Harness:
                     config, "mfp_flatten_at_birth", True)),
                 protective_tp=bool(getattr(
                     config, "mfp_protective_tp", True)))
+        elif getattr(config, "venue", "propr") == "hyro":
+            # Hyro venue seat (Bybit V5 wire on sim-bybit.hyro.trade) —
+            # HMAC key+secret auth, duck-typed surface, venue-quote marks.
+            from .io.hyro_client import BASE_URL as _HYRO_URL, HyroClient
+            _hyro_url = (config.api_url if config.api_url != DEFAULT_API_URL
+                         else _HYRO_URL)
+            self.client = HyroClient(
+                api_key=config.api_key, api_secret=config.api_secret,
+                base_url=_hyro_url)
         else:
             self.client = ProprClient(api_key=config.api_key,
                                      base_url=config.api_url)
@@ -349,12 +360,13 @@ class Harness:
         self.day_latch_path = root / "accounts" / "acct1" / "day_latch.json"
         self._day_latch = read_json(self.day_latch_path, {}) or {}
         _is_mfp = getattr(config, "venue", "propr") == "mfp"
-        _mfp_tap_filter = (
-            mfp_is_supported_asset
-            if (_is_mfp and bool(getattr(
-                config, "tap_mfp_market_filter_enabled", True)))
-            else None
-        )
+        _tap_filter_fn = None
+        if bool(getattr(config, "tap_mfp_market_filter_enabled", True)):
+            if _is_mfp:
+                _tap_filter_fn = mfp_is_supported_asset
+            elif getattr(config, "venue", "propr") == "hyro":
+                _tap_filter_fn = hyro_is_supported_asset
+        _mfp_tap_filter = _tap_filter_fn
         self.tap = (SignalTap(root / "cursor.json", ttl_s=config.signal_ttl_s,
                               asset_class=config.asset_class,
                               families=(frozenset(f.strip() for f in

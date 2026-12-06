@@ -34,6 +34,7 @@ def load_env_file(path: Path) -> None:
 class PropConfig:
     enabled: bool = False
     api_key: str = ""
+    api_secret: str = ""  # Hyro (Bybit V5 shape) HMAC secret; MFP/Propr leave blank
     api_url: str = DEFAULT_API_URL
     account_id: str = ""
     state_root: Path = field(default_factory=lambda: Path(DEFAULT_STATE_ROOT).expanduser())
@@ -1087,6 +1088,7 @@ class PropConfig:
         return cls(
             enabled=b("ENABLED", False),
             api_key=os.environ.get("PROP_API_KEY") or os.environ.get("PROPR_API_KEY", ""),
+            api_secret=os.environ.get("PROP_API_SECRET", ""),
             api_url=os.environ.get("PROP_API_URL", DEFAULT_API_URL),
             account_id=os.environ.get("PROP_ACCOUNT_ID", ""),
             state_root=state_root,
