@@ -407,6 +407,46 @@ class PropConfig:
     rho_box_enabled: bool = True
     rho_box: float = 0.12
     rho_box_min_viable_usd: float = 7.0
+    # Sleeve arbiter (Governor 2026-12-05, census-tailored). Master kill
+    # PROP_SLEEVE_ARBITER=0 → every rule inert = pre-module bit-for-bit.
+    # Rule 0 per-side crypto floors: buy 7.0 / sell 6.5 (buy 7.0 = +$149
+    # class; sell 7.0 = −$26 drag). Rule 1 anti-flip lock: a side banking
+    # ≥ +$50 over 4h locks the opposite side 3h (both Dec givebacks were
+    # bank-then-flip erasures). Rule 2 peak clamp: day gain ≥ +$80 caps
+    # new risk at 1.5× the day's median committed risk. Rule 3 headroom
+    # floor: headroom < $40 admits crypto ≥ 7.5 only. Rule 4 auto-gambit:
+    # headroom ≤ $100 (never under LOCKED/BREACHED) → fixed-risk revive-
+    # or-breach mode, 3 consecutive wins → revived → normal sizing.
+    sleeve_arbiter_enabled: bool = True
+    arb_side_floor_enabled: bool = True
+    arb_crypto_buy_floor: float = 7.0
+    arb_crypto_sell_floor: float = 6.5
+    arb_flip_lock_enabled: bool = True
+    arb_flip_window_s: float = 14400.0
+    arb_flip_bank_usd: float = 50.0
+    arb_flip_cooloff_s: float = 10800.0
+    arb_peak_clamp_enabled: bool = True
+    arb_peak_clamp_usd: float = 80.0
+    arb_peak_risk_mult: float = 1.5
+    arb_headroom_floor_enabled: bool = True
+    arb_headroom_floor_usd: float = 40.0
+    arb_headroom_coh_target: float = 7.5
+    arb_gambit_enabled: bool = True
+    arb_gambit_trigger_usd: float = 100.0
+    arb_gambit_risk_usd: float = 35.0
+    arb_gambit_coh_floor: float = 7.0
+    # Governor 2026-12-05: stocks fire gambits on their OWN coherence scale —
+    # tradfi floor 4.0 (normal tradfi 3.7; crypto keeps 7.0).
+    arb_gambit_tradfi_floor: float = 4.0
+    arb_gambit_max_pos: int = 2
+    arb_gambit_revive_wins: int = 3
+    # Clear an armed gambit when the band latches LOCKED/BREACHED (the
+    # Governor's floor outranks the gambit at hold time, not just arm time).
+    arb_gambit_latch_clear_enabled: bool = True
+    # Journal-tail reader: incremental cursor (default) covers the full rule
+    # window (max flip window / since-midnight); 0 = legacy fixed 512KB tail.
+    arb_tail_incremental: bool = True
+    arb_tail_backfill_bytes: int = 33554432
     # Re-entry close-epoch latch (2026-11-17): after a STOP-CLASS/external
     # close, same (symbol, side) re-entry is refused for the TTL. Registry
     # closed_ts is the epoch; rows without closed_ts are legacy-valid.
@@ -1229,6 +1269,31 @@ class PropConfig:
             rho_box_enabled=b("RHO_BOX_ENABLED", True),
             rho_box=f("RHO_BOX", 0.12),
             rho_box_min_viable_usd=f("RHO_BOX_MIN_VIABLE_USD", 7.0),
+            sleeve_arbiter_enabled=b("SLEEVE_ARBITER", True),
+            arb_side_floor_enabled=b("ARB_SIDE_FLOOR", True),
+            arb_crypto_buy_floor=f("ARB_CRYPTO_BUY_FLOOR", 7.0),
+            arb_crypto_sell_floor=f("ARB_CRYPTO_SELL_FLOOR", 6.5),
+            arb_flip_lock_enabled=b("ARB_FLIP_LOCK", True),
+            arb_flip_window_s=f("ARB_FLIP_WINDOW_S", 14400.0),
+            arb_flip_bank_usd=f("ARB_FLIP_BANK_USD", 50.0),
+            arb_flip_cooloff_s=f("ARB_FLIP_COOLOFF_S", 10800.0),
+            arb_peak_clamp_enabled=b("ARB_PEAK_CLAMP", True),
+            arb_peak_clamp_usd=f("ARB_PEAK_CLAMP_USD", 80.0),
+            arb_peak_risk_mult=f("ARB_PEAK_RISK_MULT", 1.5),
+            arb_headroom_floor_enabled=b("ARB_HEADROOM_FLOOR", True),
+            arb_headroom_floor_usd=f("ARB_HEADROOM_FLOOR_USD", 40.0),
+            arb_headroom_coh_target=f("ARB_HEADROOM_COH_TARGET", 7.5),
+            arb_gambit_enabled=b("ARB_GAMBIT", True),
+            arb_gambit_trigger_usd=f("ARB_GAMBIT_TRIGGER_USD", 100.0),
+            arb_gambit_risk_usd=f("ARB_GAMBIT_RISK_USD", 35.0),
+            arb_gambit_coh_floor=f("ARB_GAMBIT_COH_FLOOR", 7.0),
+            arb_gambit_tradfi_floor=f("ARB_GAMBIT_TRADFI_FLOOR", 4.0),
+            arb_gambit_max_pos=i("ARB_GAMBIT_MAX_POS", 2),
+            arb_gambit_revive_wins=i("ARB_GAMBIT_REVIVE_WINS", 3),
+            arb_gambit_latch_clear_enabled=b(
+                "ARB_GAMBIT_LATCH_CLEAR_ENABLED", True),
+            arb_tail_incremental=b("ARB_TAIL_INCREMENTAL", True),
+            arb_tail_backfill_bytes=i("ARB_TAIL_BACKFILL_BYTES", 33554432),
             reentry_latch_enabled=b("REENTRY_LATCH", True),
             reentry_latch_ttl_s=f("REENTRY_LATCH_TTL_S", 1800.0),
             tap_seen_confirm_enabled=b("TAP_SEEN_CONFIRM", True),

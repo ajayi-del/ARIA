@@ -105,9 +105,12 @@ LEVERAGE_CAPS: Dict[str, int] = {
     "QNT": 10,
     # 2026-11-20 Governor add. Live venue probe: BRENTOIL-USD id 100,
     # maxLeverage 20, tick 0.01, step 0.01 — mirrors CL's 20x energy class.
-    # ANT/KORU deliberately absent: equity/pre-IPO class stays out of the
-    # fast-cycle fleet (stock exclusion policy above).
     "BRENTOIL": 20,
+    # 2026-11-22 Governor add ("ant has still not fired"). Same 11-20 venue
+    # probe: KORU-USD id 101 maxLeverage 10, ANT-USD id 106 maxLeverage 10.
+    # ASSET_CONFIG preferred caps (KORU 7x / ANT 5x) still bind below these.
+    "KORU": 10,
+    "ANT": 10,
 }
 
 POOL_NAME = "fast_cycle"

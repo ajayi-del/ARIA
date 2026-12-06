@@ -48,6 +48,7 @@ from .brains import family_flip_long_harvest as fflh
 from .brains import opposite_reload as opreload
 from .brains import portfolio_rungs as prung
 from .brains import offense_state as ofs
+from .brains import sleeve_arbiter as sar
 from .brains.budget import BudgetBrain
 from .brains.drawdown import DrawdownBrain
 from .config import DEFAULT_API_URL, PropConfig
@@ -167,15 +168,21 @@ def _snapshot_r_moved(side: str, entry: float, stop: float,
     return None
 
 
-def _post_clip_floor_usd(config, asset) -> float:
+def _post_clip_floor_usd(config, asset, gambit_active=False) -> float:
     """Final min-viable floor at the point where size is final.
 
     The risk_for_signal floor runs BEFORE the shrink chain (rung tighten,
     rem clip, company rung, G1 cap) — re-check after all layers. Reuses the
-    existing knobs; tradfi (xyz:) maxes in the eval tradfi floor.
+    existing knobs; tradfi (xyz:) maxes in the eval tradfi floor — EXCEPT
+    under the auto-gambit (Governor 2026-12-05): the gambit size IS the
+    seat's maximum safe risk (0.98×(headroom−hard_zero)), so the $25-class
+    tradfi policy floor would arithmetically ban every stock gambit near
+    the wall (live: 6 gambit_size overrides at $17.83 all denied
+    post_clip). The base $7 not-dust floor still binds under gambit.
     """
     floor = float(getattr(config, "min_viable_risk_usd", 7.0) or 7.0)
-    if (str(asset or "").startswith("xyz:")
+    if (not gambit_active
+            and str(asset or "").startswith("xyz:")
             and bool(getattr(config, "eval_tradfi_min_risk_enabled", False))):
         floor = max(floor, float(getattr(
             config, "eval_tradfi_min_risk_usd", 14.0) or 14.0))
@@ -318,6 +325,14 @@ class Harness:
         )
         self.executor = ProprExecutor(config, self.client, self.budget, self.drawdown)
         self.journal = config.journal_path
+        # Sleeve arbiter register (Governor 2026-12-05): flip lock + gambit
+        # streak survive restarts; journal-tail memo feeds Rules 1/2/4.
+        self.sleeve_arbiter = sar.SleeveArbiter(
+            root / "program" / "sleeve_arbiter.json")
+        self._arb_tail_ts = 0.0
+        self._arb_tail_cache: list[dict] = []
+        self._arb_tail_off: int | None = None
+        self._arb_tail_short_ts = 0.0
         self._resync_committed("boot")
         # H4 day-budget latch (SOL stack) — persists across ticks; clears
         # on UTC budget.roll. Kill OFF → path never arms.
@@ -2406,6 +2421,183 @@ class Harness:
             twin = None
         return twin
 
+    def _arb_journal_tail(self, now: float) -> list[dict]:
+        """Journal scan of the seat's own journal (60s memo) for the sleeve
+        arbiter: close rows carry ts/side/pnl; placement rows carry ts/risk.
+
+        Default path = incremental cursor: boot backfills up to
+        arb_tail_backfill_bytes, later polls read only bytes appended since
+        the last offset, and the row window is pruned to
+        sar.tail_window_need (the 512KB fixed tail covered <1h on a busy
+        seat — the flip-lock 4h bank could never accumulate). Kill switch
+        PROP_ARB_TAIL_INCREMENTAL=0 = legacy fixed 512KB tail bit-for-bit.
+        Fail-open: any fault serves the last good cache (or [])."""
+        if now - self._arb_tail_ts < 60.0:
+            return self._arb_tail_cache
+
+        def _parse(data: str) -> list[dict]:
+            out: list[dict] = []
+            for line in data.splitlines():
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                t = row.get("type")
+                if t == "reconcile_closed_external":
+                    out.append({"ts": row.get("ts"), "side": row.get("side"),
+                                "pnl": row.get("realized_pnl_final")})
+                elif t == "bracket_placed":
+                    out.append({"ts": row.get("ts"), "placed": True,
+                                "risk": row.get("risk_usd")})
+            return out
+
+        if not bool(getattr(self.config, "arb_tail_incremental", True)):
+            rows: list[dict] = []
+            try:
+                size = self.journal.stat().st_size
+                with open(self.journal, "rb") as fh:
+                    fh.seek(max(0, size - 524288))
+                    data = fh.read().decode("utf-8", "replace")
+                rows = _parse(data)
+            except Exception:
+                return self._arb_tail_cache
+            self._arb_tail_ts = now
+            self._arb_tail_cache = rows
+            return rows
+        try:
+            need = sar.tail_window_need(now, getattr(
+                self.config, "arb_flip_window_s", 14400.0))
+            cutoff = now - need
+            size = self.journal.stat().st_size
+            off = self._arb_tail_off
+            backfilled = False
+            backfill = int(getattr(
+                self.config, "arb_tail_backfill_bytes", 33554432) or 0)
+            if off is None or off > size or backfill <= 0:
+                off = max(0, size - backfill)
+                self._arb_tail_cache = []
+                backfilled = True
+            with open(self.journal, "rb") as fh:
+                fh.seek(off)
+                data = fh.read().decode("utf-8", "replace")
+            new_rows = _parse(data)
+            rows = [r for r in (self._arb_tail_cache + new_rows)
+                    if isinstance(r.get("ts"), (int, float))
+                    and r["ts"] >= cutoff]
+            if backfilled and size > backfill:
+                oldest = new_rows[0]["ts"] if new_rows else None
+                if (oldest is None or oldest > cutoff) and now - \
+                        self._arb_tail_short_ts >= 600.0:
+                    self._arb_tail_short_ts = now
+                    append_event(self.journal, {
+                        "type": "sleeve_arbiter_tail_short",
+                        "cutoff": cutoff, "oldest": oldest,
+                        "backfill_bytes": backfill})
+        except Exception:
+            return self._arb_tail_cache
+        self._arb_tail_off = size
+        self._arb_tail_ts = now
+        self._arb_tail_cache = rows
+        return rows
+
+    def _sleeve_arbiter_admission(self, sig: dict, now: float
+                                  ) -> dict | None:
+        """Deny verdict for Rules 0/1/3/4, else None. Tighten-only vs the
+        configured class floors (the executor's uniform floor still binds
+        above these); the arbiter can never admit what config denies."""
+        asset = sig.get("asset")
+        is_crypto = not ep.is_tradfi_asset(asset)
+        side = str(sig.get("side") or "").lower()
+        coh = sig.get("coherence")
+        closes = [r for r in self._arb_journal_tail(now) if "pnl" in r]
+        band = (self.drawdown.state.band if self.drawdown.state else None)
+        headroom = (self.drawdown.headroom if self.drawdown.state else None)
+        state = self.sleeve_arbiter.load()
+        # Rule 4 — auto-gambit register advance (arm/revive events ride
+        # the journal from here; the register must move even when no
+        # deny fires).
+        if bool(getattr(self.config, "arb_gambit_enabled", True)):
+            state, changed, event = sar.gambit_update(
+                state, headroom=headroom, band=band,
+                trigger_usd=float(getattr(
+                    self.config, "arb_gambit_trigger_usd", 100.0) or 0.0),
+                revive_wins=int(getattr(
+                    self.config, "arb_gambit_revive_wins", 3) or 0),
+                closes=closes, now=now,
+                latch_clear=bool(getattr(
+                    self.config, "arb_gambit_latch_clear_enabled", True)))
+            if changed:
+                self.sleeve_arbiter.save(state)
+            if event:
+                append_event(self.journal, {
+                    "type": "sleeve_arbiter_gambit",
+                    "asset": asset, "side": side, **event})
+        gambit = sar.gambit_active(state)
+        if gambit is not None:
+            # Gambit admission: max-N concurrent + crypto at the gambit
+            # floor (tradfi keeps its configured floor — the sleeve's
+            # identity is untouched).
+            max_pos = int(getattr(self.config, "arb_gambit_max_pos", 2) or 0)
+            if max_pos > 0 and len(self.executor.open_brackets()) >= max_pos:
+                return {"rule": "gambit_max_pos", "side": side,
+                        "max_pos": max_pos}
+            g_floor = float(getattr(
+                self.config, "arb_gambit_coh_floor", 7.0) or 0.0)
+            v = sar.side_floor_verdict(side, is_crypto, coh,
+                                       buy_floor=g_floor,
+                                       sell_floor=g_floor)
+            if v is not None:
+                v["rule"] = "gambit_coh_floor"
+                return v
+            # Governor 2026-12-05: stock signals fire gambits too, on the
+            # tradfi coherence scale (4.0, not the crypto 7.0).
+            if not is_crypto:
+                return sar.gambit_tradfi_floor_verdict(
+                    coh, float(getattr(
+                        self.config, "arb_gambit_tradfi_floor", 4.0) or 0.0))
+            return None
+        # Rule 0 — per-side crypto floors (census: buy 7.0 / sell 6.5).
+        if bool(getattr(self.config, "arb_side_floor_enabled", True)):
+            v = sar.side_floor_verdict(
+                side, is_crypto, coh,
+                buy_floor=float(getattr(
+                    self.config, "arb_crypto_buy_floor", 7.0) or 0.0),
+                sell_floor=float(getattr(
+                    self.config, "arb_crypto_sell_floor", 6.5) or 0.0))
+            if v is not None:
+                return v
+        # Rule 3 — headroom-adaptive floor (near the wall, paying cohort
+        # only). Dark equity plane → skip (fail-open).
+        if (bool(getattr(self.config, "arb_headroom_floor_enabled", True))
+                and headroom is not None):
+            v = sar.headroom_floor_verdict(
+                headroom, is_crypto, coh,
+                trigger_usd=float(getattr(
+                    self.config, "arb_headroom_floor_usd", 40.0) or 0.0),
+                target_floor=float(getattr(
+                    self.config, "arb_headroom_coh_target", 7.5) or 0.0))
+            if v is not None:
+                return v
+        # Rule 1 — anti-flip lock (the giveback killer: a +$50 banked
+        # side locks the opposite side for the cooloff).
+        if bool(getattr(self.config, "arb_flip_lock_enabled", True)):
+            deny, event, state, changed = sar.flip_lock_verdict_fn(
+                state, side, closes, now,
+                window_s=float(getattr(
+                    self.config, "arb_flip_window_s", 14400.0) or 0.0),
+                bank_usd=float(getattr(
+                    self.config, "arb_flip_bank_usd", 50.0) or 0.0),
+                cooloff_s=float(getattr(
+                    self.config, "arb_flip_cooloff_s", 10800.0) or 0.0))
+            if changed:
+                self.sleeve_arbiter.save(state)
+            if event:
+                append_event(self.journal, {
+                    "type": "sleeve_arbiter_flip_lock", **event})
+            if deny is not None:
+                return deny
+        return None
+
     def _execute_signal(self, sig: dict) -> str:
         """Returns "resolved" (terminal — id burned) or "unresolved"
         (the attempt never happened — e.g. dark drawdown plane; the id
@@ -2673,6 +2865,27 @@ class Harness:
                 "symbol_floor": _sym_floor,
                 "ok": False, "reason": _sym_reason})
             return "resolved"
+        # Sleeve arbiter (Governor 2026-12-05): tighten-only deny verdicts
+        # AFTER the configured floors, BEFORE budget commit — per-side
+        # crypto floors (census buy 7.0 / sell 6.5), anti-flip lock, the
+        # headroom-adaptive floor, and the auto-gambit admission mode.
+        # Kill PROP_SLEEVE_ARBITER=0 → pre-module bit-for-bit; any fault
+        # journals sleeve_arbiter_error and ADMITS (fail-open).
+        if bool(getattr(self.config, "sleeve_arbiter_enabled", True)):
+            try:
+                _arb = self._sleeve_arbiter_admission(sig, _now)
+            except Exception as _arb_exc:
+                append_event(self.journal, {
+                    "type": "sleeve_arbiter_error", "id": sig["id"],
+                    "error": str(_arb_exc)[:200]})
+                _arb = None
+            if _arb is not None:
+                append_event(self.journal, {
+                    "type": f"sleeve_arbiter_{_arb.get('rule')}_deny",
+                    "id": sig["id"], "asset": sig["asset"],
+                    "side": sig["side"],
+                    "coherence": sig.get("coherence"), **_arb})
+                return "resolved"
         if self.config.overflow_only:
             # Overflow account (Governor 2026-11-08): a fresh signal is
             # ours ONLY when every peer covering its class is at max
@@ -2846,6 +3059,12 @@ class Harness:
                     return "resolved"
         ladder = DEFAULT_LADDER
         risk = self.budget.risk_cap(self.drawdown.mult)
+        # Sleeve-arbiter sizing snapshot (bound HERE at function level so
+        # splice B and the post-clip floor below can read it regardless of
+        # profile — the gambit pre-check inside the evaluation branch fills
+        # it; one disk read per admission).
+        _arb_state = None
+        _gambit_on = None
         if self.config.profile == "evaluation":
             # H4 spent-threshold arm (pre-place): concentration latch when
             # day budget already mostly consumed — probe-only thereafter.
@@ -3086,11 +3305,30 @@ class Harness:
                         **_fm_fields,
                         "risk_pre": _fm_pre, "risk_usd": risk,
                         "unit_mult": _fm_m})
+            # Gambit pre-check (2026-12-05 dead-band fix): while the
+            # auto-gambit is armed it IS the sizing policy (the Governor's
+            # $35 breach-or-revive ruling) — the M8 rho clamp below would
+            # deny/resize the pre-gambit risk before splice B can apply
+            # the override (live: mfp_crypto 50 m8_rho_deny, zero
+            # gambit_size events). Fail-open on any fault. The state load
+            # fills the function-level _arb_state cache so splice B reuses
+            # this snapshot (one disk read per admission; kill-switch off
+            # → no load, rho-box runs bit-for-bit).
+            if bool(getattr(self.config, "sleeve_arbiter_enabled", True)):
+                try:
+                    _arb_state = self.sleeve_arbiter.load()
+                    if bool(getattr(
+                            self.config, "arb_gambit_enabled", True)):
+                        _gambit_on = sar.gambit_active(_arb_state)
+                except Exception:
+                    _arb_state = None
+                    _gambit_on = None
             # M8 rho-box clamp (quant-confirmed turbo2): risk ≤ rho ×
             # remaining headroom above the kill floor; sub-min-viable →
-            # DENY. Kill/rho<=0 → legacy chain bit-for-bit.
+            # DENY. Kill/rho<=0 → legacy chain bit-for-bit. Suppressed
+            # while the gambit is armed (splice B owns risk then).
             if (bool(getattr(self.config, "rho_box_enabled", True))
-                    and risk > 0):
+                    and risk > 0 and _gambit_on is None):
                 _hr = (self.drawdown.headroom
                        if self.drawdown.state is not None else None)
                 _risk_pre = float(risk)
@@ -3354,13 +3592,86 @@ class Harness:
         if sig.get("regime") is not None:
             _sig_meta["regime_at_entry"] = sig.get("regime")
         _sig_meta["trend_phase_at_entry"] = _birth_phase
+        # Sleeve arbiter sizing (Governor 2026-12-05): auto-gambit risk
+        # override at the wall (min(gambit_risk, 0.98×(headroom−hard_zero))
+        # — the Governor's $35 revive-or-breach ruling generalized; this is
+        # an explicit Governor-ordered RAISE over the shrink chain,
+        # journaled loudly). The peak clamp ALWAYS evaluates (day gain ≥
+        # +$80 → risk ≤ 1.5× the day's median committed risk) as a
+        # tighten-only floor-of-floors — the `_new_risk < risk` guard makes
+        # the effective result min(gambit, peak_clamp), never a raise.
+        # Sub-floor results die at the min-viable re-check below
+        # (self-muting).
+        if bool(getattr(self.config, "sleeve_arbiter_enabled", True)):
+            try:
+                if _arb_state is None:
+                    _arb_state = self.sleeve_arbiter.load()
+                _gambit = sar.gambit_active(_arb_state) if bool(getattr(
+                    self.config, "arb_gambit_enabled", True)) else None
+                if _gambit is not None:
+                    _gr = sar.gambit_risk_override(
+                        float(getattr(
+                            self.config, "arb_gambit_risk_usd", 35.0)
+                            or 0.0),
+                        self.drawdown.headroom
+                        if self.drawdown.state else None,
+                        hard_zero=float(getattr(
+                            self.config, "hard_zero_headroom_usd", 30.0)
+                            or 0.0))
+                    if _gr is not None and _gr != float(risk):
+                        append_event(self.journal, {
+                            "type": "sleeve_arbiter_gambit_size",
+                            "id": sig["id"], "asset": sig["asset"],
+                            "side": sig["side"],
+                            "coherence": sig.get("coherence"),
+                            "risk_before": float(risk),
+                            "risk_after": float(_gr),
+                            "headroom": self.drawdown.headroom
+                            if self.drawdown.state else None,
+                            "wins": _gambit.get("wins")})
+                        risk = _gr
+                if bool(getattr(
+                        self.config, "arb_peak_clamp_enabled", True)):
+                    _today = sar.utc_day(_now)
+                    _risks = [r["risk"] for r in
+                              self._arb_journal_tail(_now)
+                              if r.get("placed")
+                              and sar.utc_day(float(r.get("ts") or 0.0))
+                              == _today]
+                    _gain = (self.budget.state.realized
+                             if self.budget.state else None)
+                    _new_risk, _pc = sar.peak_clamp_risk(
+                        risk, _gain, _risks,
+                        clamp_usd=float(getattr(
+                            self.config, "arb_peak_clamp_usd", 80.0)
+                            or 0.0),
+                        mult=float(getattr(
+                            self.config, "arb_peak_risk_mult", 1.5)
+                            or 0.0))
+                    if _pc is not None and _new_risk is not None \
+                            and _new_risk < float(risk):
+                        append_event(self.journal, {
+                            "type": "sleeve_arbiter_peak_clamp",
+                            "id": sig["id"], "asset": sig["asset"],
+                            "side": sig["side"],
+                            "coherence": sig.get("coherence"),
+                            "risk_before": float(risk),
+                            "risk_after": float(_new_risk),
+                            "under_gambit": _gambit is not None, **_pc})
+                        risk = _new_risk
+            except Exception as _arb_exc:
+                append_event(self.journal, {
+                    "type": "sleeve_arbiter_error", "id": sig["id"],
+                    "stage": "sizing", "error": str(_arb_exc)[:200]})
         # Final min-viable floor re-check (2026-12-02): the $7/tradfi floor
         # runs in risk_for_signal BEFORE the shrink chain (rung tighten, rem
         # clip, company rung, G1 cap) — a $16.80 signal can exit the chain at
         # $2.10 and still place. Re-check the floor where size is final.
         # Reuses existing knobs; no new policy.
         if bool(getattr(self.config, "min_viable_deny_enabled", True)):
-            _floor = _post_clip_floor_usd(self.config, sig.get("asset"))
+            _floor = _post_clip_floor_usd(
+                self.config, sig.get("asset"),
+                gambit_active=_gambit_on is not None)
             if 0 < float(risk) < _floor:
                 append_event(self.journal, {
                     "type": "min_viable_deny", "id": sig["id"],
