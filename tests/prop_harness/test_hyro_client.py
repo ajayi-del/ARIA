@@ -719,6 +719,11 @@ class TestPositions:
         closed = c.close_position("BTC")
         assert closed[0]["asset"] == "BTC"
         leg = c.calls[1]["payload"]
+        # orderLinkId is venue-mandatory (10001 without it) — the 2026-12-06
+        # offense_partial_failed ×4 defect class. Assert presence + cap, then
+        # compare the rest of the contract field-by-field.
+        link = leg.pop("orderLinkId")
+        assert link and len(link) <= 36
         assert leg == {"category": "linear", "symbol": "BTCUSDT",
                        "side": "Sell", "orderType": "Market",
                        "qty": "0.5", "reduceOnly": True}
@@ -736,6 +741,22 @@ class TestPositions:
         c._lot = {"BTCUSDT": ("0.001", "0.001")}
         c.reduce_position("BTC", "0.9")  # ask more than held
         assert c.calls[1]["payload"]["qty"] == "0.5"
+        link = c.calls[1]["payload"]["orderLinkId"]
+        assert link and len(link) <= 36
+
+    def test_reduce_links_unique_per_call(self):
+        c = _FakeHyro(responses=[
+            {"list": [{"symbol": "BTCUSDT", "side": "Buy", "size": "0.5"}]},
+            {"orderId": "r1"},
+            {"list": [{"symbol": "BTCUSDT", "side": "Buy", "size": "0.4"}]},
+            {"orderId": "r2"},
+        ])
+        c._lot = {"BTCUSDT": ("0.001", "0.001")}
+        c.reduce_position("BTC", "0.1")
+        c.reduce_position("BTC", "0.1")
+        links = [c.calls[1]["payload"]["orderLinkId"],
+                 c.calls[3]["payload"]["orderLinkId"]]
+        assert links[0] != links[1]  # idempotency handle must not collide
 
     def test_reduce_nonpositive_is_noop(self):
         c = _FakeHyro(responses=[

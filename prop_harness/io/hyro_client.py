@@ -28,6 +28,7 @@ import hashlib
 import hmac
 import json
 import time
+import uuid
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
 
@@ -622,11 +623,14 @@ class HyroClient:
             return []
         pos = positions[0]
         side = "Sell" if pos["positionSide"] == "long" else "Buy"
+        # Venue hard-requires orderLinkId on EVERY create (10001) — ad-hoc
+        # closes carry no upstream intent, so mint a unique synthetic link.
+        link = _link_id(f"close-{asset}-{uuid.uuid4().hex[:16]}")
         self._post("/v5/order/create", {
             "category": "linear", "symbol": market_id_for(asset),
             "side": side, "orderType": "Market",
             "qty": self._round_qty(market_id_for(asset), pos["quantity"]),
-            "reduceOnly": True})
+            "reduceOnly": True, "orderLinkId": link})
         return [pos]
 
     def reduce_position(self, asset: str, quantity) -> list[dict]:
@@ -640,11 +644,12 @@ class HyroClient:
         if qty <= 0:
             return []
         side = "Sell" if pos["positionSide"] == "long" else "Buy"
+        link = _link_id(f"reduce-{asset}-{uuid.uuid4().hex[:16]}")
         self._post("/v5/order/create", {
             "category": "linear", "symbol": sym,
             "side": side, "orderType": "Market",
             "qty": self._round_qty(sym, qty),
-            "reduceOnly": True})
+            "reduceOnly": True, "orderLinkId": link})
         return [pos]
 
     def get_trades(self, base: str | None = None, limit: int = 100) -> list[dict]:
