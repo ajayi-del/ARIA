@@ -113,8 +113,17 @@ class TestSymbolMap:
     def test_crypto_complex_mapped(self):
         for t in ("BTC ETH SOL XRP DOGE LINK UNI AAVE NEAR TAO HYPE FARTCOIN "
                   "PENGU WIF XMR ZEC SUI SEI INJ APT ARB OP LTC BNB "
-                  "QNT VIRTUAL").split():
+                  "QNT VIRTUAL PAXG TIA").split():
             assert t in ASSET_TO_MARKET, t
+
+    def test_crypto_census_complete(self):
+        # Every non-xyz SYMBOL_MAP asset must have a Hyro route — an
+        # unmapped crypto name silently dies at the tap (QNT was
+        # venue_unlisted while Hyro listed QNTUSDT). A failure here means
+        # decide: roster it or consciously refuse it.
+        from prop_harness.io.signal_tap import SYMBOL_MAP
+        crypto = {a for a in SYMBOL_MAP.values() if not a.startswith("xyz:")}
+        assert sorted(crypto - set(ASSET_TO_MARKET)) == []
 
     def test_equity_perp_carveout_20261206(self):
         # Governor order 2026-12-06: Hyro lists the Anthropic pre-IPO perp
