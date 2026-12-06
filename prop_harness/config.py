@@ -440,9 +440,32 @@ class PropConfig:
     arb_gambit_tradfi_floor: float = 4.0
     arb_gambit_max_pos: int = 2
     arb_gambit_revive_wins: int = 3
+    # Scratch band: |pnl| <= this on a gambit close = neutral (streak
+    # holds; a fee-negative BE scratch is not a loss, a fee-positive one
+    # is not a win). 0 = legacy bit-for-bit (pnl > 0 wins, else resets).
+    arb_gambit_scratch_usd: float = 1.0
     # Clear an armed gambit when the band latches LOCKED/BREACHED (the
     # Governor's floor outranks the gambit at hold time, not just arm time).
     arb_gambit_latch_clear_enabled: bool = True
+    # ── GIDEON cross-sleeve firm policies (CEO-3 P3/P5/P6, 2026-12-06) ──
+    # Deny-only, ride the shared book_view plane, fail-open on dark peers.
+    # Each kill switch OFF = that policy simply never binds (other rules
+    # unaffected); penalties stack additively, capped at firm_penalty_cap.
+    firm_flip_broadcast_enabled: bool = True
+    firm_concentration_guard_enabled: bool = True
+    firm_sibling_loss_quar_enabled: bool = True
+    firm_penalty_cap: float = 1.0
+    firm_flip_penalty: float = 0.5
+    firm_loss_penalty: float = 0.5
+    # P5: a wounded seat = gambit-armed OR headroom <= this; deny fires when
+    # firm live same-(asset, side) count >= firm_conc_min_count.
+    firm_wounded_headroom_usd: float = 40.0
+    firm_conc_min_count: int = 3
+    # P6: a healthy-seat close qualifies when pnl <= -min_r x risk AND
+    # hold >= min_hold_s; quarantine lasts quar_s from the close.
+    firm_loss_min_r: float = 0.75
+    firm_loss_min_hold_s: float = 900.0
+    firm_loss_quar_s: float = 3600.0
     # Journal-tail reader: incremental cursor (default) covers the full rule
     # window (max flip window / since-midnight); 0 = legacy fixed 512KB tail.
     arb_tail_incremental: bool = True
@@ -1290,8 +1313,22 @@ class PropConfig:
             arb_gambit_tradfi_floor=f("ARB_GAMBIT_TRADFI_FLOOR", 4.0),
             arb_gambit_max_pos=i("ARB_GAMBIT_MAX_POS", 2),
             arb_gambit_revive_wins=i("ARB_GAMBIT_REVIVE_WINS", 3),
+            arb_gambit_scratch_usd=f("ARB_GAMBIT_SCRATCH_USD", 1.0),
             arb_gambit_latch_clear_enabled=b(
                 "ARB_GAMBIT_LATCH_CLEAR_ENABLED", True),
+            firm_flip_broadcast_enabled=b("PROP_FLIP_BROADCAST", True),
+            firm_concentration_guard_enabled=b(
+                "PROP_CONCENTRATION_GUARD", True),
+            firm_sibling_loss_quar_enabled=b(
+                "PROP_SIBLING_LOSS_QUAR", True),
+            firm_penalty_cap=f("PROP_FIRM_PENALTY_CAP", 1.0),
+            firm_flip_penalty=f("PROP_FIRM_FLIP_PENALTY", 0.5),
+            firm_loss_penalty=f("PROP_FIRM_LOSS_PENALTY", 0.5),
+            firm_wounded_headroom_usd=f("PROP_FIRM_WOUNDED_HEADROOM", 40.0),
+            firm_conc_min_count=i("PROP_FIRM_CONC_MIN_COUNT", 3),
+            firm_loss_min_r=f("PROP_FIRM_LOSS_MIN_R", 0.75),
+            firm_loss_min_hold_s=f("PROP_FIRM_LOSS_MIN_HOLD_S", 900.0),
+            firm_loss_quar_s=f("PROP_FIRM_LOSS_QUAR_S", 3600.0),
             arb_tail_incremental=b("ARB_TAIL_INCREMENTAL", True),
             arb_tail_backfill_bytes=i("ARB_TAIL_BACKFILL_BYTES", 33554432),
             reentry_latch_enabled=b("REENTRY_LATCH", True),

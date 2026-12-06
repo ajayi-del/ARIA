@@ -217,6 +217,93 @@ def test_gambit_does_not_rearm_while_headroom_recovered():
     assert sar.gambit_active(state) is None
 
 
+def test_gambit_scratch_band_holds_streak_both_signs():
+    # Armed with 1 win; a fee-negative BE scratch (−$0.02) HOLDS the
+    # streak (the G1 deadzone BE lock's whole job is producing these) and
+    # a fee-positive scratch (+$0.02) does NOT count as a win.
+    state, _, _ = sar.gambit_update(
+        {}, headroom=80.0, band="CAUTIOUS", trigger_usd=100.0,
+        revive_wins=3, closes=[], now=NOW)
+    state, _, _ = sar.gambit_update(
+        state, headroom=80.0, band="CAUTIOUS", trigger_usd=100.0,
+        revive_wins=3, closes=[_close("buy", 25.0, NOW + 10)], now=NOW + 20)
+    assert sar.gambit_active(state)["wins"] == 1
+    state, _, _ = sar.gambit_update(
+        state, headroom=80.0, band="CAUTIOUS", trigger_usd=100.0,
+        revive_wins=3, closes=[_close("buy", -0.02, NOW + 30)],
+        now=NOW + 40)
+    assert sar.gambit_active(state)["wins"] == 1  # scratch holds, not reset
+    state, _, event = sar.gambit_update(
+        state, headroom=80.0, band="CAUTIOUS", trigger_usd=100.0,
+        revive_wins=3,
+        closes=[_close("buy", 0.02, NOW + 50), _close("buy", 0.50, NOW + 60)],
+        now=NOW + 70)
+    assert event is None
+    assert sar.gambit_active(state)["wins"] == 1  # scratches never inflate
+    # Scratches still advance the cursor — re-feeding the same closes on
+    # the next pass must not re-count them.
+    state, _, _ = sar.gambit_update(
+        state, headroom=80.0, band="CAUTIOUS", trigger_usd=100.0,
+        revive_wins=3,
+        closes=[_close("buy", 0.02, NOW + 50), _close("buy", 0.50, NOW + 60)],
+        now=NOW + 80)
+    assert sar.gambit_active(state)["wins"] == 1
+
+
+def test_gambit_scratch_band_real_win_and_loss_still_move_streak():
+    state, _, _ = sar.gambit_update(
+        {}, headroom=80.0, band="CAUTIOUS", trigger_usd=100.0,
+        revive_wins=3, closes=[], now=NOW)
+    # A real win beyond the band increments...
+    state, _, _ = sar.gambit_update(
+        state, headroom=80.0, band="CAUTIOUS", trigger_usd=100.0,
+        revive_wins=3, closes=[_close("buy", 1.01, NOW + 10)], now=NOW + 20)
+    assert sar.gambit_active(state)["wins"] == 1
+    # ...a real loss beyond the band resets.
+    state, _, _ = sar.gambit_update(
+        state, headroom=80.0, band="CAUTIOUS", trigger_usd=100.0,
+        revive_wins=3, closes=[_close("buy", -1.01, NOW + 30)], now=NOW + 40)
+    assert sar.gambit_active(state)["wins"] == 0
+
+
+def test_gambit_scratch_zero_is_legacy_bit_for_bit():
+    state, _, _ = sar.gambit_update(
+        {}, headroom=80.0, band="CAUTIOUS", trigger_usd=100.0,
+        revive_wins=3, closes=[], now=NOW)
+    state, _, _ = sar.gambit_update(
+        state, headroom=80.0, band="CAUTIOUS", trigger_usd=100.0,
+        revive_wins=3, closes=[_close("buy", 25.0, NOW + 10)], now=NOW + 20,
+        scratch_usd=0.0)
+    assert sar.gambit_active(state)["wins"] == 1
+    # Legacy: pnl <= 0 resets — even a −$0.02 scratch.
+    state, _, _ = sar.gambit_update(
+        state, headroom=80.0, band="CAUTIOUS", trigger_usd=100.0,
+        revive_wins=3, closes=[_close("buy", -0.02, NOW + 30)], now=NOW + 40,
+        scratch_usd=0.0)
+    assert sar.gambit_active(state)["wins"] == 0
+    # Legacy: any pnl > 0 wins — even a +$0.02 scratch.
+    state, _, _ = sar.gambit_update(
+        state, headroom=80.0, band="CAUTIOUS", trigger_usd=100.0,
+        revive_wins=3, closes=[_close("buy", 0.02, NOW + 50)], now=NOW + 60,
+        scratch_usd=0.0)
+    assert sar.gambit_active(state)["wins"] == 1
+
+
+def test_gambit_revive_still_fires_through_scratches():
+    # 3 real wins interleaved with scratches revive the seat.
+    state, _, _ = sar.gambit_update(
+        {}, headroom=80.0, band="CAUTIOUS", trigger_usd=100.0,
+        revive_wins=3, closes=[], now=NOW)
+    closes = [_close("buy", 30.0, NOW + 10), _close("buy", -0.50, NOW + 20),
+              _close("buy", 30.0, NOW + 30), _close("buy", 0.20, NOW + 40),
+              _close("buy", 30.0, NOW + 50)]
+    state, _, event = sar.gambit_update(
+        state, headroom=110.0, band="CAUTIOUS", trigger_usd=100.0,
+        revive_wins=3, closes=closes, now=NOW + 60)
+    assert event is not None and event["kind"] == "gambit_revived"
+    assert sar.gambit_active(state) is None
+
+
 def test_gambit_risk_override_caps_by_executor_ceiling():
     # Cap = 0.98 × (headroom − hard_zero) — the executor's own ceiling.
     assert sar.gambit_risk_override(35.0, 100.0, 10.0) == 35.0

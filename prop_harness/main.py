@@ -25,6 +25,7 @@ import requests
 from .bracket import DEFAULT_LADDER
 from . import bracket as bk
 from .brains import book_view as bv
+from .brains import cross_sleeve_firm as csf
 from .brains import cross_sleeve_harvest as csh
 from .brains import edge_boost as eb
 from .brains import eval_profile as ep
@@ -329,6 +330,15 @@ class Harness:
         # streak survive restarts; journal-tail memo feeds Rules 1/2/4.
         self.sleeve_arbiter = sar.SleeveArbiter(
             root / "program" / "sleeve_arbiter.json")
+        # GIDEON P6 register (CEO-3 2026-12-06): own qualifying-loss
+        # broadcasts, persisted so a 60-min quarantine survives restarts.
+        # Peers read them off the shared book_view row at publish time.
+        self._firm_loss_path = root / "program" / "firm_losses.json"
+        _fl_raw = read_json(self._firm_loss_path, {})
+        self._firm_loss_events: list[dict] = (
+            [e for e in _fl_raw.get("events") if isinstance(e, dict)]
+            if isinstance(_fl_raw, dict)
+            and isinstance(_fl_raw.get("events"), list) else [])
         self._arb_tail_ts = 0.0
         self._arb_tail_cache: list[dict] = []
         self._arb_tail_off: int | None = None
@@ -1967,6 +1977,52 @@ class Harness:
                         "edge_point": bracket.get("edge_point"),
                     } if bracket.get("formation_unit") else {}),
                 })
+                # GIDEON CEO-P6 sibling loss quarantine: a HEALTHY seat's
+                # qualifying loss (R <= -min_r, hold >= min_hold_s) taxes
+                # every OTHER seat's floor on the exact (asset, side) for
+                # quar_s. A gambit-armed seat never broadcasts — a wounded
+                # seat's loss is its own data, not the firm's signal.
+                try:
+                    if bool(getattr(self.config,
+                                    "firm_sibling_loss_quar_enabled", True)):
+                        _g_on = sar.gambit_active(
+                            self.sleeve_arbiter.load()) is not None
+                        if (not _g_on) and csf.qualifies_loss_broadcast(
+                                pnl=bracket.get("realized_pnl_final"),
+                                risk_usd=bracket.get("risk_usd"),
+                                hold_s=hold_s,
+                                min_r=float(getattr(
+                                    self.config, "firm_loss_min_r", 0.75)
+                                    or 0.0),
+                                min_hold_s=float(getattr(
+                                    self.config, "firm_loss_min_hold_s",
+                                    900.0) or 0.0)):
+                            _quar_s = float(getattr(
+                                self.config, "firm_loss_quar_s", 3600.0)
+                                or 0.0)
+                            _until = time.time() + _quar_s
+                            _pnl_q = float(bracket["realized_pnl_final"])
+                            _risk_q = float(bracket["risk_usd"])
+                            self._firm_loss_events.append({
+                                "asset": bracket.get("asset"),
+                                "side": bracket.get("side"),
+                                "until": _until,
+                                "r": _pnl_q / _risk_q if _risk_q else None})
+                            atomic_write_json(self._firm_loss_path,
+                                              {"events":
+                                               self._firm_loss_events})
+                            append_event(self.journal, {
+                                "type": "sibling_loss_quarantine_armed",
+                                "semantic_id": bracket.get("semantic_id"),
+                                "asset": bracket.get("asset"),
+                                "side": bracket.get("side"),
+                                "pnl": _pnl_q, "risk_usd": _risk_q,
+                                "hold_s": hold_s, "until": _until})
+                except Exception as _fl_exc:
+                    append_event(self.journal, {
+                        "type": "sleeve_arbiter_error",
+                        "stage": "firm_loss_broadcast",
+                        "error": str(_fl_exc)[:200]})
                 # Learn loop grade (fail-OPEN) — never blocks reconcile.
                 self._mba_learn_on_close(bracket)
         if changed:
@@ -2324,6 +2380,19 @@ class Harness:
                 _dd_snap, dict) else None,
             day_realized=getattr(_bs, "realized", None) if _bs else None,
             firm=self._book_view_tag())
+        # GIDEON firm policies (CEO-3 P3/P5/P6, 2026-12-06): additive row
+        # fields — peers on old code lack the keys and read as
+        # not-reporting (fail-open), never as zero.
+        try:
+            _arb_state = self.sleeve_arbiter.load()
+            entry.update(csf.publish_fields(
+                headroom=(self.drawdown.headroom
+                          if self.drawdown.state else None),
+                gambit_active=sar.gambit_active(_arb_state) is not None,
+                flip_lock=_arb_state.get("flip_lock"),
+                loss_events=self._firm_loss_events, now=now))
+        except Exception:
+            pass  # the firm plane never blocks a publish
         lock_path = path.with_name(path.name + ".lock")
         with open(lock_path, "a") as lock_fh:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
@@ -2513,6 +2582,26 @@ class Harness:
         band = (self.drawdown.state.band if self.drawdown.state else None)
         headroom = (self.drawdown.headroom if self.drawdown.state else None)
         state = self.sleeve_arbiter.load()
+        # floor_seen tracks the TRUE admission floor (symbol floor + class
+        # floor bind downstream; each arbiter rule raises it below) so the
+        # GIDEON firm penalty (P3/P6) stacks on top of the real bar.
+        floor_seen = 0.0
+        _sym_map = ep.parse_symbol_min_coh_map(
+            getattr(self.config, "symbol_min_coh_fire", ""))
+        if _sym_map:
+            _, _sf = ep.symbol_min_coh_fire_verdict(
+                coh, asset, sig.get("symbol"), floor_map=_sym_map)
+            if _sf is not None and _sf > 0:
+                floor_seen = max(floor_seen, float(_sf))
+        if is_crypto:
+            if bool(getattr(
+                    self.config, "crypto_min_coh_fire_enabled", True)):
+                floor_seen = max(floor_seen, float(getattr(
+                    self.config, "crypto_min_coh_fire", 7.5) or 0.0))
+        elif bool(getattr(
+                self.config, "tradfi_min_coh_fire_enabled", True)):
+            floor_seen = max(floor_seen, float(getattr(
+                self.config, "tradfi_min_coh_fire", 0.0) or 0.0))
         # Rule 4 — auto-gambit register advance (arm/revive events ride
         # the journal from here; the register must move even when no
         # deny fires).
@@ -2525,7 +2614,9 @@ class Harness:
                     self.config, "arb_gambit_revive_wins", 3) or 0),
                 closes=closes, now=now,
                 latch_clear=bool(getattr(
-                    self.config, "arb_gambit_latch_clear_enabled", True)))
+                    self.config, "arb_gambit_latch_clear_enabled", True)),
+                scratch_usd=float(getattr(
+                    self.config, "arb_gambit_scratch_usd", 1.0) or 0.0))
             if changed:
                 self.sleeve_arbiter.save(state)
             if event:
@@ -2552,32 +2643,47 @@ class Harness:
             # Governor 2026-12-05: stock signals fire gambits too, on the
             # tradfi coherence scale (4.0, not the crypto 7.0).
             if not is_crypto:
-                return sar.gambit_tradfi_floor_verdict(
-                    coh, float(getattr(
-                        self.config, "arb_gambit_tradfi_floor", 4.0) or 0.0))
-            return None
+                _gtf = float(getattr(
+                    self.config, "arb_gambit_tradfi_floor", 4.0) or 0.0)
+                v = sar.gambit_tradfi_floor_verdict(coh, _gtf)
+                if v is not None:
+                    return v
+                # Firm policies bind wounded seats too (P3/P6 tax them).
+                return self._firm_policies_verdict(
+                    sig, now, max(floor_seen, _gtf))
+            # Firm policies bind wounded seats too (P3/P6 tax them).
+            return self._firm_policies_verdict(
+                sig, now, max(floor_seen, g_floor))
         # Rule 0 — per-side crypto floors (census: buy 7.0 / sell 6.5).
         if bool(getattr(self.config, "arb_side_floor_enabled", True)):
+            _bf = float(getattr(
+                self.config, "arb_crypto_buy_floor", 7.0) or 0.0)
+            _sf0 = float(getattr(
+                self.config, "arb_crypto_sell_floor", 6.5) or 0.0)
             v = sar.side_floor_verdict(
-                side, is_crypto, coh,
-                buy_floor=float(getattr(
-                    self.config, "arb_crypto_buy_floor", 7.0) or 0.0),
-                sell_floor=float(getattr(
-                    self.config, "arb_crypto_sell_floor", 6.5) or 0.0))
+                side, is_crypto, coh, buy_floor=_bf, sell_floor=_sf0)
             if v is not None:
                 return v
+            if is_crypto:
+                floor_seen = max(floor_seen, _bf if side == "buy" else _sf0)
         # Rule 3 — headroom-adaptive floor (near the wall, paying cohort
         # only). Dark equity plane → skip (fail-open).
         if (bool(getattr(self.config, "arb_headroom_floor_enabled", True))
                 and headroom is not None):
+            _trig3 = float(getattr(
+                self.config, "arb_headroom_floor_usd", 40.0) or 0.0)
+            _tgt3 = float(getattr(
+                self.config, "arb_headroom_coh_target", 7.5) or 0.0)
             v = sar.headroom_floor_verdict(
                 headroom, is_crypto, coh,
-                trigger_usd=float(getattr(
-                    self.config, "arb_headroom_floor_usd", 40.0) or 0.0),
-                target_floor=float(getattr(
-                    self.config, "arb_headroom_coh_target", 7.5) or 0.0))
+                trigger_usd=_trig3, target_floor=_tgt3)
             if v is not None:
                 return v
+            try:
+                if _trig3 > 0 and float(headroom) < _trig3:
+                    floor_seen = max(floor_seen, _tgt3)
+            except (TypeError, ValueError):
+                pass
         # Rule 1 — anti-flip lock (the giveback killer: a +$50 banked
         # side locks the opposite side for the cooloff).
         if bool(getattr(self.config, "arb_flip_lock_enabled", True)):
@@ -2596,6 +2702,64 @@ class Harness:
                     "type": "sleeve_arbiter_flip_lock", **event})
             if deny is not None:
                 return deny
+        return self._firm_policies_verdict(sig, now, floor_seen)
+
+    def _firm_policies_verdict(self, sig: dict, now: float,
+                               floor_seen: float) -> dict | None:
+        """GIDEON deny-only firm floor (CEO-3 P3/P5/P6, 2026-12-06) over the
+        firm-filtered book_view plane. Peers only — the own flip lock
+        denies absolutely via R1 and own losses cool off via M4'. P5
+        concentration guard denies outright; P3/P6 penalties deny only
+        when decisive (floor_seen <= coh < floor_seen + penalty) so a
+        sub-floor signal keeps its own deny attribution. Fail-open: dark
+        coh / dark plane / no fresh peers → admit."""
+        cfg = self.config
+        if not (bool(getattr(cfg, "firm_flip_broadcast_enabled", True))
+                or bool(getattr(
+                    cfg, "firm_concentration_guard_enabled", True))
+                or bool(getattr(
+                    cfg, "firm_sibling_loss_quar_enabled", True))):
+            return None
+        if not bool(getattr(cfg, "book_view_enabled", True)):
+            return None
+        asset = sig.get("asset")
+        side = str(sig.get("side") or "").lower()
+        view = self._filter_book_view(
+            read_json(cfg.book_view_artifact, {}) or {})
+        own = str(self.client.account_id or "acct1")
+        if bool(getattr(cfg, "firm_concentration_guard_enabled", True)):
+            deny = csf.concentration_deny(
+                view, own, asset, side, now,
+                wounded_headroom_usd=float(getattr(
+                    cfg, "firm_wounded_headroom_usd", 40.0) or 0.0),
+                min_firm_count=int(getattr(
+                    cfg, "firm_conc_min_count", 3) or 0))
+            if deny is not None:
+                return deny
+        pen, detail = csf.firm_floor_penalty(
+            view, own, asset, side, now,
+            flip_penalty=float(getattr(cfg, "firm_flip_penalty", 0.5) or 0.0),
+            loss_penalty=float(getattr(cfg, "firm_loss_penalty", 0.5) or 0.0),
+            penalty_cap=float(getattr(cfg, "firm_penalty_cap", 1.0) or 0.0),
+            flip_enabled=bool(getattr(
+                cfg, "firm_flip_broadcast_enabled", True)),
+            loss_enabled=bool(getattr(
+                cfg, "firm_sibling_loss_quar_enabled", True)))
+        if pen <= 0:
+            return None
+        coh = None
+        try:
+            coh = float(sig.get("coherence"))
+            if coh != coh:
+                coh = None
+        except (TypeError, ValueError):
+            coh = None
+        if coh is None:
+            return None
+        floor = max(0.0, float(floor_seen or 0.0))
+        if floor <= coh < floor + pen:
+            return {"rule": "firm_floor_penalty", "penalty": pen,
+                    "floor": floor, "coh": coh, **detail}
         return None
 
     def _execute_signal(self, sig: dict) -> str:

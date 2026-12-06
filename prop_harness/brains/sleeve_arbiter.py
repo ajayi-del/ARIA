@@ -237,7 +237,8 @@ def gambit_should_arm(headroom: Any, band: Any, *, trigger_usd: Any
 def gambit_update(state: dict, *, headroom: Any, band: Any,
                   trigger_usd: Any, revive_wins: Any,
                   closes: list[dict], now: float,
-                  latch_clear: bool = True
+                  latch_clear: bool = True,
+                  scratch_usd: Any = 1.0
                   ) -> tuple[dict, bool, dict | None]:
     """Advance the gambit register from fresh closes. Returns
     (new_state, changed, event|None) — event is gambit_armed /
@@ -245,7 +246,14 @@ def gambit_update(state: dict, *, headroom: Any, band: Any,
     with ts > last_close_ts since arming); consecutive wins reach
     revive_wins → mode exits. latch_clear: an armed gambit must not
     survive a LOCKED/BREACHED transition — the Governor's floor outranks
-    the gambit at ARM time (gambit_should_arm) and at HOLD time alike."""
+    the gambit at ARM time (gambit_should_arm) and at HOLD time alike.
+    scratch_usd: a close with |pnl| <= scratch is a SCRATCH — neutral,
+    the streak holds (the G1 deadzone BE lock's entire job is producing
+    ≈−fees scratches; treating −$0.02 as a loss erased revive progress
+    and treating +$0.02 as a win inflated it — both misread a breakeven
+    defense as an outcome). pnl > scratch = win; pnl < −scratch =
+    streak reset. scratch_usd <= 0 = legacy bit-for-bit (pnl > 0 wins,
+    else resets)."""
     state = dict(state) if isinstance(state, dict) else {}
     g = state.get("gambit")
     g = dict(g) if isinstance(g, dict) else None
@@ -266,7 +274,10 @@ def gambit_update(state: dict, *, headroom: Any, band: Any,
                              "band": band,
                              "wins": int(g.get("wins") or 0),
                              "armed_at": g.get("armed_at")}
-    # Active: consume fresh closes (consecutive wins; any loss resets).
+    # Active: consume fresh closes (consecutive wins; a real loss resets;
+    # a scratch inside the band holds the streak).
+    eps = _f(scratch_usd)
+    eps = eps if eps is not None and eps > 0 else 0.0
     last = _f(g.get("last_close_ts")) or _f(g.get("armed_at")) or now
     newest = last
     for c in closes or []:
@@ -274,7 +285,13 @@ def gambit_update(state: dict, *, headroom: Any, band: Any,
         if ts is None or pnl is None or ts <= last:
             continue
         newest = max(newest, ts)
-        g["wins"] = int(g.get("wins") or 0) + 1 if pnl > 0 else 0
+        if eps <= 0:
+            g["wins"] = int(g.get("wins") or 0) + 1 if pnl > 0 else 0
+        elif pnl > eps:
+            g["wins"] = int(g.get("wins") or 0) + 1
+        elif pnl < -eps:
+            g["wins"] = 0
+        # else: scratch — streak holds unchanged
     if newest != last:
         g["last_close_ts"] = newest
         changed = True
