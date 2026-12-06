@@ -304,9 +304,11 @@ class Harness:
             from .io.hyro_client import BASE_URL as _HYRO_URL, HyroClient
             _hyro_url = (config.api_url if config.api_url != DEFAULT_API_URL
                          else _HYRO_URL)
+            _lev_cap = float(getattr(config, "max_leverage_cap", 10.0))
             self.client = HyroClient(
                 api_key=config.api_key, api_secret=config.api_secret,
-                base_url=_hyro_url)
+                base_url=_hyro_url,
+                leverage_cap=_lev_cap if _lev_cap > 0 else 10_000.0)
         else:
             self.client = ProprClient(api_key=config.api_key,
                                      base_url=config.api_url)
@@ -1131,6 +1133,13 @@ class Harness:
                         # Rebound cycles accrue beside the excursions so
                         # the close journal sees defended-level evidence.
                         if self.executor.track_rebound(bracket, mark):
+                            changed = True
+                        # W3 MAE de-risk: deep-underwater then recovered to
+                        # halfway-to-TP1 → bank half, stop to fee+BE. One
+                        # shot; before the BE/trail writers so the resized
+                        # residual is what they guard this tick.
+                        if self.executor.mae_derisk_bracket(
+                                bracket, pos, mark):
                             changed = True
                         # H1: mark-plane BE before trail (GOLD/uPnL-dark).
                         # Shared mfe_peak_r ≥ eval_be_arm_r (~0.5) floor.
@@ -2040,6 +2049,14 @@ class Harness:
         if changed:
             atomic_write_json(reg_path, reg)
         self._cannae_sweep(reg)
+        # W2 sweep re-entry: watch for quick-invalidation loss closes, seed
+        # a conveyor row on the reclaim. Runs BEFORE the conveyor tick so a
+        # fresh seed (cooloff_until=now) arms this same reconcile.
+        try:
+            self.executor.sweep_reentry_tick(reg.get("brackets") or [])
+        except Exception as _sweep_exc:
+            append_event(self.journal, {"type": "sweep_reentry_tick_error",
+                                        "error": str(_sweep_exc)[:160]})
         # B4 adoption + conveyor tick AFTER the registry write — adopt does
         # its own read-modify-write and must not be stomped by the loop's
         # stale `reg`. tick runs even with the kill switch OFF (armed venue
@@ -4416,6 +4433,12 @@ class Harness:
                 continue
             static = ep.leverage_for(asset)
             target = ep.target_leverage(asset, limits)
+            # Per-seat policy ceiling (Hyro 10x doctrine): caps the venue
+            # max the provisioner would otherwise pin verbatim. 0 = no cap.
+            # Hyro-only — MFP/Propr provision their venue truth unchanged.
+            _cap = float(getattr(config, "max_leverage_cap", 0.0) or 0.0)
+            if _cap > 0 and getattr(config, "venue", "propr") == "hyro":
+                target = min(target, int(_cap))
             try:
                 self.client.set_leverage(asset, target)
                 row = {"type": "leverage_provisioned", "asset": asset,

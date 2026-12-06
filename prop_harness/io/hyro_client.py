@@ -28,7 +28,7 @@ import hashlib
 import hmac
 import json
 import time
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
 
 import requests
@@ -126,12 +126,18 @@ def _step_decimals(step: str) -> int:
 class HyroClient:
     def __init__(self, api_key: str, api_secret: str,
                  base_url: str = BASE_URL, timeout: int = 30,
-                 flatten_at_birth: bool = True):
+                 flatten_at_birth: bool = True,
+                 leverage_cap: float = _LEVERAGE_CAP):
         if not api_key or not api_secret:
             raise ValueError("PROP_API_KEY + PROP_API_SECRET required (Hyro)")
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.account_id: str = ""
+        # Per-seat leverage policy ceiling (Hyro 10x doctrine): order-time
+        # _ensure_leverage and the set_leverage fallback both clamp here so
+        # boot pins and first-order pins can never disagree (2026-12-06 —
+        # the hardcoded 5.0 silently dragged 10x boot pins to 5x).
+        self._lev_cap = float(leverage_cap)
         # Gate-0 bare-leg law (same as MFP): a leg rejection after the entry
         # filled flattens the entry rather than leave a naked position.
         self.flatten_at_birth = flatten_at_birth
@@ -144,6 +150,7 @@ class HyroClient:
         # symbol -> venue max leverage. Dark catalog -> empty dicts and the
         # harness's static specs rule (same doctrine as MFP F4).
         self._lot: dict[str, tuple[str, str]] = {}
+        self._tick: dict[str, str] = {}  # symbol -> priceFilter.tickSize
         self._max_leverage: dict[str, float] = {}
         self._link_to_intent: dict[str, str] = {}
         self._order_symbol: dict[str, str] = {}
@@ -176,10 +183,12 @@ class HyroClient:
                  payload: dict | None = None) -> Any:
         url = f"{self.base_url}{path}"
         if method == "GET":
-            qs = "&".join(f"{k}={v}" for k, v in
-                          sorted((params or {}).items()))
+            # WHY sorted-and-sent: the signed qs must byte-match what
+            # requests serializes, so the SAME sorted dict is sent.
+            sparams = dict(sorted((params or {}).items()))
+            qs = "&".join(f"{k}={v}" for k, v in sparams.items())
             headers = self._sign(qs)
-            req_args: dict[str, Any] = {"params": params}
+            req_args: dict[str, Any] = {"params": sparams}
         else:
             self._pace_write()
             body = json.dumps(payload or {}, separators=(",", ":"))
@@ -237,6 +246,7 @@ class HyroClient:
         self.account_id = account_id or "hyro"
         try:
             lot: dict[str, tuple[str, str]] = {}
+            tick_m: dict[str, str] = {}
             lev: dict[str, float] = {}
             cursor = ""
             while True:
@@ -253,6 +263,9 @@ class HyroClient:
                     if lot_f.get("minOrderQty") and lot_f.get("qtyStep"):
                         lot[sym] = (str(lot_f["minOrderQty"]),
                                     str(lot_f["qtyStep"]))
+                    tick = (r.get("priceFilter") or {}).get("tickSize")
+                    if tick:
+                        tick_m[sym] = str(tick)
                     lev_f = r.get("leverageFilter") or {}
                     if lev_f.get("maxLeverage"):
                         try:
@@ -263,9 +276,11 @@ class HyroClient:
                 if not cursor:
                     break
             self._lot = lot
+            self._tick = tick_m
             self._max_leverage = lev
         except Exception:
             self._lot = {}
+            self._tick = {}
             self._max_leverage = {}
         return self.account_id
 
@@ -405,11 +420,12 @@ class HyroClient:
             body["orderLinkId"] = link
             self._link_to_intent[link] = str(intent)
         if ptype in ("limit", "take_profit_limit", "take_profit"):
-            body["price"] = _fmt_num(o.get("price") or o.get("triggerPrice"))
+            body["price"] = self._round_price(
+                sym, o.get("price") or o.get("triggerPrice"))
             body["timeInForce"] = "GTC"
         if ptype in ("stop_market", "take_profit_limit", "take_profit"):
-            body["triggerPrice"] = _fmt_num(o.get("triggerPrice") or
-                                            o.get("price"))
+            body["triggerPrice"] = self._round_price(
+                sym, o.get("triggerPrice") or o.get("price"))
             body["triggerBy"] = "MarkPrice"
             # Rise-trigger iff (stop on a Buy) or (TP on a Sell).
             is_stop = ptype == "stop_market"
@@ -424,6 +440,17 @@ class HyroClient:
             if step > 0:
                 qty = (qty // step) * step  # round DOWN: never over-position
         return _fmt_num(qty)
+
+    def _round_price(self, symbol: str, price: Any) -> str:
+        """Snap to the venue tick — an off-tick price is a venue reject
+        (10001), not a rounding preference."""
+        p = Decimal(str(price))
+        tick = self._tick.get(symbol)
+        if tick:
+            t = Decimal(tick)
+            if t > 0:
+                p = (p / t).to_integral_value(rounding=ROUND_HALF_UP) * t
+        return _fmt_num(p)
 
     def place_orders(self, body: dict) -> list[dict]:
         """Translate a propr-shaped batch. Entry legs (reduceOnly False) go
@@ -473,8 +500,8 @@ class HyroClient:
         return placed
 
     def _ensure_leverage(self, symbol: str) -> None:
-        target = min(_LEVERAGE_CAP,
-                     self._max_leverage.get(symbol, _LEVERAGE_CAP))
+        target = min(self._lev_cap,
+                     self._max_leverage.get(symbol, self._lev_cap))
         try:
             self._post("/v5/position/set-leverage", {
                 "category": "linear", "symbol": symbol,
@@ -671,13 +698,29 @@ class HyroClient:
     # ── leverage ──
 
     def leverage_limits(self) -> dict:
-        return {}
+        # Venue truth from the setup() catalog, in the eval_profile
+        # /leverage-limits/effective shape so target_leverage() can read it.
+        # Dark catalog -> {} (static ladder fallback, same as before).
+        if not self._max_leverage:
+            return {}
+        out = {}
+        for sym, vmax in self._max_leverage.items():
+            asset = MARKET_TO_ASSET.get(sym)
+            if asset is None:
+                continue
+            try:
+                v = int(float(vmax))
+            except (TypeError, ValueError):
+                continue
+            if v > 0:
+                out[asset] = v
+        return {"overrides": out} if out else {}
 
     def set_leverage(self, asset: str, leverage: int,
                      margin_mode: str | None = None) -> dict:
         sym = market_id_for(asset)
         target = min(float(leverage),
-                     self._max_leverage.get(sym, _LEVERAGE_CAP))
+                     self._max_leverage.get(sym, self._lev_cap))
         try:
             self._post("/v5/position/set-leverage", {
                 "category": "linear", "symbol": sym,

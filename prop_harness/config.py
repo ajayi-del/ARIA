@@ -35,6 +35,9 @@ class PropConfig:
     enabled: bool = False
     api_key: str = ""
     api_secret: str = ""  # Hyro (Bybit V5 shape) HMAC secret; MFP/Propr leave blank
+    # Per-seat leverage policy ceiling (Hyro 10x doctrine 2026-12-06): caps
+    # boot provision pins and the Hyro order-time clamp. 0 = no cap.
+    max_leverage_cap: float = 10.0
     api_url: str = DEFAULT_API_URL
     account_id: str = ""
     state_root: Path = field(default_factory=lambda: Path(DEFAULT_STATE_ROOT).expanduser())
@@ -882,6 +885,30 @@ class PropConfig:
     rebuild_proven_risk_frac: float = 0.5   # PROVEN giveback risk haircut
     rebuild_fee_budget_frac: float = 0.25   # κ: round-trip fees ≤ κ × true stop risk
 
+    # W2 sweep re-entry (Governor 2026-12-06): a bracket stopped out
+    # within tau of birth (quick invalidation = swept level) arms a
+    # reclaim watch; when the mark reclaims the birth entry, a
+    # source="sweep_reentry" lineage seeds the rebuild conveyor at κ of
+    # the birth width BEHIND the birth entry, birth stop, risk_frac ×
+    # birth risk. One shot per idea (1.5R cap). OFF = zero watchers,
+    # zero seeds, legacy bit-for-bit.
+    sweep_reentry_enabled: bool = True
+    sweep_reentry_tau_inval_s: float = 1200.0  # hold ≤ this = quick invalidation
+    sweep_reentry_kappa: float = 0.30          # behind-entry fraction of width
+    sweep_reentry_risk_frac: float = 0.50      # × parent birth risk
+    sweep_reentry_ttl_s: float = 7200.0        # reclaim watch lifetime
+
+    # W3 MAE-conditional de-risk (Governor 2026-12-06): a bracket that
+    # traded ≤ mae_arm_r birth-R (deep underwater) and then recovered to
+    # halfway to TP1 banks reduce_frac of the venue qty and pulls the stop
+    # to fee-positive breakeven. One shot per bracket. OFF = legacy
+    # bit-for-bit (the trail/BE/offense stack owns the trade untouched).
+    mae_derisk_enabled: bool = True
+    mae_derisk_arm_r: float = -0.6         # trough must reach ≤ this (R)
+    mae_derisk_halfway_frac: float = 0.5   # × (TP1 − entry) recovery arm
+    mae_derisk_reduce_frac: float = 0.5    # fraction of venue qty banked
+    mae_derisk_min_residual_usd: float = 12.0  # dust guard on the runner
+
     # Overflow topology (Governor 2026-11-08): an overflow-only account
     # takes a fresh signal ONLY when every peer covering that signal's
     # class is at max positions (peer = another account's published
@@ -1089,6 +1116,7 @@ class PropConfig:
             enabled=b("ENABLED", False),
             api_key=os.environ.get("PROP_API_KEY") or os.environ.get("PROPR_API_KEY", ""),
             api_secret=os.environ.get("PROP_API_SECRET", ""),
+            max_leverage_cap=f("MAX_LEVERAGE_CAP", 10.0),
             api_url=os.environ.get("PROP_API_URL", DEFAULT_API_URL),
             account_id=os.environ.get("PROP_ACCOUNT_ID", ""),
             state_root=state_root,
@@ -1589,6 +1617,17 @@ class PropConfig:
             rebuild_max_scratches_per_day=i("REBUILD_MAX_SCRATCHES_PER_DAY", 3),
             rebuild_proven_risk_frac=f("REBUILD_PROVEN_RISK_FRAC", 0.5),
             rebuild_fee_budget_frac=f("REBUILD_FEE_BUDGET_FRAC", 0.25),
+            sweep_reentry_enabled=b("SWEEP_REENTRY_ENABLED", True),
+            sweep_reentry_tau_inval_s=f("SWEEP_REENTRY_TAU_INVAL_S", 1200.0),
+            sweep_reentry_kappa=f("SWEEP_REENTRY_KAPPA", 0.30),
+            sweep_reentry_risk_frac=f("SWEEP_REENTRY_RISK_FRAC", 0.50),
+            sweep_reentry_ttl_s=f("SWEEP_REENTRY_TTL_S", 7200.0),
+            mae_derisk_enabled=b("MAE_DERISK_ENABLED", True),
+            mae_derisk_arm_r=f("MAE_DERISK_ARM_R", -0.6),
+            mae_derisk_halfway_frac=f("MAE_DERISK_HALFWAY_FRAC", 0.5),
+            mae_derisk_reduce_frac=f("MAE_DERISK_REDUCE_FRAC", 0.5),
+            mae_derisk_min_residual_usd=f("MAE_DERISK_MIN_RESIDUAL_USD",
+                                          12.0),
             bank_require_profit_lock_enabled=b(
                 "BANK_REQUIRE_PROFIT_LOCK", True),
             early_tighten_bank_fail_closed=b(

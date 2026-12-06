@@ -185,6 +185,18 @@ class TestSigning:
                           hashlib.sha256).hexdigest()
         assert h["X-BAPI-SIGN"] == expect
 
+    def test_get_sends_params_in_signed_order(self):
+        # WHY: the signed qs must byte-match what requests serializes;
+        # signing a sorted qs while sending the raw dict was 10004 on
+        # any non-alphabetical call (order/realtime, order/history).
+        c = _client()
+        sess = _FakeSession([_Resp(200, {"retCode": 0, "result": {}})])
+        c._session = sess
+        c._get("/v5/order/realtime",
+               {"settleCoin": "USDT", "category": "linear", "limit": "50"})
+        params = sess.calls[0]["params"]
+        assert list(params.keys()) == ["category", "limit", "settleCoin"]
+
     def test_post_signs_compact_json(self, monkeypatch):
         monkeypatch.setattr(time, "sleep", lambda s: None)
         c = _client()
@@ -274,9 +286,11 @@ class TestRetCodeTaxonomy:
 # ── 4. setup / catalog ──
 
 
-def _instrument(symbol, min_qty="0.001", step="0.001", max_lev="25"):
+def _instrument(symbol, min_qty="0.001", step="0.001", max_lev="25",
+                tick="0.1"):
     return {"symbol": symbol,
             "lotSizeFilter": {"minOrderQty": min_qty, "qtyStep": step},
+            "priceFilter": {"tickSize": tick},
             "leverageFilter": {"maxLeverage": max_lev}}
 
 
@@ -294,7 +308,13 @@ class TestSetup:
         assert c._lot["ETHUSDT"] == ("0.01", "0.01")
         assert c._max_leverage["BTCUSDT"] == 100.0
         assert c._max_leverage["ETHUSDT"] == 50.0
+        assert c._tick["BTCUSDT"] == "0.1"
         assert c.calls[1]["params"]["cursor"] == "page2"
+
+    def test_dark_catalog_empties_ticks(self):
+        c = _FakeHyro(responses=[HyroUnknownState("down")])
+        c.setup()
+        assert c._tick == {}
 
     def test_dark_catalog_empties_statics(self):
         c = _FakeHyro(responses=[HyroUnknownState("down")])
@@ -483,6 +503,34 @@ class TestTranslateLeg:
             "asset": "BTC", "type": "market", "side": "buy",
             "quantity": "0.0059999"})
         assert body["qty"] == "0.005"
+
+    def test_price_snaps_to_tick(self):
+        # WHY: an off-tick price is a venue reject (10001), the defect that
+        # blocked every hyro_5k entry on 2026-12-06.
+        self.c._lot["ETHUSDT"] = ("0.01", "0.01")
+        self.c._tick = {"ETHUSDT": "0.5"}
+        body = self.c._translate_leg({
+            "asset": "ETH", "type": "limit", "side": "buy",
+            "quantity": "0.5", "price": "1400.7"})
+        assert body["price"] == "1400.5"
+        body = self.c._translate_leg({
+            "asset": "ETH", "type": "stop_market", "side": "sell",
+            "quantity": "0.5", "triggerPrice": "1390.24",
+            "reduceOnly": True})
+        assert body["triggerPrice"] == "1390"
+        body = self.c._translate_leg({
+            "asset": "ETH", "type": "take_profit_limit", "side": "sell",
+            "quantity": "0.5", "triggerPrice": "1426.3",
+            "reduceOnly": True})
+        assert body["price"] == "1426.5"
+        assert body["triggerPrice"] == "1426.5"
+
+    def test_price_dark_catalog_passthrough(self):
+        # no tick captured -> price passes through (statics doctrine)
+        body = self.c._translate_leg({
+            "asset": "BTC", "type": "limit", "side": "buy",
+            "quantity": "0.005", "price": "45000.57"})
+        assert body["price"] == "45000.57"
 
 
 # ── 8. place_orders: ordering, leverage, flatten-at-birth ──
@@ -774,6 +822,33 @@ class TestLeverage:
     def test_leverage_limits_empty(self):
         assert _FakeHyro().leverage_limits() == {}
 
+    def test_leverage_limits_surfaces_venue_truth(self):
+        c = _FakeHyro()
+        c._max_leverage = {"BTCUSDT": 150.0, "ARBUSDT": 75.0,
+                           "NOPEUSDT": 25.0, "XRPUSDT": 0.0}
+        out = c.leverage_limits()
+        # asset-keyed, int, positive-only, unmapped symbols skipped
+        assert out == {"overrides": {"BTC": 150, "ARB": 75}}
+
+    def test_leverage_cap_constructor_param_binds_fallback(self):
+        c = _FakeHyro(responses=[{}], leverage_cap=10.0)
+        # dark catalog -> the seat's policy cap is the ceiling (was fixed 5.0)
+        out = c.set_leverage("BTC", 10)
+        assert out["leverage"] == 10.0
+        assert c.calls[0]["payload"]["buyLeverage"] == "10"
+
+    def test_ensure_leverage_uses_constructor_cap(self):
+        c = _FakeHyro(responses=[{}], leverage_cap=10.0)
+        c._max_leverage = {"BTCUSDT": 150.0}
+        c._ensure_leverage("BTCUSDT")
+        assert c.calls[0]["payload"]["buyLeverage"] == "10"
+
+    def test_ensure_leverage_default_cap_unchanged(self):
+        c = _FakeHyro(responses=[{}])
+        c._max_leverage = {"BTCUSDT": 150.0}
+        c._ensure_leverage("BTCUSDT")
+        assert c.calls[0]["payload"]["buyLeverage"] == "5"
+
 
 # ── 13. replace_exit_orders emulation ──
 
@@ -855,3 +930,15 @@ class TestConfig:
     def test_api_secret_defaults_blank(self):
         from prop_harness.config import PropConfig
         assert PropConfig().api_secret == ""
+
+    def test_max_leverage_cap_default_and_env(self, tmp_path, monkeypatch):
+        from prop_harness.config import PropConfig
+        assert PropConfig().max_leverage_cap == 10.0
+        (tmp_path / "prop.env").write_text(
+            "PROP_ENABLED=1\nPROP_VENUE=hyro\nPROP_MAX_LEVERAGE_CAP=8\n")
+        monkeypatch.setenv("PROP_STATE_ROOT", str(tmp_path))
+        os.environ.pop("PROP_MAX_LEVERAGE_CAP", None)
+        try:
+            assert PropConfig.from_env().max_leverage_cap == 8.0
+        finally:
+            os.environ.pop("PROP_MAX_LEVERAGE_CAP", None)

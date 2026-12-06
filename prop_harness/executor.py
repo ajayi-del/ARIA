@@ -30,10 +30,12 @@ from .brains import early_tighten_gate as etg
 from .brains import offense_state as ofs
 from .brains import eval_profile as ep
 from .brains import loss_stats as ls
+from .brains import mae_derisk as mae
 from .brains import post_win_cooloff as pwc
 from .brains import post_win_respend as pwr
 from .brains import rebound as rb
 from .brains import rebuild as rbd
+from .brains import sweep_reentry as swe
 from .brains import stop_arbiter as sa
 from .brains import stop_floor as sf
 from .brains import weak_mid as wm
@@ -116,6 +118,10 @@ class ProprExecutor:
         self._resize_cooloff_log_ts: dict[str, float] = {}
         self._resize_markside_log_ts: dict[str, float] = {}
         self.lineage_path = config.state_root / "rebuild_lineages.json"
+        # W2 sweep re-entry watcher store (2026-12-06): pre-trigger armed
+        # intents keyed by parent semantic_id; seeded lineages carry
+        # parent_sid so a pruned watcher never re-arms.
+        self.sweep_path = config.state_root / "sweep_reentry.json"
         # Injected by the Harness (HL mark plane) for the A3 clip-abort and
         # the B-part rebuild stale/reprice reads. None → those reads abstain.
         self.mark_fn: Any = None
@@ -2496,6 +2502,11 @@ class ProprExecutor:
         margin, then ONE resting GTC maker limit at the lineage level.
         Arm is FREE (no budget commit) — the fill pays admission."""
         asset, side = ln.get("asset"), ln.get("side")
+        # W2 sweep rows (2026-12-06): the reclaim trigger WAS the admission
+        # signal — the fresh-tap coherence gate would veto the mechanical
+        # re-entry the mechanic exists to place. Budget/geometry/fee/margin
+        # gates below still bind.
+        _sweep = str(ln.get("source") or "") == "sweep_reentry"
         if rbd.lineage_retired(
                 ln, now,
                 int(getattr(self.config, "rebuild_max_scratches_per_day", 3))
@@ -2507,21 +2518,22 @@ class ProprExecutor:
                 "asset": asset, "side": side, "reason": "cap_at_arm"})
             return True
         sig = self._signal_cache.get((asset, side))
-        ttl = float(getattr(self.config, "rebuild_signal_ttl_s", 900.0))
-        if not sig or (now - float(sig.get("ts", 0.0))) > ttl:
-            self._journal_wait(ln, "no_fresh_signal", now)
-            return False
-        coh = sig.get("coh")
-        coh_big = ep.coh_big_for(
-            asset, now, base=float(getattr(self.config, "eval_coh_big", 7.0)
-                                   or 7.0),
-            tradfi=getattr(self.config, "eval_coh_big_tradfi", None),
-            tradfi_usopen=getattr(
-                self.config, "eval_coh_big_tradfi_usopen", None))
-        if coh is None or float(coh) < float(coh_big):
-            self._journal_wait(ln, "coherence_below_big", now,
-                               coh=coh, coh_big=coh_big)
-            return False
+        coh = sig.get("coh") if sig else None
+        if not _sweep:
+            ttl = float(getattr(self.config, "rebuild_signal_ttl_s", 900.0))
+            if not sig or (now - float(sig.get("ts", 0.0))) > ttl:
+                self._journal_wait(ln, "no_fresh_signal", now)
+                return False
+            coh_big = ep.coh_big_for(
+                asset, now, base=float(getattr(self.config, "eval_coh_big", 7.0)
+                                       or 7.0),
+                tradfi=getattr(self.config, "eval_coh_big_tradfi", None),
+                tradfi_usopen=getattr(
+                    self.config, "eval_coh_big_tradfi_usopen", None))
+            if coh is None or float(coh) < float(coh_big):
+                self._journal_wait(ln, "coherence_below_big", now,
+                                   coh=coh, coh_big=coh_big)
+                return False
         risk = float(ln.get("birth_risk_usd") or 0.0)
         if ln.get("scratch_class") == "proven":
             risk *= float(getattr(self.config, "rebuild_proven_risk_frac",
@@ -2596,12 +2608,18 @@ class ProprExecutor:
             placed = self.client.place_orders({"orders": [order]})
         except _VENUE_API_ERROR as exc:
             # Venue reject: push the cooloff — never retry-spam a 4xx.
-            ln["cooloff_until"] = now + float(
-                getattr(self.config, "rebuild_cooloff_s", 300.0))
+            # Sweep rows are ONE-SHOT: a reject is terminal (the reclaim
+            # window decays; churning the level is the jellyfish class).
+            if _sweep:
+                ln["status"] = "cancelled"
+            else:
+                ln["cooloff_until"] = now + float(
+                    getattr(self.config, "rebuild_cooloff_s", 300.0))
             append_event(self.journal, {
                 "type": "rebuild_arm_failed", "lineage_id": ln.get("lineage_id"),
                 "asset": asset, "side": side, "error": str(exc),
-                "status_code": exc.status_code})
+                "status_code": exc.status_code,
+                "terminal": bool(_sweep)})
             return True
         except _VENUE_UNKNOWN as exc:
             found = None
@@ -2610,12 +2628,16 @@ class ProprExecutor:
             except Exception:
                 pass
             if not found:
-                ln["cooloff_until"] = now + float(
-                    getattr(self.config, "rebuild_cooloff_s", 300.0))
+                if _sweep:
+                    ln["status"] = "cancelled"
+                else:
+                    ln["cooloff_until"] = now + float(
+                        getattr(self.config, "rebuild_cooloff_s", 300.0))
                 append_event(self.journal, {
                     "type": "rebuild_arm_failed",
                     "lineage_id": ln.get("lineage_id"), "asset": asset,
-                    "side": side, "error": f"UNKNOWN then absent: {exc}"})
+                    "side": side, "error": f"UNKNOWN then absent: {exc}",
+                    "terminal": bool(_sweep)})
                 return True
             placed = [found]
         ln["status"] = "armed"
@@ -2673,23 +2695,32 @@ class ProprExecutor:
                 mark, ln.get("level"),
                 float(getattr(self.config, "rebuild_stale_pct", 0.015))):
             if self._cancel_lineage_order(ln, "stale"):
-                ln["status"] = "cooloff"
-                ln["cooloff_until"] = now + base
+                # Sweep rows are ONE-SHOT: the reclaim level decays with
+                # time; a stale cancel is terminal, never a re-cooloff
+                # churn loop at a level the market has left behind.
+                _sweep = str(ln.get("source") or "") == "sweep_reentry"
+                ln["status"] = "cancelled" if _sweep else "cooloff"
+                if not _sweep:
+                    ln["cooloff_until"] = now + base
                 append_event(self.journal, {
                     "type": "rebuild_cancelled",
                     "lineage_id": ln.get("lineage_id"), "asset": asset,
                     "side": ln.get("side"), "reason": "stale",
-                    "mark": mark, "level": ln.get("level")})
+                    "mark": mark, "level": ln.get("level"),
+                    "terminal": bool(_sweep)})
             return True
         if now - float(ln.get("armed_ts") or now) > float(
                 getattr(self.config, "rebuild_ttl_s", 14400.0)):
             if self._cancel_lineage_order(ln, "ttl"):
-                ln["status"] = "cooloff"
-                ln["cooloff_until"] = now + base
+                _sweep = str(ln.get("source") or "") == "sweep_reentry"
+                ln["status"] = "cancelled" if _sweep else "cooloff"
+                if not _sweep:
+                    ln["cooloff_until"] = now + base
                 append_event(self.journal, {
                     "type": "rebuild_cancelled",
                     "lineage_id": ln.get("lineage_id"), "asset": asset,
-                    "side": ln.get("side"), "reason": "ttl"})
+                    "side": ln.get("side"), "reason": "ttl",
+                    "terminal": bool(_sweep)})
             return True
         try:
             orders = self.client.get_open_orders(base=asset)
@@ -2743,6 +2774,168 @@ class ProprExecutor:
                     changed = True
         if changed:
             self._save_lineages(data)
+
+    # ---- W2 sweep re-entry (2026-12-06) --------------------------------
+    # Quick-invalidation reclaim mechanic. This executor only WATCHES the
+    # registry for qualifying loss closes (brains/sweep_reentry.py owns the
+    # verdicts), waits for the reclaim, and seeds source="sweep_reentry"
+    # rows into the rebuild-lineage conveyor — the proven resting-limit
+    # lifecycle owns the order. One shot per idea.
+
+    def _sweep_watchers(self) -> dict[str, Any]:
+        data = read_json(self.sweep_path)
+        return data if isinstance(data, dict) else {}
+
+    def _save_sweep_watchers(self, data: dict[str, Any]) -> None:
+        atomic_write_json(self.sweep_path, data)
+
+    def seed_sweep_lineage(self, watcher: dict, level: float,
+                           risk_usd: float, now: float) -> Optional[str]:
+        """Seed ONE sweep lineage into the conveyor. Skips when a live
+        (cooloff/armed) lineage already covers (asset, side) — the existing
+        conveyor row is the better-defended level. Returns the lineage_id
+        or None."""
+        asset, side = watcher.get("asset"), watcher.get("side")
+        parent_sid = watcher.get("parent_sid")
+        data = self._lineages()
+        rows = data.setdefault("lineages", [])
+        for ln in rows:
+            if (ln.get("asset") == asset and ln.get("side") == side
+                    and str(ln.get("status") or "") in ("cooloff", "armed")):
+                append_event(self.journal, {
+                    "type": "sweep_reentry_seed_skipped", "asset": asset,
+                    "side": side, "parent_sid": parent_sid,
+                    "reason": "live_lineage",
+                    "lineage_id": ln.get("lineage_id")})
+                return None
+        lid = f"sweep:{asset}:{side}:{parent_sid}"
+        rows.append({
+            "lineage_id": lid,
+            "source": "sweep_reentry",
+            "parent_sid": parent_sid,
+            "asset": asset, "side": side,
+            "family": family_of(asset),
+            "birth_ts": now,
+            "birth_stop": watcher.get("birth_stop"),
+            "birth_risk_usd": float(risk_usd),
+            "true_risk_usd": float(risk_usd),
+            "scratch_notional": 0.0,
+            "level": float(level),
+            # untested: never the proven halving — the 0.5× re-entry risk
+            # IS the size; a second halving would double-count the haircut.
+            "scratch_class": "untested",
+            "scratches": [],
+            "consecutive_sub_floor": 0,
+            "rebuilds_used": 0,
+            "status": "cooloff",
+            "cooloff_until": now,  # arms on this same conveyor tick
+            "created_ts": now,
+        })
+        self._save_lineages(data)
+        return lid
+
+    def sweep_reentry_tick(self, brackets: list,
+                           now: float | None = None) -> None:
+        """One pass per reconcile: prune expired watchers → arm new
+        watchers off qualifying quick-invalidation loss closes → fire
+        seeds on reclaim. The conveyor (tick_rebuilds, called after us)
+        owns everything past the seed."""
+        if not bool(getattr(self.config, "sweep_reentry_enabled", True)):
+            return
+        now = time.time() if now is None else now
+        tau = float(getattr(self.config, "sweep_reentry_tau_inval_s", 1200.0))
+        ttl = float(getattr(self.config, "sweep_reentry_ttl_s", 7200.0))
+        kappa = float(getattr(self.config, "sweep_reentry_kappa", 0.30))
+        risk_frac = float(getattr(self.config, "sweep_reentry_risk_frac", 0.50))
+        watchers = self._sweep_watchers()
+        rows = watchers.setdefault("watchers", {})
+        changed = False
+
+        # 1. TTL prune: a reclaim that never came inside the window means
+        # the sweep thesis aged out. Seeded/consumed rows linger as the
+        # one-shot tombstone until 3× TTL (the lineage parent_sid is the
+        # durable re-arm block across restarts).
+        for psid, w in list(rows.items()):
+            st = str(w.get("status") or "")
+            age = now - float(w.get("armed_ts") or now)
+            if st == "watching" and swe.watcher_expired(w, now, ttl_s=ttl):
+                w["status"] = "expired"
+                changed = True
+                append_event(self.journal, {
+                    "type": "sweep_reentry_expired", "parent_sid": psid,
+                    "asset": w.get("asset"), "side": w.get("side")})
+            elif st in ("seeded", "consumed", "expired") and age > 3.0 * ttl:
+                del rows[psid]
+                changed = True
+
+        # Durable one-shot set: watcher keys ∪ lineage parent_sids.
+        data = self._lineages()
+        seeded_sids = {str(ln.get("parent_sid"))
+                       for ln in data.get("lineages", []) if ln.get("parent_sid")}
+        open_keys = set()
+        for b in brackets or []:
+            if str(b.get("status") or "") == "open":
+                s = swe._norm_side(b.get("side"))
+                if b.get("asset") and s:
+                    open_keys.add((b.get("asset"), s))
+
+        # 2. Arm scan: qualifying loss close, not yet watched/seeded.
+        for b in brackets or []:
+            sid = str(b.get("semantic_id") or "")
+            if not sid or sid in rows or sid in seeded_sids:
+                continue
+            verdict = swe.arm_verdict(b, now=now, tau_inval_s=tau)
+            if verdict is None:
+                continue
+            rows[sid] = {**verdict, "parent_sid": sid, "armed_ts": now,
+                         "status": "watching"}
+            changed = True
+            append_event(self.journal, {
+                "type": "sweep_reentry_armed", "parent_sid": sid,
+                "asset": verdict["asset"], "side": verdict["side"],
+                "entry_ref": verdict["entry_ref"],
+                "birth_stop": verdict["birth_stop"],
+                "hold_s": verdict["hold_s"],
+                "parent_pnl": verdict["parent_pnl"]})
+
+        # 3. Trigger pass: reclaim of the birth entry → seed the conveyor.
+        for psid, w in rows.items():
+            if str(w.get("status") or "") != "watching":
+                continue
+            asset, side = w.get("asset"), w.get("side")
+            if (asset, side) in open_keys:
+                # The tap already re-owns the asset — the re-entry would
+                # double the same idea. Consume, never seed.
+                w["status"] = "consumed"
+                changed = True
+                append_event(self.journal, {
+                    "type": "sweep_reentry_consumed", "parent_sid": psid,
+                    "asset": asset, "side": side, "reason": "tap_reowns"})
+                continue
+            mark = self._reload_mark(asset)
+            if not swe.reclaim_verdict(side, mark, w.get("entry_ref")):
+                continue
+            level = swe.reentry_level(side, w.get("entry_ref"),
+                                      w.get("birth_stop"), kappa=kappa)
+            risk = swe.reentry_risk(w.get("parent_risk_usd"),
+                                    risk_frac=risk_frac)
+            if level is None or risk is None:
+                w["status"] = "consumed"
+                changed = True
+                continue
+            lid = self.seed_sweep_lineage(w, level, risk, now)
+            w["status"] = "seeded" if lid else "consumed"
+            if lid:
+                w["lineage_id"] = lid
+            changed = True
+            append_event(self.journal, {
+                "type": "sweep_reentry_triggered", "parent_sid": psid,
+                "asset": asset, "side": side, "mark": mark,
+                "entry_ref": w.get("entry_ref"), "level": level,
+                "risk_usd": risk, "lineage_id": lid})
+
+        if changed:
+            self._save_sweep_watchers(watchers)
 
     def adopt_rebuild_fills(self, positions_list: list[dict]) -> None:
         """B4: an armed lineage's resting limit filled venue-side. Adopt
@@ -3087,6 +3280,73 @@ class ProprExecutor:
                 "mae_trough_r": bracket.get("mae_trough_r"),
             })
         return mutated
+
+    def mae_derisk_bracket(self, bracket: dict, position: dict,
+                           mark: float | None) -> bool:
+        """W3 MAE-conditional de-risk (2026-12-06): deep-underwater
+        (trough ≤ arm_r) then recovered to halfway-to-TP1 → bank half the
+        venue qty, stop to fee-positive BE. One shot per bracket
+        (mae_derisked stamp). Kill OFF → False, legacy bit-for-bit."""
+        if not bool(getattr(self.config, "mae_derisk_enabled", True)):
+            return False
+        if self.config.profile != "evaluation" or mark is None:
+            return False
+        if not isinstance(position, dict):
+            return False
+        verdict = mae.derisk_verdict(
+            bracket, mark,
+            mae_arm_r=float(getattr(self.config, "mae_derisk_arm_r", -0.6)
+                            or -0.6),
+            halfway_frac=float(getattr(
+                self.config, "mae_derisk_halfway_frac", 0.5) or 0.5))
+        if verdict is None:
+            return False
+        sid = bracket.get("semantic_id", "")
+        venue_qty = Decimal(str(position.get("quantity") or "0"))
+        if venue_qty <= 0:
+            return False
+        try:
+            _, decimals = spec_for(bracket["asset"])
+        except Exception:
+            return False
+        frac = float(getattr(self.config, "mae_derisk_reduce_frac", 0.5)
+                     or 0.5)
+        reduce_qty = round_qty(venue_qty * Decimal(str(frac)), decimals)
+        qty_after = round_qty(venue_qty - reduce_qty, decimals)
+        if reduce_qty <= 0 or qty_after <= 0:
+            return False  # dust: a half-peel on a rounding-quantum is churn
+        min_res = float(getattr(
+            self.config, "mae_derisk_min_residual_usd", 12.0) or 0.0)
+        if min_res > 0.0 and float(qty_after) * float(mark) < min_res:
+            return False  # never strand a sub-viable runner
+        try:
+            self.client.reduce_position(bracket["asset"], float(reduce_qty))
+        except Exception as exc:
+            append_event(self.journal, {
+                "type": "mae_derisk_failed", "semantic_id": sid,
+                "asset": bracket.get("asset"), "reduce_qty": str(reduce_qty),
+                "error": str(exc)[:160]})
+            return False
+        fee_be = ep.fee_positive_be(
+            bracket.get("side"), verdict["entry_ref"],
+            fee_rate=float(getattr(self.config, "taker_fee_rate", 0.00045)
+                           or 0.00045),
+            mult=float(getattr(self.config, "fee_be_mult", 2.2) or 2.2))
+        trigger = str(fee_be if fee_be is not None
+                      else verdict["entry_ref"])
+        ok = self._stop_resize(
+            bracket, qty_after, str(position.get("positionId") or ""),
+            trigger, stage="mae_derisk")
+        bracket["mae_derisked"] = True
+        bracket["mae_derisk_ts"] = time.time()
+        append_event(self.journal, {
+            "type": "mae_derisk_banked", "semantic_id": sid,
+            "asset": bracket.get("asset"), "side": bracket.get("side"),
+            "reduce_qty": str(reduce_qty), "qty_after": str(qty_after),
+            "mark": mark, "halfway": verdict["halfway"],
+            "tp1": verdict["tp1"], "mae_trough_r": verdict["mae_trough_r"],
+            "be_trigger": trigger, "stop_resized": bool(ok)})
+        return True
 
     def sharpen_mfe_bracket(self, bracket: dict, position: dict,
                             mark: float | None) -> bool:
