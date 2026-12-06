@@ -4436,8 +4436,8 @@ class Harness:
             # Per-seat policy ceiling (Hyro 10x doctrine): caps the venue
             # max the provisioner would otherwise pin verbatim. 0 = no cap.
             # Hyro-only — MFP/Propr provision their venue truth unchanged.
-            _cap = float(getattr(config, "max_leverage_cap", 0.0) or 0.0)
-            if _cap > 0 and getattr(config, "venue", "propr") == "hyro":
+            _cap = float(getattr(self.config, "max_leverage_cap", 0.0) or 0.0)
+            if _cap > 0 and getattr(self.config, "venue", "propr") == "hyro":
                 target = min(target, int(_cap))
             try:
                 self.client.set_leverage(asset, target)
