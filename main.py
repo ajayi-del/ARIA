@@ -12547,7 +12547,8 @@ async def main():
         _ap_cascade_zs = float(getattr(state, 'cascade_zscore', 0.0) or 0.0)
         if config.signal_tier_enabled:
             _ap_agg_ratio  = float(getattr(state, 'aggressor_ratio', 0.5) or 0.5)
-            _ap_hist_wr    = float(getattr(state, 'historical_wr', 0.5) or 0.5)
+            _ap_hist_wr    = _calibration_hist_wr(
+                float(getattr(state, 'historical_wr', 0.5) or 0.5))
             _ap_macro_conf = bool(getattr(state, 'macro_aligned', False))
             _ap_session_q  = getattr(state, 'session_quality', 'normal') or 'normal'
             _signal_tier   = classify_signal(
@@ -31376,6 +31377,49 @@ async def main():
                 logger.warning("squeeze_scan_loop_error", error=str(_sq_ex)[:120])
             await asyncio.sleep(300)
 
+    # ── Calibration plane (2026-12-14, Governor: "we produce data that
+    # should determine state — ship it live, kill switches, no window") ──
+    # The slow loop: real journal closes → logs/calibration.json register.
+    # Closes the dead state.historical_wr register (MarketState never
+    # defined the field — classify_signal read a constant 0.5 since birth).
+    # Live consumer v1: the classify_signal hist_wr leg. The rest of the
+    # register (personality/strategy posteriors, coherence→outcome curve,
+    # MFE medians) is the audit plane for watchdog/CEO. Fail-open: any
+    # defect → the legacy 0.5 constant. Kill switch CALIBRATION_ENABLED.
+    from intelligence import calibration as _calib
+    _calib_store = _calib.CalibrationStore(journal.log_dir)
+
+    def _calibration_hist_wr(default: float) -> float:
+        try:
+            if not _calib.calibration_enabled():
+                return default
+            _v = _calib_store.hist_wr(default=None)
+            return float(_v) if _v is not None else default
+        except Exception:
+            return default
+
+    async def _calibration_loop() -> None:
+        await asyncio.sleep(30)   # journal day files need no warmup
+        while True:
+            try:
+                if _calib.calibration_enabled():
+                    _rows = await asyncio.to_thread(
+                        lambda: list(_calib.iter_journal_closes(
+                            journal.log_dir, days=_calib.calibration_days())))
+                    _reg = await asyncio.to_thread(
+                        _calib.compute_calibration, _rows)
+                    if _calib.write_calibration(journal.log_dir, _reg) is not None:
+                        _calib_store.register()   # mtime refresh
+                        logger.info("calibration_written",
+                                    n_records=_reg["global"]["n"],
+                                    global_wr=_reg["global"]["wr"],
+                                    shrunk_wr=round(_reg["global"]["shrunk_wr"], 4))
+            except asyncio.CancelledError:
+                raise
+            except Exception as _cal_ex:
+                logger.warning("calibration_loop_error", error=str(_cal_ex)[:120])
+            await asyncio.sleep(3600)
+
     # Squeeze radar + playbook SHADOW splice (2026-10-24): absolute-
     # positioning tiers → multi-leg lifecycle intents, journaled to
     # logs/squeeze_playbook.jsonl. NEVER touches the trade path — telemetry
@@ -33906,6 +33950,7 @@ async def main():
             _supervise(_graduation_loop,                "graduation"),
             _supervise(_mover_radar_loop,               "mover_radar"),
             _supervise(_squeeze_scan_loop,              "squeeze_scan"),
+            _supervise(_calibration_loop,               "calibration"),
             _supervise(_squeeze_radar_loop,             "squeeze_radar"),
             _supervise(_oracle_spread_loop,             "oracle_spread"),
             _supervise(_liq_watch_decay_loop,           "liq_watch_decay"),
