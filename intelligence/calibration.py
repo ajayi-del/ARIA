@@ -36,16 +36,27 @@ Doctrine: additive register, fail-open everywhere (None → caller keeps
 the legacy constant), journals never mutated (rule #14 — read-path
 filters only). Kill switch CALIBRATION_ENABLED=false = pre-module system
 bit-for-bit.
+
+Gideon-QUANT review 2026-12-14 (verdict SHIP-WITH-FIXES) — shipped
+hardening: F01 scan manifest (files/rows/reject/conflict counts; an
+incomplete scan is NEVER published — register stays last-good), F02
+freshness SLO (register older than CALIBRATION_MAX_AGE_S, default 2h,
+falls back to the legacy default with a calibration_stale alert), F03
+dedup hardening (normalized keys, ambiguous-key census, conflicting
+duplicate outcomes fail the publish), F08 cache keyed on
+(mtime_ns, size, inode), F09 temp cleanup + file/dir fsync, F10 NaN/
+Infinity refused end-to-end.
 """
 from __future__ import annotations
 
 import json
+import math
 import os
 import statistics
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import structlog
 
@@ -58,6 +69,8 @@ _DEFAULT_DAYS = 0           # 0 = ALL journal history (Governor 2026-12-14:
                             # "remove the 60 day window"); CALIBRATION_DAYS>0
                             # bounds the scan to that many day files
 _MFE_MIN_N = 5              # no medians on noise
+_MAX_AGE_S = 7200.0         # Gideon F02: register older than 2h is stale —
+                            # hist_wr falls back to the legacy default
 _COHERENCE_BUCKETS = ((0.0, 2.0), (2.0, 3.0), (3.0, 4.0), (4.0, 5.0),
                       (5.0, 6.0), (6.0, 8.0), (8.0, 99.0))
 _CLOSED_OUTCOMES = frozenset({"win", "loss"})
@@ -74,12 +87,122 @@ def calibration_days() -> int:
         return _DEFAULT_DAYS
 
 
+def calibration_max_age_s() -> float:
+    """Gideon F02 freshness SLO. <=0 disables the age check (legacy)."""
+    try:
+        return float(os.environ.get("CALIBRATION_MAX_AGE_S", str(_MAX_AGE_S)))
+    except (TypeError, ValueError):
+        return _MAX_AGE_S
+
+
 def shrunk_wr(wins: float, n: float, prior: float = 0.5, k: float = _SHRINK_K) -> float:
     """Empirical-Bayes shrinkage toward the prior. n=0 → pure prior;
     n≈k → half weight; n>>k → the data speaks for itself."""
     n = max(0.0, float(n))
     prior = min(1.0, max(0.0, float(prior)))
     return (float(wins) + k * prior) / (n + k)
+
+
+def _norm_ts(v: Any) -> Optional[int]:
+    try:
+        return int(float(v))
+    except (TypeError, ValueError):
+        return None
+
+
+def _norm_id(e: Dict[str, Any]) -> Optional[str]:
+    v = e.get("entry_id")
+    s = str(v).strip() if v is not None else ""
+    return s or None
+
+
+def new_manifest() -> Dict[str, int]:
+    """F01 scan manifest. complete == False ⇒ the scan must NOT be
+    published; the register stays last-good (F02's age SLO bounds how long
+    last-good may be served)."""
+    return {"files_expected": 0, "files_read": 0, "files_failed": 0,
+            "rows_read": 0, "rows_emitted": 0, "rows_rejected_outcome": 0,
+            "rows_rejected_phantom_operator": 0, "dupes_skipped": 0,
+            "ambiguous_keys": 0, "conflicts": 0, "exceptions": 0,
+            "complete": 1}
+
+
+def scan_journal_closes(log_dir, days: int = 0,
+                        now: Optional[datetime] = None
+                        ) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+    """Manifest-carrying scan of journal day files (F01/F03 hardening of
+    the original iterator). Completeness rule: ANY file failure, internal
+    exception, or conflicting duplicate outcome marks the scan incomplete —
+    a partial scan never becomes live truth. Dedup: primary key
+    (entry_id, closed_at_ms) with both parts normalized; rows missing
+    either part fall back to a content fingerprint and are counted
+    ambiguous (a (symbol, None) pair is never treated as uniqueness proof).
+    A key reappearing with a DIFFERENT outcome is a conflict, not a dupe.
+    """
+    m = new_manifest()
+    rows: List[Dict[str, Any]] = []
+    try:
+        base = Path(log_dir)
+        if days and days > 0:
+            today = (now or datetime.now(timezone.utc)).date()
+            paths = [base / f"trade_journal_{(today - timedelta(days=i)).isoformat()}.json"
+                     for i in range(0, int(days) + 1)]
+        else:
+            paths = sorted(base.glob("trade_journal_*.json"), reverse=True)
+        m["files_expected"] = len(paths)
+        seen: Dict[Tuple, str] = {}
+        for fpath in paths:
+            try:
+                with open(fpath, "r") as fh:
+                    data = json.load(fh)
+                m["files_read"] += 1
+            except (OSError, json.JSONDecodeError):
+                m["files_failed"] += 1
+                m["complete"] = 0
+                continue
+            if isinstance(data, dict):
+                data = data.get("trades", [])
+            if not isinstance(data, list):
+                m["files_failed"] += 1
+                m["complete"] = 0
+                continue
+            for e in data:
+                if not isinstance(e, dict):
+                    continue
+                m["rows_read"] += 1
+                if e.get("outcome") not in _CLOSED_OUTCOMES:
+                    m["rows_rejected_outcome"] += 1
+                    continue
+                if is_phantom_record(e) or is_operator_record(e):
+                    m["rows_rejected_phantom_operator"] += 1
+                    continue
+                eid, ts = _norm_id(e), _norm_ts(e.get("closed_at_ms"))
+                if eid is None or ts is None:
+                    m["ambiguous_keys"] += 1
+                    try:
+                        pnl = float(e.get("pnl_net_usd", e.get("pnl_usd")))
+                    except (TypeError, ValueError):
+                        pnl = None
+                    key = ("fp", str(e.get("symbol")), ts,
+                           str(e.get("outcome")),
+                           round(pnl, 6) if pnl is not None else None)
+                else:
+                    key = (eid, ts)
+                prev = seen.get(key)
+                if prev is not None:
+                    if prev != str(e.get("outcome")):
+                        m["conflicts"] += 1
+                        m["complete"] = 0
+                    else:
+                        m["dupes_skipped"] += 1
+                    continue
+                seen[key] = str(e.get("outcome"))
+                m["rows_emitted"] += 1
+                rows.append(e)
+    except Exception:
+        m["exceptions"] += 1
+        m["complete"] = 0
+    return rows, m
 
 
 def iter_journal_closes(log_dir, days: int = 0,
@@ -90,41 +213,11 @@ def iter_journal_closes(log_dir, days: int = 0,
     Read-only (rule #14); one-bad-file skips one file, not the scan.
     Dedup key (entry_id, closed_at_ms) — rolling-window day-file overlap
     books the same close in two files (the 2026-08-24 class).
+    NOTE: the iterator yields best-effort rows; the PUBLISH path uses
+    scan_journal_closes and refuses incomplete scans (F01).
     """
-    try:
-        base = Path(log_dir)
-        seen = set()
-        if days and days > 0:
-            today = (now or datetime.now(timezone.utc)).date()
-            paths = [base / f"trade_journal_{(today - timedelta(days=i)).isoformat()}.json"
-                     for i in range(0, int(days) + 1)]
-        else:
-            paths = sorted(base.glob("trade_journal_*.json"), reverse=True)
-        for fpath in paths:
-            try:
-                with open(fpath, "r") as fh:
-                    data = json.load(fh)
-            except (OSError, json.JSONDecodeError):
-                continue
-            if isinstance(data, dict):
-                data = data.get("trades", [])
-            if not isinstance(data, list):
-                continue
-            for e in data:
-                if not isinstance(e, dict):
-                    continue
-                if e.get("outcome") not in _CLOSED_OUTCOMES:
-                    continue
-                if is_phantom_record(e) or is_operator_record(e):
-                    continue
-                key = (e.get("entry_id") or e.get("symbol"),
-                       e.get("closed_at_ms"))
-                if key in seen:
-                    continue
-                seen.add(key)
-                yield e
-    except Exception:
-        return
+    rows, _m = scan_journal_closes(log_dir, days=days, now=now)
+    yield from rows
 
 
 def _bucket_of(coherence: Optional[float]) -> Optional[str]:
@@ -160,6 +253,8 @@ def compute_calibration(records: List[Dict[str, Any]],
             pnl_r = float(pnl_r) if pnl_r is not None else None
         except (TypeError, ValueError):
             pnl_r = None
+        if pnl_r is not None and not math.isfinite(pnl_r):
+            pnl_r = None
 
         for table, key in ((by_personality, e.get("personality")),
                            (by_strategy, e.get("strategy_tag"))):
@@ -191,6 +286,10 @@ def compute_calibration(records: List[Dict[str, Any]],
                 mae_pct = float(e.get("mae_pct"))
             except (TypeError, ValueError):
                 mfe_pct = mae_pct = None
+            if mfe_pct is not None and not math.isfinite(mfe_pct):
+                mfe_pct = None
+            if mae_pct is not None and not math.isfinite(mae_pct):
+                mae_pct = None
             if mfe_pct is not None and mae_pct is not None:
                 row = mfe_rows.setdefault(strat, {"mfe": [], "mae": []})
                 row["mfe"].append(mfe_pct)
@@ -234,14 +333,34 @@ def compute_calibration(records: List[Dict[str, Any]],
 
 
 def write_calibration(log_dir, register: Dict[str, Any]) -> Optional[Path]:
-    """Atomic tmp+replace write. None on failure (register stays last-good)."""
+    """Atomic tmp+replace write with fsync durability (F09). NaN/Infinity
+    are refused (F10, allow_nan=False → ValueError → None, register stays
+    last-good). Orphaned temp files are always cleaned up."""
+    tmp = None
     try:
         path = Path(log_dir) / "calibration.json"
         fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".calibration_",
                                    suffix=".tmp")
-        with os.fdopen(fd, "w") as fh:
-            json.dump(register, fh)
+        try:
+            with os.fdopen(fd, "w") as fh:
+                json.dump(register, fh, allow_nan=False)
+                fh.flush()
+                os.fsync(fh.fileno())
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
         os.replace(tmp, path)
+        try:  # directory fsync — survive power loss across the rename
+            dfd = os.open(str(path.parent), os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError:
+            pass
         return path
     except Exception as e:
         logger.warning("calibration_write_failed", error=str(e))
@@ -249,15 +368,19 @@ def write_calibration(log_dir, register: Dict[str, Any]) -> Optional[Path]:
 
 
 class CalibrationStore:
-    """Mtime-cached, fail-open reader of logs/calibration.json.
+    """Mtime/size/inode-cached, fail-open reader of logs/calibration.json.
 
     A corrupt/missing register never reaches consumers: the last good
-    register is served, or None when none was ever read.
+    register is served, or None when none was ever read. F02: a register
+    older than CALIBRATION_MAX_AGE_S (default 2h) is stale — hist_wr falls
+    back to the legacy default rather than serving last-stale forever.
+    F08: the cache key is (st_mtime_ns, st_size, st_ino), so a same-mtime
+    replacement is never mistaken for an unchanged file.
     """
 
     def __init__(self, log_dir) -> None:
         self._path = Path(log_dir) / "calibration.json"
-        self._mtime: Optional[float] = None
+        self._stat_key: Optional[tuple] = None
         self._cache: Optional[Dict[str, Any]] = None
 
     def register(self) -> Optional[Dict[str, Any]]:
@@ -266,23 +389,41 @@ class CalibrationStore:
         except OSError:
             return self._cache
         try:
-            if self._mtime is not None and st.st_mtime == self._mtime:
+            key = (st.st_mtime_ns, st.st_size, st.st_ino)
+            if self._stat_key is not None and key == self._stat_key:
                 return self._cache
             with open(self._path, "r") as fh:
                 data = json.load(fh)
             if not isinstance(data, dict) or not isinstance(data.get("global"), dict):
                 return self._cache
-            self._mtime = st.st_mtime
+            self._stat_key = key
             self._cache = data
         except (OSError, json.JSONDecodeError):
             pass
         return self._cache
 
+    def _age_s(self, reg: Dict[str, Any]) -> Optional[float]:
+        try:
+            ts = datetime.strptime(str(reg["generated_at"]),
+                                   "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+            return (datetime.now(timezone.utc) - ts).total_seconds()
+        except (KeyError, TypeError, ValueError):
+            return None
+
     def hist_wr(self, default: Optional[float] = 0.5) -> Optional[float]:
-        """The dead-register value: shrinkage-blended global realized WR."""
+        """The dead-register value: shrinkage-blended global realized WR.
+        Stale registers (F02) and out-of-range values return the default."""
         reg = self.register()
         if not reg:
             return default
+        max_age = calibration_max_age_s()
+        if max_age > 0:
+            age = self._age_s(reg)
+            if age is None or age > max_age:
+                logger.warning("calibration_stale",
+                               age_s=None if age is None else round(age, 1),
+                               max_age_s=max_age)
+                return default
         try:
             v = float(reg["global"]["shrunk_wr"])
             return v if 0.0 <= v <= 1.0 else default

@@ -31403,17 +31403,30 @@ async def main():
         while True:
             try:
                 if _calib.calibration_enabled():
-                    _rows = await asyncio.to_thread(
-                        lambda: list(_calib.iter_journal_closes(
-                            journal.log_dir, days=_calib.calibration_days())))
-                    _reg = await asyncio.to_thread(
-                        _calib.compute_calibration, _rows)
-                    if _calib.write_calibration(journal.log_dir, _reg) is not None:
-                        _calib_store.register()   # mtime refresh
-                        logger.info("calibration_written",
-                                    n_records=_reg["global"]["n"],
-                                    global_wr=_reg["global"]["wr"],
-                                    shrunk_wr=round(_reg["global"]["shrunk_wr"], 4))
+                    _rows, _manifest = await asyncio.to_thread(
+                        _calib.scan_journal_closes,
+                        journal.log_dir, _calib.calibration_days())
+                    if not _manifest.get("complete"):
+                        # Gideon F01: a partial scan never becomes live
+                        # truth — keep last-good; F02's age SLO bounds how
+                        # long last-good may be served.
+                        logger.warning("calibration_scan_incomplete",
+                                       **_manifest)
+                    else:
+                        _reg = await asyncio.to_thread(
+                            _calib.compute_calibration, _rows)
+                        # Gideon F07: flag rechecked before the write — a
+                        # mid-scan disable never publishes.
+                        if _calib.calibration_enabled() and _calib.write_calibration(
+                                journal.log_dir, _reg) is not None:
+                            _calib_store.register()   # cache refresh
+                            logger.info("calibration_written",
+                                        n_records=_reg["global"]["n"],
+                                        global_wr=_reg["global"]["wr"],
+                                        shrunk_wr=round(_reg["global"]["shrunk_wr"], 4),
+                                        files_read=_manifest["files_read"],
+                                        dupes=_manifest["dupes_skipped"],
+                                        ambiguous=_manifest["ambiguous_keys"])
             except asyncio.CancelledError:
                 raise
             except Exception as _cal_ex:

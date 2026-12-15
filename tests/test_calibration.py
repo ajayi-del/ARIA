@@ -1,5 +1,6 @@
 """tests/test_calibration.py — pins for the journal→state calibration plane."""
 import json
+import os
 
 from intelligence import calibration as calib
 
@@ -144,3 +145,106 @@ class TestKillSwitch:
     def test_disabled(self, monkeypatch):
         monkeypatch.setenv("CALIBRATION_ENABLED", "false")
         assert calib.calibration_enabled() is False
+
+
+class TestScanManifest:
+    def test_clean_scan_complete(self, tmp_path):
+        _write_day("2026-12-14", [_close("a"), _close("b", outcome="loss")],
+                   tmp_path)
+        rows, m = calib.scan_journal_closes(tmp_path)
+        assert m["complete"] == 1 and m["rows_emitted"] == 2
+        assert m["files_expected"] == m["files_read"] == 1
+        assert m["files_failed"] == m["conflicts"] == 0
+
+    def test_corrupt_file_marks_incomplete(self, tmp_path):
+        (tmp_path / "trade_journal_2026-12-13.json").write_text("{corrupt")
+        _write_day("2026-12-14", [_close("ok")], tmp_path)
+        rows, m = calib.scan_journal_closes(tmp_path)
+        assert [e["entry_id"] for e in rows] == ["ok"]  # rows still usable
+        assert m["complete"] == 0 and m["files_failed"] == 1
+
+    def test_conflicting_duplicate_fails_publish(self, tmp_path):
+        a = _close("x", outcome="win")
+        b = _close("x", outcome="loss")          # same key, new verdict
+        _write_day("2026-12-13", [a], tmp_path)
+        _write_day("2026-12-14", [b], tmp_path)
+        rows, m = calib.scan_journal_closes(tmp_path)
+        assert m["conflicts"] == 1 and m["complete"] == 0
+
+    def test_missing_key_parts_counted_ambiguous(self, tmp_path):
+        row = _close("amb")
+        del row["closed_at_ms"]
+        _write_day("2026-12-14", [row], tmp_path)
+        rows, m = calib.scan_journal_closes(tmp_path)
+        assert m["ambiguous_keys"] == 1 and m["rows_emitted"] == 1
+        # two same-fingerprint rows still dedupe, never double-count
+        _write_day("2026-12-13", [dict(row)], tmp_path)
+        rows2, m2 = calib.scan_journal_closes(tmp_path)
+        assert m2["rows_emitted"] == 1 and m2["dupes_skipped"] == 1
+
+    def test_ts_normalization_dedupes_string_and_int(self, tmp_path):
+        a = _close("t", closed_at_ms=1000)
+        b = _close("t", closed_at_ms="1000")
+        _write_day("2026-12-13", [a], tmp_path)
+        _write_day("2026-12-14", [b], tmp_path)
+        rows, m = calib.scan_journal_closes(tmp_path)
+        assert m["rows_emitted"] == 1 and m["dupes_skipped"] == 1
+
+
+class TestFreshnessSLO:
+    def _register_at(self, ts_iso):
+        return {"generated_at": ts_iso,
+                "global": {"n": 1, "wins": 1, "shrunk_wr": 0.6}}
+
+    def test_fresh_register_served(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("CALIBRATION_MAX_AGE_S", "7200")
+        from datetime import datetime, timezone
+        reg = self._register_at(
+            datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        (tmp_path / "calibration.json").write_text(json.dumps(reg))
+        assert calib.CalibrationStore(tmp_path).hist_wr() == 0.6
+
+    def test_stale_register_falls_back(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("CALIBRATION_MAX_AGE_S", "7200")
+        (tmp_path / "calibration.json").write_text(json.dumps(
+            self._register_at("2020-01-01T00:00:00Z")))
+        assert calib.CalibrationStore(tmp_path).hist_wr() == 0.5
+
+    def test_age_check_disabled_by_zero(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("CALIBRATION_MAX_AGE_S", "0")
+        (tmp_path / "calibration.json").write_text(json.dumps(
+            self._register_at("2020-01-01T00:00:00Z")))
+        assert calib.CalibrationStore(tmp_path).hist_wr() == 0.6
+
+    def test_missing_generated_at_is_stale(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("CALIBRATION_MAX_AGE_S", "7200")
+        (tmp_path / "calibration.json").write_text(json.dumps(
+            {"global": {"shrunk_wr": 0.6}}))
+        assert calib.CalibrationStore(tmp_path).hist_wr() == 0.5
+
+
+class TestWriteHardening:
+    def test_nan_refused_and_no_temp_leak(self, tmp_path):
+        reg = calib.compute_calibration([_close("a")])
+        reg["global"]["shrunk_wr"] = float("nan")
+        assert calib.write_calibration(tmp_path, reg) is None
+        assert not (tmp_path / "calibration.json").exists()
+        assert [p for p in tmp_path.iterdir()
+                if p.name.startswith(".calibration_")] == []
+
+    def test_inf_pnl_r_ignored(self):
+        reg = calib.compute_calibration([_close("a", pnl_r=float("inf"))])
+        assert reg["by_personality"]["APEX"]["avg_pnl_r"] is None
+
+    def test_same_mtime_replacement_reloads(self, tmp_path):
+        p = tmp_path / "calibration.json"
+        reg1 = calib.compute_calibration([_close("a")])
+        assert calib.write_calibration(tmp_path, reg1) is not None
+        store = calib.CalibrationStore(tmp_path)
+        assert store.register()["global"]["n"] == 1
+        # same mtime_ns, different content+size → must reload (F08)
+        st = p.stat()
+        reg2 = calib.compute_calibration([_close("a"), _close("b")])
+        p.write_text(json.dumps(reg2))
+        os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+        assert store.register()["global"]["n"] == 2
