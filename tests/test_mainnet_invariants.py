@@ -140,27 +140,29 @@ def test_config_ws_urls_are_mainnet():
 def test_notional_guard_uses_config():
     """
     The notional guard in on_signal_ready rejects trades below
-    config.min_trade_notional_usd ($80 strategy floor; SoDEX exchange floor is $50).
-    temporal_mult is NOT applied to size — ARIA always targets full $200 notional.
+    config.min_trade_notional_usd. Re-encoded 2026-12-18: Governor directive
+    ("WE ARE SIZING TOO LOW") raised the floor 100→250 — Dec 14-18 evidence:
+    346 decisive closes with fees = 34.6% of gross; the ~$100 cohort cannot
+    cover fee drag (Gideon F02: ships with min_notional shadow re-score +
+    7-day expectancy review). temporal_mult is NOT applied to size.
     """
     import sys
     sys.path.insert(0, '/Users/dayodapper/CascadeProjects/ARIA')
     from core.config import Settings
     cfg = Settings()
 
-    # $150 trade must PASS the strategy floor
-    assert 150.0 >= cfg.min_trade_notional_usd, (
-        f"$150 notional must pass the $80 strategy floor (floor={cfg.min_trade_notional_usd})"
+    # At-floor trade must PASS the strategy floor
+    assert 250.0 >= cfg.min_trade_notional_usd, (
+        f"$250 notional must pass the strategy floor (floor={cfg.min_trade_notional_usd})"
     )
 
-    # Trades below the floor are rejected (cost-inefficient at 5× leverage).
-    # Probe re-encoded 2026-09-14: $79 was just-below the $80 floor; Governor
-    # 57c85d3 set the floor to $75, so the just-below probe is now $74.
-    assert 74.0 < cfg.min_trade_notional_usd, "$74 must be below strategy floor"
+    # Trades below the floor are rejected (cost-inefficient — fees were 34.6%
+    # of gross on the sub-floor cohort).
+    assert 249.0 < cfg.min_trade_notional_usd, "$249 must be below strategy floor"
 
-    # Full $200 trade and high-conviction must always pass
-    assert 200.0 >= cfg.min_trade_notional_usd
-    assert 280.0 >= cfg.min_trade_notional_usd  # high-conviction
+    # High-conviction must always pass
+    assert 280.0 >= cfg.min_trade_notional_usd
+    assert 500.0 >= cfg.min_trade_notional_usd
 
 
 # ─────────────────────────────────────────────────────────────────────────────

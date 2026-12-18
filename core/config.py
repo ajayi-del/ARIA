@@ -2070,7 +2070,12 @@ class Settings(BaseSettings):
     # the discontinuity quarantine cannot catch it.
     mark_entry_scale_guard_pct: float = 0.30
     max_deployed_pct: float = 0.60   # Governor 2026-09-14 (was 0.40) — trades must fire pre-funding to surface bugs
-    min_trade_notional_usd: float = 100.0  # Governor 2026-09-26 ("reduce trade size to 100 usd so
+    # Governor 2026-12-18 ("WE ARE SIZING TOO LOW"): 100→250. Dec 14-18 evidence:
+    # 346 decisive closes, fees = 34.6% of gross — the ~$100 cohort cannot cover
+    # fee drag. Ships with the min_notional shadow gate re-scored at the new
+    # level + 7-day expectancy review (Gideon F02). The 2026-09-26 comment below
+    # documents the prior 250→100 cut.
+    min_trade_notional_usd: float = 250.0  # Governor 2026-09-26 ("reduce trade size to 100 usd so
     # more trades can fire"): 250→100. The 2026-09-26 dust-fill audit showed the 250 raise-to
     # floor died two ways — uncrowded book: affordability kill (signal_rejected_dust_notional);
     # crowded book: kelly_correlation ×0.2 × vol-stop ×0.75 crushed the raised $250 back to
@@ -2091,7 +2096,9 @@ class Settings(BaseSettings):
     # Governor 2026-09-21 ("change sodex floor to 100"): the SoDEX gate floor decouples
     # from min_trade_notional_usd (250, the sizing TARGET floor) — SoDEX entries may
     # build down to $100 notional before nietzsche_min_notional_fail binds.
-    sodex_min_notional_usd: float = 100.0
+    # Governor 2026-12-18: re-raised 100→250 with min_trade_notional_usd (same
+    # fee-drag evidence; the post-crush _final_notional_floor_gate stays the last word).
+    sodex_min_notional_usd: float = 250.0
     # Governor 2026-09-26 (dust-fill audit): post-crush admission gate at the 3
     # venue-equity-clamp bracket sites. The raise-to floor (above) runs BEFORE the
     # kelly_correlation/vol-stop crushers, so the FINAL notional can land under the
@@ -3051,6 +3058,13 @@ class Settings(BaseSettings):
     campaign_self_portfolio_enabled: bool = True   # pyramid staircase complete / TP2 → treasury runner handoff
     campaign_heartbeat_interval_equity_s: float = 30.0   # SPCX/AMD venue cadence
     campaign_heartbeat_interval_crypto_s: float = 60.0   # ETH/XRP/UNI venue cadence
+    # Governor 2026-12-18 (W2, Gideon F02-fold): campaign heartbeat fire floor.
+    # Dec 14-18: CAMPAIGN = 84% of decisive closes at 16% WR (-$79.83 = 77% of
+    # net losses). Heartbeat synth candidates carry fixed coh 3.5, so floor 5.0
+    # stands the heartbeat DOWN (churn cohort killed); CAMPAIGN_MIN_COH_FIRE=3.5
+    # restores legacy firing bit-for-bit. Refusals shadow-scored from birth
+    # (gate campaign_coh_floor). 7-day expectancy review owed.
+    campaign_min_coh_fire: float = 5.0
 
     # ── Execution Alpha Patch feature flags ───────────────────────────────────
     signal_tier_enabled:     bool = True   # SignalTier classification + C-tier skip + tier size mult

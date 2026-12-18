@@ -169,6 +169,12 @@ REJECTION_EVENTS: Dict[str, str] = {
     # whether rejecting extreme-floor entries pays. Knob default 0.0 = the
     # event never fires. Event must log direction or the record is dropped.
     "signal_rejected_vol_stop_regime": "vol_stop_regime",
+    # Campaign coh fire floor (2026-12-18, W2): heartbeat synth candidates
+    # (fixed coh 3.5) refused below campaign_min_coh_fire. Floor 5.0 stands
+    # the heartbeat down — this cohort IS the counterfactual for the 16%-WR
+    # churn class the floor kills. Scored from birth so the floor's cost is
+    # measured, not asserted. Event must log direction or the record drops.
+    "signal_rejected_campaign_coh_floor": "campaign_coh_floor",
 }
 
 # Trade events — watched for silence detection (Q7) and fragility trend (Q6).

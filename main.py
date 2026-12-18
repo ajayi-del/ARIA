@@ -20348,12 +20348,29 @@ async def main():
                             # lives in the hedge_registry, never the netting
                             # PositionManager — mid-session adoption would hand
                             # a 15x hedge leg to the primary exit stack.
-                            if any(_hl.side == side and _hl.state == "open"
-                                   for _hl in _hedge_registry.by_symbol(sym)
-                                   if _hl.pair_id.startswith("camphedge-")):
-                                logger.warning("reconciliation_hedge_leg_skipped",
-                                               symbol=sym, side=side, size=size)
-                                continue
+                            # W3 (2026-12-18, Gideon F03): qty-aware — the leg
+                            # explains only min(live, leg) of the position. Live
+                            # qty <= leg qty → skip (fully explained). Excess →
+                            # adopt via the normal path: ANY doubt adopts, never
+                            # leaves unmanaged qty naked (the 2026-12-17 stale-BTC
+                            # class: a symbol-wide skip held a venue position the
+                            # ledger no longer described).
+                            _chl_legs = [_hl for _hl in _hedge_registry.by_symbol(sym)
+                                         if _hl.pair_id.startswith("camphedge-")
+                                         and _hl.side == side and _hl.state == "open"]
+                            if _chl_legs:
+                                _leg_qty = sum(float(getattr(_hl, "qty", 0.0) or 0.0)
+                                               for _hl in _chl_legs)
+                                if size <= _leg_qty + 1e-12:
+                                    logger.warning("reconciliation_hedge_leg_skipped",
+                                                   symbol=sym, side=side, size=size,
+                                                   leg_qty=_leg_qty)
+                                    continue
+                                logger.warning("reconciliation_hedge_leg_partial_skip",
+                                               symbol=sym, side=side, size=size,
+                                               leg_qty=_leg_qty,
+                                               adopted_qty=size - _leg_qty)
+                                size = size - _leg_qty
                             # ── L1 late-fill orphan repair (2026-09-28) ──
                             # Provenance FIRST, classification SECOND: an
                             # anticipator eviction/prune/dust cancel that
@@ -28421,6 +28438,11 @@ async def main():
         _hb_marks: dict = {}
         _hb_last: dict = {}
         _hb_exhaust_logged = 0.0
+        # Governor 2026-12-18 (W2): campaign coh fire floor — synth coh is fixed
+        # 3.5, so floor 5.0 stands the heartbeat down (Dec 14-18: CAMPAIGN = 84%
+        # of decisive closes at 16% WR). CAMPAIGN_MIN_COH_FIRE=3.5 = legacy.
+        _hb_min_fire = float(getattr(config, "campaign_min_coh_fire", 3.5))
+        _hb_floor_last_log: dict = {}
 
         while True:
             try:
@@ -28563,6 +28585,19 @@ async def main():
                         sodex_tick_size=None,
                         sodex_step_size=None,
                     )
+
+                    # Governor 2026-12-18 (W2): fire floor — refuse synth candidates
+                    # below campaign_min_coh_fire. Shadow-scored from birth (gate
+                    # campaign_coh_floor) so the floor's own cost is measurable.
+                    if _HB_COH < _hb_min_fire:
+                        _fl_t = _hb_floor_last_log.get(_camp_sym, 0.0)
+                        if _hb_now - _fl_t >= 3600.0:
+                            _hb_floor_last_log[_camp_sym] = _hb_now
+                            _hb_log.info("signal_rejected_campaign_coh_floor",
+                                         symbol=_camp_sym, direction=_hb_dir,
+                                         mark=round(_hb_mark, 4),
+                                         coherence=_HB_COH, floor=_hb_min_fire)
+                        continue
 
                     # Publish SIGNAL_READY — picked up by on_signal_ready (campaign gate
                     # will boost coherence and pass it through all the campaign bypasses)
@@ -30173,6 +30208,7 @@ async def main():
         _CHL_TICK_S = 30.0
         _CHL_WARMUP_S = 120.0   # let startup sync + boot rebuild settle first
         _chl_throttle: dict = {}   # f"{sym}:{reason}" → last log ts
+        _chl_absent: dict = {}     # W3: pair_id → consecutive venue-absent reads
 
         def _chl_throttled(key: str, window_s: float) -> bool:
             _last = _chl_throttle.get(key, 0.0)
@@ -30206,8 +30242,6 @@ async def main():
                 if not (getattr(config, "campaign_mode_enabled", False)
                         and getattr(config, "campaign_family_hedge_enabled", False)):
                     _chl.debug("campaign_hedge_skipped", reason="disabled")
-                    continue
-                if _trading_halted[0]:
                     continue
                 _now = time.time()
 
@@ -30281,7 +30315,15 @@ async def main():
                                 continue   # fill propagation grace — absence not yet proof
 
                             if _lrow is None:
-                                # Stopped out or externally closed.
+                                # W3 (2026-12-18, Gideon F03): external-close
+                                # reconciliation requires confirmation — one
+                                # flat read can be a fetch-shape flicker. Book
+                                # only after 2 consecutive absent reads (~60s).
+                                _abs_n = _chl_absent.get(_pid, 0) + 1
+                                _chl_absent[_pid] = _abs_n
+                                if _abs_n < 2:
+                                    continue
+                                # Stopped out or externally closed (confirmed).
                                 _campaign_hedge_reserve.credit(_claim)
                                 _hedge_registry.remove(_pid)
                                 _chl_ledger.get("open", {}).pop(_pid, None)
@@ -30293,6 +30335,7 @@ async def main():
                                 # Netted away by a same-symbol book fill — NEVER
                                 # cover here (a reduce-only close would eat the
                                 # flipped book position).
+                                _chl_absent.pop(_pid, None)
                                 _campaign_hedge_reserve.credit(_claim)
                                 _hedge_registry.remove(_pid)
                                 _chl_ledger.get("open", {}).pop(_pid, None)
@@ -30300,6 +30343,16 @@ async def main():
                                 _chl.info("campaign_hedge_cover_booked",
                                           hedge_symbol=_hsym, symbol=_primary,
                                           reason="netted")
+                            else:
+                                _chl_absent.pop(_pid, None)
+
+                # W3 (2026-12-18): the halt gates OFFENSE (new arms), never
+                # risk-off bookkeeping — the COVER pass above reconciles and
+                # closes existing legs even while halted (the 2026-12-17
+                # stale-leg freeze: halt latched, cover pass silently skipped,
+                # ledger leg stranded venue-flat 30h+).
+                if _trading_halted[0]:
+                    continue
 
                 # ── ARM pass ──────────────────────────────────────────────
                 for p in position_manager.get_all():
