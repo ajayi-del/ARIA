@@ -97,6 +97,39 @@ EMERGING_LEAN_WEIGHT = 0.8
 SSI_LEAN_WEIGHT = 0.6               # weak plane — never outranks rotation
 AGREE_BOOST = 0.1                   # plane agreement bump (cap 1.0)
 
+# ── A3 (2026-12-19): symbol → streamed-SSI-index map ─────────────────────
+# The SoSoValue SSI spot feed streams four indices (MAG7/DEFI/MEME/US).
+# Deterministic contract: the seven MAG7 names read the MAG7 index; the
+# defi_infra / meme categories read their sector index; the REST of the
+# equity complex (index_tech remainder + index_broad) reads the broad US
+# index. Crypto/commodity/cex categories have no SSI plane → None (abstain).
+SSI_INDEX_MAG7 = "MAG7SSI-USD"
+SSI_INDEX_DEFI = "DEFISSI-USD"
+SSI_INDEX_MEME = "MEMESSI-USD"
+SSI_INDEX_US = "USSI-USD"
+_MAG7_NAMES = frozenset(
+    ("AAPL", "MSFT", "GOOGL", "AMZN", "NVDA", "META", "TSLA"))
+
+
+def ssi_index_for_symbol(symbol) -> Optional[str]:
+    """Symbol → SSI index symbol, or None when no streamed SSI plane covers
+    it. The register's per-index direction is injected as ssi_state by the
+    caller (weak lean, SSI_LEAN_WEIGHT — never outranks trend day or a
+    confident rotation)."""
+    if not symbol or not isinstance(symbol, str):
+        return None
+    base = symbol.split("-")[0].upper()
+    if base in _MAG7_NAMES:
+        return SSI_INDEX_MAG7
+    cat = _ASSET_CATS.get(symbol)
+    if cat == "defi_infra":
+        return SSI_INDEX_DEFI
+    if cat == "meme":
+        return SSI_INDEX_MEME
+    if cat in ("index_tech", "index_broad"):
+        return SSI_INDEX_US
+    return None
+
 
 def _enabled(cfg) -> bool:
     return bool(getattr(cfg, "narrative_compass_enabled", True))

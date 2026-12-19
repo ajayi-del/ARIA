@@ -62,6 +62,7 @@ from data.day_move_provider import (  # re-exported for legacy importers/tests
     DayMoveProvider, day_move_elapsed_anchored, sigma_from_closes,
     vol_ratio_from_volumes, rank_pctile, _alt_breadth_vote)
 from data.whale_feed import WhaleFeed
+from data import sosovalue_planes as _soso_planes_mod
 from data.sosovalue_feed import (SoSoValueFeed, flow_size_mult, flow_poll,
                                  tide_aligned, tide_accel_state,
                                  etf_tide_accel_veto_enabled, macro_due_today)
@@ -196,6 +197,8 @@ from intelligence.cross_side_scanner import (
 from intelligence.adl_lens import AdlLens as _AdlLens
 from intelligence.obob_governor import ObobGovernor as _ObobGovernor
 from intelligence import narrative_compass as _compass
+from intelligence.unlock_dilution_gate import (
+    unlock_dilution_verdict as _unlock_dilution_verdict)
 from execution.sodex_client import (
     _round_price as _fc_round_price,
     _round_qty as _fc_round_qty,
@@ -10904,6 +10907,44 @@ async def main():
             except Exception:
                 pass   # the shadow must never break the hot path
 
+        # ── Unlock-dilution gate (LIVE, 2026-12-19, Governor "all live in
+        # max 24 hours — we lose too much to shadow builds") ───────────────
+        # Longs into an imminent dilution cliff are refused (window 72h,
+        # pct_supply ≥ 0.5 of circulating). Shorts pass — dilution is their
+        # friend. Refusals log signal_rejected_unlock_dilution → shadow gate
+        # "unlock_dilution" scores the veto counterfactually from birth.
+        # unlock_dilution_gate_enabled=False = pre-gate bit-for-bit.
+        if _unlock_feed is not None and getattr(
+                config, "unlock_dilution_gate_enabled", True):
+            try:
+                _ud_dir = getattr(state, 'trade_direction', '') or ''
+                if _ud_dir == "long":
+                    _ud_now = time.time()
+                    _ud_up = _unlock_feed.upcoming(
+                        symbol, _ud_now,
+                        horizon_days=max(4.0, float(getattr(
+                            config, "unlock_dilution_window_hours", 72.0)) / 24.0))
+                    _ud_v = _unlock_dilution_verdict(
+                        _ud_up, _ud_dir,
+                        window_hours=float(getattr(
+                            config, "unlock_dilution_window_hours", 72.0)),
+                        min_pct_supply=float(getattr(
+                            config, "unlock_dilution_min_pct_supply", 0.5)))
+                    if _ud_v["suppress"]:
+                        logger.info(
+                            "signal_rejected_unlock_dilution", symbol=symbol,
+                            direction=_ud_dir,
+                            days_to_unlock=round(_ud_v["days_to_unlock"], 2),
+                            pct_supply=round(_ud_v["pct_supply"], 3),
+                            amount_usd=round(float(
+                                _ud_up.get("amount_usd") or 0.0), 0),
+                            coherence=float(getattr(
+                                state, 'coherence_score', 0.0) or 0.0))
+                        return
+            except Exception as _ud_err:
+                logger.warning("unlock_dilution_gate_error", symbol=symbol,
+                               error=str(_ud_err)[:120])   # fail open
+
         # ── Recovery state: single source consulted by every bypass downstream ──
         # 2026-07-27 autopsy: recovery was active all day while campaign, elite
         # probe, and aftermath bypasses each carried their own exemption. Every
@@ -20662,6 +20703,7 @@ async def main():
                             # with default geometry — the repair never blocks
                             # the adoption itself. Skipped when the resting-
                             # fleet attribution above already claimed the fill.
+                            _native_stop_scheduled = False
                             if (_lf_prov is not None
                                     and getattr(synced, "pool", "") != "fast_cycle"):
                                 try:
@@ -20712,6 +20754,7 @@ async def main():
                                     _lf_sym_id = SYMBOL_IDS.get(sym, 0)
                                     if (_lf_stop > 0 and _lf_sym_id > 0
                                             and NUMERIC_ACCOUNT_ID > 0):
+                                        _native_stop_scheduled = True
                                         async def _place_latefill_stop(
                                             _s=sym, _sid=_lf_sym_id,
                                             _pos=synced, _stop=_lf_stop,
@@ -20767,6 +20810,72 @@ async def main():
                                         error=str(_lf_err)[:200],
                                         note="adoption stands with default "
                                              "geometry — fail-closed")
+                            # Native protective stop for every mid-session
+                            # adoption that the latefill repair above did not
+                            # already cover. Boot doctrine recovers stops on
+                            # every adopted position; the mid-session path
+                            # armed only the software guardian, so a dead
+                            # process left the book naked exchange-side
+                            # (LINK short 37.1 @ 7.869, 2026-12-19 — stop
+                            # placed manually). Mirrors the latefill call
+                            # exactly; fail-closed, never blocks the adoption.
+                            # Kill switch off → bit-for-bit pre-fix.
+                            if (not _native_stop_scheduled
+                                    and getattr(config,
+                                                "untracked_native_stop_enabled",
+                                                True)):
+                                _uns_stop = float(
+                                    getattr(synced, "stop_price", 0.0) or 0.0)
+                                _uns_sym_id = SYMBOL_IDS.get(sym, 0)
+                                if (_uns_stop > 0 and _uns_sym_id > 0
+                                        and NUMERIC_ACCOUNT_ID > 0):
+                                    async def _place_untracked_stop(
+                                        _s=sym, _sid=_uns_sym_id,
+                                        _pos=synced, _stop=_uns_stop,
+                                    ):
+                                        try:
+                                            _mp3 = mark_price_stores.get(_s)
+                                            _mk3 = (float(
+                                                _mp3.mark_price or 0)
+                                                if _mp3 else 0.0)
+                                            _res = await venue.executor_for(
+                                                _s).replace_stop_order(
+                                                symbol=_s, symbol_id=_sid,
+                                                account_id=(
+                                                    NUMERIC_ACCOUNT_ID),
+                                                new_stop_price=_stop,
+                                                old_stop_order_id=None,
+                                                side=_pos.side,
+                                                size=_pos.size,
+                                                entry_price=(
+                                                    _pos.entry_price),
+                                                mark_price=(
+                                                    _mk3
+                                                    if _mk3 > 0 else None),
+                                            )
+                                            if _res.success:
+                                                if (_pos.order_ids
+                                                        is None):
+                                                    _pos.order_ids = {}
+                                                _pos.order_ids["stop"] = (
+                                                    _res.order_id)
+                                                logger.info(
+                                                    "untracked_native_stop_placed",
+                                                    symbol=_s,
+                                                    stop=round(_stop, 6),
+                                                    order_id=_res.order_id)
+                                            else:
+                                                logger.error(
+                                                    "untracked_native_stop_failed",
+                                                    symbol=_s,
+                                                    stop=round(_stop, 6),
+                                                    error=_res.error)
+                                        except Exception as _ue:
+                                            logger.error(
+                                                "untracked_native_stop_exception",
+                                                symbol=_s, error=str(_ue))
+                                    asyncio.create_task(
+                                        _place_untracked_stop())
                             logger.warning("untracked_position_synced",
                                            symbol=sym, side=side, size=size,
                                            entry=entry_px, leverage=lev,
@@ -29533,6 +29642,29 @@ async def main():
                             _cmp_regime = regime_engine.last_state()
                         except Exception:
                             _cmp_regime = None
+                        # A3 (2026-12-19): streamed-SSI trend register as
+                        # the compass's weak sector plane (weight 0.6 —
+                        # never outranks trend-day or a confident
+                        # rotation). Read once per cycle; missing/stale
+                        # register abstains (fail-open — Composition Law
+                        # 1: never a hard gate). Kill switch
+                        # ssi_compass_enabled=False = pre-A3 bit-for-bit.
+                        _ssi_trends = None
+                        if getattr(config, "ssi_compass_enabled", True):
+                            try:
+                                _ssi_trends = _soso_planes_mod. \
+                                    read_ssi_trend(
+                                        os.path.join(
+                                            getattr(config, "log_dir",
+                                                    "logs"),
+                                            "ssi_trend.json"),
+                                        _now,
+                                        max_age_s=float(getattr(
+                                            config,
+                                            "ssi_compass_max_age_s",
+                                            300.0)))
+                            except Exception:
+                                _ssi_trends = None
                         for _csym in config.assets:
                             if (_csym.split("-")[0].upper()
                                     in _fleet_excluded):
@@ -29581,9 +29713,21 @@ async def main():
                                                 age_hours=_cfage)
                                     except Exception:
                                         _ctide = None
+                                _cssi = None
+                                if _ssi_trends:
+                                    try:
+                                        _sidx = _compass. \
+                                            ssi_index_for_symbol(_csym)
+                                        _cssi = (_ssi_trends.get(_sidx)
+                                                 if _sidx else None)
+                                    except Exception:
+                                        _cssi = None
+                                    if _cssi not in ("long", "short"):
+                                        _cssi = None
                                 _cv = _compass.compass_verdict(
                                     config, symbol=_csym,
                                     rotation_matrix=_cmp_regime,
+                                    ssi_state=_cssi,
                                     emerging_trend=_cem,
                                     tide_aligned=_ctide,
                                     trend_day_verdict=_ctd_v)
@@ -31703,6 +31847,23 @@ async def main():
         premium_enabled=getattr(config, "sosovalue_premium_enabled", True),
         news_enabled=getattr(config, "sosovalue_news_enabled", True))
         if getattr(config, "sosovalue_enabled", True) else None)
+    # SoSoValue planes expansion (data department, W9 2026-12-19): A2 news
+    # shock / A4 macro trio (rates + FOMC + stablecoin mcap) / A5 BTC
+    # treasuries directory / A6 market overview / A7 v3 equity regime, all
+    # behind ONE shared daily budget ledger (hard cap, skip-never-exception).
+    # A1 unlock gate was re-scoped to the existing DeFiLlama plane (probe:
+    # no dated unlock events in SoSoValue token-economics on this plan).
+    # A3 SSI trend is zero-call (live ssi_spot_feed 1m buffers).
+    # SOSOVALUE_PLANES_ENABLED=0 = zero calls, zero writes (bit-for-bit).
+    _soso_planes_budget = _soso_planes_mod.SoSoValueBudgetLedger(
+        os.path.join(getattr(config, "log_dir", "logs"),
+                     "sosovalue_budget.json"),
+        cap=int(getattr(config, "sosovalue_budget_cap", 200)))
+    _soso_planes = _soso_planes_mod.SoSoValuePlanes(
+        getattr(config, "sosovalue_api_key", "") or "",
+        _soso_planes_budget,
+        log_dir=getattr(config, "log_dir", "logs"))
+    _SSI_TREND_SYMS = ("MAG7SSI-USD", "DEFISSI-USD", "MEMESSI-USD", "USSI-USD")
     # TheBitGuard primary ETF plane (2026-10-17, Governor directive): SoSoValue
     # Cloudflare-dark since 10-13 → tide consumers were reading a dead cache.
     # BitGuard (no key, Farside-sourced, BTC+ETH) is the live plane; SoSoValue
@@ -32331,6 +32492,41 @@ async def main():
             except Exception as _ul_ex:
                 logger.warning("unlock_loop_error", error=str(_ul_ex)[:120])
             await asyncio.sleep(3600)
+
+    async def _sosovalue_planes_loop() -> None:
+        """SoSoValue plane expansion (W9, 2026-12-19). 60s cadence; per-plane
+        fetch cadence + shared budget ledger inside the module. A3 SSI trend
+        is derived every pass from the live ssi_spot_feed 1m buffers (zero
+        calls). One bad plane skips one plane; last-good registers persist;
+        every consumer reads fail-open dark. Supervised; never dies."""
+        await asyncio.sleep(75)    # boot grace: buffers warm first
+        while True:
+            try:
+                _universe = set(getattr(config, "assets", ()) or ())
+                _written = await _soso_planes.fetch_due(_universe)
+                if _written:
+                    logger.info("sosovalue_planes_written",
+                                budget_used=_soso_planes_budget.used,
+                                **_written)
+                _ssi_closes = {}
+                for _ss in _SSI_TREND_SYMS:
+                    try:
+                        _buf = (candle_buffers.get(_ss) or {}).get("1m")
+                        if _buf is not None:
+                            _cl = [float(c) for c in _buf.closes(64)]
+                            if _cl:
+                                _ssi_closes[_ss] = _cl
+                    except Exception:
+                        continue
+                _n_ssi = _soso_planes.write_ssi_trend(_ssi_closes)
+                if _n_ssi and (_written or int(time.time()) % 3600 < 65):
+                    logger.info("ssi_trend_written", symbols=_n_ssi)
+            except asyncio.CancelledError:
+                raise
+            except Exception as _spl_ex:
+                logger.warning("sosovalue_planes_loop_error",
+                               error=str(_spl_ex)[:120])
+            await asyncio.sleep(60)
 
     async def _mark_scale_sentinel_loop() -> None:
         """Workstream B (2026-08-30) — 30s detector: each symbol's mark-store
@@ -34025,6 +34221,7 @@ async def main():
             _supervise(_whale_absorption_loop,          "whale_absorption"),
             _supervise(_sosovalue_loop,                 "sosovalue"),
             _supervise(_unlock_loop,                    "unlock_feed"),
+            _supervise(_sosovalue_planes_loop,          "sosovalue_planes"),
             _supervise(_mark_scale_sentinel_loop,       "mark_scale_sentinel"),
             _supervise(_pair_shadow_loop,               "pair_shadow"),
             _supervise(_exec_formulas_loop,             "exec_formulas"),

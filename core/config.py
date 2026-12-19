@@ -1536,6 +1536,9 @@ class Settings(BaseSettings):
     unlock_shadow_horizon_days: float = 14.0 # shadow-tag look-ahead window
     unlock_shadow_min_pct_supply: float = 1.0  # % of circulating supply floor
     unlock_pressure_shadow_enabled: bool = True  # cohort tags only, never gates
+    unlock_dilution_gate_enabled: bool = True  # False = pre-gate bit-for-bit
+    unlock_dilution_window_hours: float = 72.0  # forward cliff window
+    unlock_dilution_min_pct_supply: float = 0.5  # % circulating materiality floor
     # Consumer kill switches (2026-08-29). False = pre-SoSoValue system
     # bit-for-bit. Defaults ON per operator directive (sharper offense);
     # every consumer is bounded and shadow-scored from birth.
@@ -3459,6 +3462,11 @@ class Settings(BaseSettings):
     latefill_provenance_repair_enabled: bool = True   # L1 master
     latefill_stop_synth_enabled: bool = True          # L2 master
     latefill_eviction_ttl_s: float = 900.0            # provenance recency window
+    # Native protective stop at EVERY mid-session untracked adoption not
+    # already covered by the latefill repair (boot-parity — the software
+    # guardian alone left the book naked exchange-side on a dead process:
+    # LINK short 37.1 @ 7.869, 2026-12-19). False = pre-fix bit-for-bit.
+    untracked_native_stop_enabled: bool = True
 
     # ── Router R1 (2026-09-28, Governor one-class-one-doctrine) ──────────
     # intelligence/router.py assigns each symbol at most ONE strategy class
@@ -3535,6 +3543,14 @@ class Settings(BaseSettings):
     # False = uniform weights, original symbol order, both sides (pre-module
     # lottery bit-for-bit). Alignment is a multiplier, NEVER a hard gate.
     narrative_compass_enabled: bool = True       # master gate
+
+    # A3 (2026-12-19): streamed-SSI trend as the compass's weak sector plane
+    # (SSI_LEAN_WEIGHT 0.6, never outranks rotation/trend-day). The register
+    # is written by the planes loop from live WS buffers at zero API cost;
+    # a stale/missing register abstains (fail-open — never a hard gate).
+    # False = ssi_state never injected (pre-A3 bit-for-bit).
+    ssi_compass_enabled: bool = True
+    ssi_compass_max_age_s: float = 300.0         # register staleness SLO
 
     # Computed properties
     @property

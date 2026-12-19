@@ -270,3 +270,77 @@ def test_permutation_nonpositive_weights_tail_in_input_order():
     out = weighted_slot_permutation(CFG, candidates=cands, cycle_ts=42)
     assert out[0]["symbol"] == "B"
     assert [c["symbol"] for c in out[1:]] == ["A", "C"]
+
+
+# ── A3 (2026-12-19): symbol→SSI mapping + register reader + ssi lean ─────────
+
+def test_a3_ssi_index_mapping_contract():
+    from intelligence.narrative_compass import (
+        SSI_INDEX_DEFI, SSI_INDEX_MAG7, SSI_INDEX_MEME, SSI_INDEX_US,
+        ssi_index_for_symbol,
+    )
+    assert ssi_index_for_symbol("NVDA-USD") == SSI_INDEX_MAG7
+    assert ssi_index_for_symbol("AAPL-USD") == SSI_INDEX_MAG7
+    assert ssi_index_for_symbol("LINK-USD") == SSI_INDEX_DEFI
+    assert ssi_index_for_symbol("DOGE-USD") == SSI_INDEX_MEME
+    assert ssi_index_for_symbol("AMZN-USD") == SSI_INDEX_MAG7
+    # index_tech remainder + index_broad read the broad US index
+    assert ssi_index_for_symbol("AMD-USD") == SSI_INDEX_US
+    assert ssi_index_for_symbol("SPX-USD") in (SSI_INDEX_US, None)
+    # crypto / commodity categories have no SSI plane
+    assert ssi_index_for_symbol("BTC-USD") is None
+    assert ssi_index_for_symbol("XAU-USD") is None
+    assert ssi_index_for_symbol(None) is None
+    assert ssi_index_for_symbol("") is None
+
+
+def test_a3_ssi_lean_fires_at_06_when_nothing_stronger_spoke():
+    v = compass_verdict(CFG, symbol="LINK-USD", ssi_state="long")
+    assert v is not None
+    assert v["side_bias"] == "long"
+    assert abs(v["weight"] - 0.6) < 1e-9
+    assert v["reason"] == "ssi_sector_long"
+    # "none"/garbage abstain -> Free Option axiom baseline
+    v2 = compass_verdict(CFG, symbol="LINK-USD", ssi_state="none")
+    assert v2["side_bias"] == "both"
+    assert v2["reason"] == "no_narrative_free_option"
+    # emerging still outranks ssi
+    v3 = compass_verdict(CFG, symbol="LINK-USD", ssi_state="short",
+                         emerging_trend="long")
+    assert v3["side_bias"] == "long"
+    assert v3["reason"].startswith("emerging_long")
+
+
+def test_a3_register_reader_fresh_stale_missing(tmp_path):
+    import json
+    import os
+    from data.sosovalue_planes import read_ssi_trend
+    p = tmp_path / "ssi_trend.json"
+    now = 1_800_000_000.0
+    payload = {"generated_ts": int(now),
+               "ssi": {"MAG7SSI-USD": {"direction": "long",
+                                       "separation": 0.4, "closes_used": 60},
+                       "DEFISSI-USD": {"direction": "none",
+                                       "separation": 0.0, "closes_used": 10},
+                       "MEMESSI-USD": {"direction": "short",
+                                       "separation": 0.7, "closes_used": 60},
+                       "BAD": {"direction": "sideways"}}}
+    p.write_text(json.dumps(payload), encoding="utf-8")
+    os.utime(p, (now, now))
+    out = read_ssi_trend(str(p), now, max_age_s=300.0)
+    assert out == {"MAG7SSI-USD": "long", "DEFISSI-USD": "none",
+                   "MEMESSI-USD": "short"}
+    # stale mtime -> abstain
+    assert read_ssi_trend(str(p), now + 301.0, max_age_s=300.0) is None
+    # stale generated_ts (mtime lying) -> abstain
+    assert read_ssi_trend(str(p), now + 900.0, max_age_s=300.0) is None
+    # missing / malformed -> abstain, never raises
+    assert read_ssi_trend(str(tmp_path / "nope.json"), now) is None
+    p.write_text("{not json", encoding="utf-8")
+    os.utime(p, (now, now))
+    assert read_ssi_trend(str(p), now, max_age_s=300.0) is None
+    # max_age_s <= 0 disables the staleness SLO (legacy read)
+    p.write_text(json.dumps(payload), encoding="utf-8")
+    os.utime(p, (now, now))
+    out2 = read_ssi_trend(str(p), now + 99999.0, max_age_s=0.0)
+    assert out2 is not None
