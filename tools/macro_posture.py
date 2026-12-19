@@ -15,12 +15,20 @@ Data planes (probe-verified 2026-09-01):
      the one-fetcher/many-readers doctrine, soso_snapshot owns top-up).
      XRP/HYPE are NOT covered on the demo plan (probed: code 400101), so
      breadth is computed over the tracked trio only and the output says so.
-  2. Stablecoin liquidity — DefiLlama stablecoins API (free, no key,
-     all-chain; carries circulatingPrevDay/Week/Month so 1d/7d/30d deltas
-     come from ONE call). ValueChain (rpc.valuechain.xyz) is the SoDEX
-     chain RPC — it cannot serve ETF flows or stablecoin supply; it stays
-     the Tier-4 liquidation plane. One fetch per UTC day, date-disciplined
-     cache; kill switch MACRO_POSTURE_DEFILLAMA_ENABLED=false = cache-only.
+  2. Stablecoin liquidity — SoSoValue a4_macro register PRIMARY (2026-12-19
+     A4 swap): the bot's planes loop already writes logs/macro_rates.json
+     every 12h (zero API spend here — one-fetcher/many-readers). The
+     register carries per-asset levels + total-mcap 1d/7d/30d deltas.
+     DefiLlama stablecoins API (free, no key, all-chain) is the FAIL-OVER
+     leg when the register is missing/malformed/stale (>30h — the 12h
+     cadence tolerates one missed cycle) or too thin to feed the verdict
+     (delta_7d None). ValueChain (rpc.valuechain.xyz) is the SoDEX chain
+     RPC — it cannot serve ETF flows or stablecoin supply; it stays the
+     Tier-4 liquidation plane. One DefiLlama fetch per UTC day when needed,
+     date-disciplined cache; kill switches:
+     MACRO_POSTURE_SOSO_STABLECOIN_ENABLED=false = legacy DefiLlama-primary
+     bit-for-bit; MACRO_POSTURE_DEFILLAMA_ENABLED=false = cache-only
+     fallback leg.
   3. Macro calendar — the bot's sosovalue_macro.json cache (zero spend).
   4. ARIA positioning — deterministic aria.log tail parse (positions from
      the latest pnl_attribution, today's entries, today's tide vetoes)
@@ -44,6 +52,9 @@ sys.path.insert(0, _ROOT)
 
 _STABLE_7D_MATERIALITY = 5e8     # ±$500M net issuance/week = material backdrop
 _DEFILLAMA_URL = "https://stablecoins.llama.fi/stablecoins"
+# A4: register staleness SLO — a4_macro cadence is 12h (sosovalue_planes
+# _MACRO_INTERVAL_S); 30h tolerates one missed cycle before fail-over.
+_SOSO_STABLE_MAX_AGE_S = 30 * 3600
 _WOW_LOOKBACK_S = 6.5 * 86400    # "7d ago" = newest history line older than this
 _LOG_TAIL_CHUNK = 4 * 1024 * 1024
 _LOG_TAIL_MAX_CHUNKS = 12        # ≤48MB backward scan, bounded
@@ -136,7 +147,55 @@ def flow_section(log_dir: str, now: float) -> dict:
                               "2026-09-01); breadth is the tracked trio.")}
 
 
-# ── Stablecoin liquidity (DefiLlama, one fetch/UTC-day) ─────────────────────
+# ── Stablecoin liquidity (SoSoValue register primary, DefiLlama fail-over) ──
+
+def _soso_stablecoin(log_dir: str, now: float):
+    """A4 (2026-12-19): the bot's SoSoValue a4_macro register
+    (logs/macro_rates.json, written by the planes loop every 12h — zero API
+    spend here) as the PRIMARY stablecoin source. Returns the section dict,
+    or None to fail over to the DefiLlama leg (missing/malformed/stale
+    register, or a thin register with no delta_7d to feed the materiality
+    verdict). Schema note: the register's deltas are TOTAL-mcap deltas
+    (incl. USDE/USDS/DAI) vs the legacy USDT+USDC-only deltas — the
+    deltas_basis field says so."""
+    payload = _load(os.path.join(log_dir, "macro_rates.json"), {})
+    try:
+        generated = int(payload.get("generated_ts") or 0)
+    except (TypeError, ValueError):
+        return None
+    if generated <= 0 or (now - generated) > _SOSO_STABLE_MAX_AGE_S:
+        return None
+    sc = payload.get("stablecoin")
+    if not isinstance(sc, dict):
+        return None
+    latest = sc.get("latest") or {}
+    try:
+        usdt = float(latest.get("usdt") or 0.0)
+        usdc = float(latest.get("usdc") or 0.0)
+    except (TypeError, ValueError):
+        return None
+    try:
+        d7 = float(sc.get("delta_7d"))
+    except (TypeError, ValueError):
+        return None                      # thin register — verdict unfeedable
+
+    def _f(v):
+        try:
+            return None if v is None else round(float(v), 0)
+        except (TypeError, ValueError):
+            return None
+
+    today = time.strftime("%Y-%m-%d", time.gmtime(now))
+    return {"asof_date": today, "source": "sosovalue", "fetch": "register",
+            "stale": False, "register_age_s": round(now - generated, 0),
+            "usdt_circ": round(usdt, 0), "usdc_circ": round(usdc, 0),
+            "total_usdt_usdc": round(usdt + usdc, 0),
+            "delta_1d": _f(sc.get("delta_1d")), "delta_7d": round(d7, 0),
+            "delta_30d": _f(sc.get("delta_30d")),
+            "deltas_basis": "total_mcap_incl_usde_usds_dai",
+            "materiality_7d": _STABLE_7D_MATERIALITY,
+            "verdict": stablecoin_verdict(d7)}
+
 
 def _fetch_stablecoins():
     import httpx
@@ -165,6 +224,20 @@ def stablecoin_verdict(delta_7d: float,
 
 
 def stablecoin_section(log_dir: str, now: float) -> dict:
+    fb = None
+    if os.environ.get("MACRO_POSTURE_SOSO_STABLECOIN_ENABLED",
+                      "true").lower() != "false":
+        soso = _soso_stablecoin(log_dir, now)
+        if soso is not None:
+            return soso
+        fb = "soso_register_unusable"
+    out = _defillama_stablecoin_section(log_dir, now)
+    if fb:
+        out["soso_fallback"] = fb
+    return out
+
+
+def _defillama_stablecoin_section(log_dir: str, now: float) -> dict:
     today = time.strftime("%Y-%m-%d", time.gmtime(now))
     cache_path = os.path.join(log_dir, "stablecoin_liquidity.json")
     cache = _load(cache_path, {})

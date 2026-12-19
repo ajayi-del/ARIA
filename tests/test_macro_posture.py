@@ -162,7 +162,92 @@ class TestStablecoinSection:
     def test_kill_switch_and_no_data(self, tmp_path, monkeypatch):
         monkeypatch.setenv("MACRO_POSTURE_DEFILLAMA_ENABLED", "false")
         out = mp.stablecoin_section(str(tmp_path), _NOW)
-        assert out == {"error": "no_data"}
+        # A4 (2026-12-19): error dicts now carry the soso fail-over
+        # provenance — pin re-encoded for the added field.
+        assert out["error"] == "no_data"
+        assert out["soso_fallback"] == "soso_register_unusable"
+
+
+class TestSosoStablecoin:
+    """A4 (2026-12-19): SoSoValue macro_rates.json register is the PRIMARY
+    stablecoin source; DefiLlama is the fail-over leg."""
+
+    def _register(self, ts, delta_7d=6.0e8):
+        return {"generated_ts": int(ts), "rates": {}, "stablecoin": {
+            "latest": {"timestamp": str(int(ts * 1000)), "mcap": 280e9,
+                       "usdt": 171.5e9, "usdc": 69.2e9, "usde": 12e9},
+            "delta_1d": 2.5e8, "delta_7d": delta_7d, "delta_30d": -5.2e9}}
+
+    def test_fresh_register_is_primary(self, tmp_path, monkeypatch):
+        (tmp_path / "macro_rates.json").write_text(
+            json.dumps(self._register(_NOW - 3600)))
+        monkeypatch.setattr(mp, "_fetch_stablecoins",
+                            lambda: (_ for _ in ()).throw(
+                                AssertionError("llama must not be called")))
+        out = mp.stablecoin_section(str(tmp_path), _NOW)
+        assert out["source"] == "sosovalue"
+        assert out["fetch"] == "register"
+        assert out["stale"] is False
+        assert out["register_age_s"] == 3600.0
+        assert out["usdt_circ"] == 171.5e9
+        assert out["total_usdt_usdc"] == round(171.5e9 + 69.2e9, 0)
+        assert out["delta_7d"] == 6.0e8
+        assert out["verdict"] == "expanding"
+        assert out["deltas_basis"] == "total_mcap_incl_usde_usds_dai"
+        assert "soso_fallback" not in out
+
+    def test_register_verdict_thresholds(self, tmp_path):
+        (tmp_path / "macro_rates.json").write_text(
+            json.dumps(self._register(_NOW, delta_7d=-6.0e8)))
+        out = mp.stablecoin_section(str(tmp_path), _NOW)
+        assert out["verdict"] == "contracting"
+
+    def _llama_fallback(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(mp, "_fetch_stablecoins", lambda: {
+            "USDT": {"circulating": 183.3e9, "prev_day": 183.1e9,
+                     "prev_week": 182.8e9, "prev_month": 180e9},
+            "USDC": {"circulating": 73.46e9, "prev_day": 73.4e9,
+                     "prev_week": 73.36e9, "prev_month": 72e9}})
+
+    def test_missing_register_falls_back(self, tmp_path, monkeypatch):
+        self._llama_fallback(tmp_path, monkeypatch)
+        out = mp.stablecoin_section(str(tmp_path), _NOW)
+        assert out["source"] == "defillama"
+        assert out["soso_fallback"] == "soso_register_unusable"
+        assert out["verdict"] == "expanding"
+
+    def test_stale_register_falls_back(self, tmp_path, monkeypatch):
+        (tmp_path / "macro_rates.json").write_text(
+            json.dumps(self._register(_NOW - 31 * 3600)))
+        self._llama_fallback(tmp_path, monkeypatch)
+        out = mp.stablecoin_section(str(tmp_path), _NOW)
+        assert out["source"] == "defillama"
+        assert out["soso_fallback"] == "soso_register_unusable"
+
+    def test_thin_register_falls_back(self, tmp_path, monkeypatch):
+        reg = self._register(_NOW)
+        reg["stablecoin"]["delta_7d"] = None
+        (tmp_path / "macro_rates.json").write_text(json.dumps(reg))
+        self._llama_fallback(tmp_path, monkeypatch)
+        out = mp.stablecoin_section(str(tmp_path), _NOW)
+        assert out["source"] == "defillama"
+
+    def test_malformed_register_falls_back(self, tmp_path, monkeypatch):
+        reg = self._register(_NOW)
+        reg["stablecoin"]["latest"]["usdt"] = "not-a-number"
+        (tmp_path / "macro_rates.json").write_text(json.dumps(reg))
+        self._llama_fallback(tmp_path, monkeypatch)
+        out = mp.stablecoin_section(str(tmp_path), _NOW)
+        assert out["source"] == "defillama"
+
+    def test_kill_switch_restores_legacy_primary(self, tmp_path, monkeypatch):
+        (tmp_path / "macro_rates.json").write_text(
+            json.dumps(self._register(_NOW)))
+        monkeypatch.setenv("MACRO_POSTURE_SOSO_STABLECOIN_ENABLED", "false")
+        self._llama_fallback(tmp_path, monkeypatch)
+        out = mp.stablecoin_section(str(tmp_path), _NOW)
+        assert out["source"] == "defillama"
+        assert "soso_fallback" not in out     # legacy bit-for-bit
 
 
 class TestPositioningSection:
