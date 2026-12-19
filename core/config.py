@@ -2671,6 +2671,16 @@ class Settings(BaseSettings):
     # False on either = pre-fix behavior bit-for-bit.
     pyramid_scaleout_stop_resize_enabled: bool = True
     orphan_purge_protective_exempt_enabled: bool = True
+    # 2026-12-19 naked-BCH incident: when a venue's position poll FAILS, that
+    # venue's symbols are absent from exchange_open — the immune purge read a
+    # failed SoDEX poll as "no position" and cancelled BCH's live protective
+    # stop as orphan_reduce_only THREE times (02:39/03:12/05:51, each ~1s
+    # after close_detection_degraded fired for the same symbol). Close
+    # detection has failed-venue guard (2026-08-18); the purge never did.
+    # orphan_purge_failed_venue_guard_enabled: skip orders on symbols whose
+    # venue poll failed this cycle (fail-closed — a failed poll can prove
+    # neither orphanhood nor debris). False = pre-fix behavior bit-for-bit.
+    orphan_purge_failed_venue_guard_enabled: bool = True
     # 2026-09-19 stuck-BUILDING incident: XMR/HYPE pyramid tracks sat in the
     # BUILDING phase all night, so owns_stop paused the roe_ratchet on both —
     # ~$1+ of locked profit forgone while ladder targets went unratcheted.

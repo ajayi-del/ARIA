@@ -1866,6 +1866,17 @@ def _immune_purge_reason(
     return None
 
 
+def _immune_purge_venue_guard(symbol_venue: str, failed_venues,
+                              enabled: bool = True) -> bool:
+    """2026-12-19 naked-BCH incident: True = SKIP the purge for this order —
+    the symbol's venue position poll FAILED this cycle, so exchange_open is
+    unreadable for it and orphanhood cannot be proven (fail-closed, mirrors
+    the close-detection guard at :20182). BCH's live stop was cancelled as
+    orphan_reduce_only 3x today on failed SoDEX polls. enabled=False =
+    legacy bit-for-bit."""
+    return bool(enabled) and symbol_venue in failed_venues
+
+
 def rebase_reanchor(pos, ex_size: float, factor: float, tol: float = 0.05) -> bool:
     """Scale a tracked position through a synthetic rebase (SPCX 5.7x,
     2026-08-21). A rebase preserves notional: mark scales by `factor`, size by
@@ -20917,6 +20928,24 @@ async def main():
                     _oid = str(_o.get("orderID") or "")
                     _osym = _o.get("symbol", "") or ""
                     if not _oid or not _osym:
+                        continue
+                    # 2026-12-19 naked-BCH incident: a FAILED venue position
+                    # poll leaves that venue's symbols absent from
+                    # exchange_open — the purge then reads live positions as
+                    # "no position" and cancels their protective stops as
+                    # orphan_reduce_only (BCH stop purged 3x today, each ~1s
+                    # after close_detection_degraded). Fail-closed like close
+                    # detection (:20182): never purge on unreadable venue
+                    # state. Kill switch off = legacy bit-for-bit.
+                    if _immune_purge_venue_guard(
+                            venue.venue_for(_osym), _pos_failed,
+                            enabled=bool(getattr(
+                                config,
+                                "orphan_purge_failed_venue_guard_enabled",
+                                True))):
+                        logger.info("immune_purge_degraded", symbol=_osym,
+                                    venue=venue.venue_for(_osym),
+                                    note="venue poll failed — cannot prove orphanhood")
                         continue
                     _ro = bool(_o.get("reduceOnly") or _o.get("reduce_only"))
                     # Fast-cycle (M1): resting ant- GTC limits are DESIGNED

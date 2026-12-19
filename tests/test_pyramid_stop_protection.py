@@ -1,5 +1,6 @@
 """Pyramid stop-protection pins (2026-09-19 naked-stop incident).
 
+
 Live incident (verified from production logs 2026-09-19): SoDEX positions
 ETH (short) and ARB (long) were left NAKED on the exchange. Chain: pyramid
 SCALE_OUT halved each position via _close_with_retry + _record_partial_close
@@ -20,9 +21,14 @@ stop is still fully protective). True orphans (no exchange position) purge
 exactly as before — fail-closed.
 """
 import asyncio
+import os
+
+_REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_MAIN_SRC = os.path.join(_REPO, "main.py")
 
 from main import (
     _immune_purge_reason,
+    _immune_purge_venue_guard,
     _pyramid_scale_out_resize_plan,
     _pyramid_scale_out_resize_stop,
 )
@@ -196,6 +202,45 @@ def test_kill_switch_off_is_prefix_bit_for_bit():
             protective_exempt=False) is None
 
 
+# ── 2026-12-19 naked-BCH incident: failed-venue purge guard ──────────────────
+# Production chain (verified from aria.log): SoDEX position poll FAILED →
+# BCH absent from exchange_open → the immune purge classified BCH's LIVE
+# protective stop as a "true orphan" (symbol_has_exchange_position=False)
+# and cancelled it — 3x in one day (02:39:08 / 03:12:07 / 05:51:21), each
+# purge ~1s after close_detection_degraded fired for BCH. The trail loop
+# re-placed twice; after the third purge nothing re-armed and BCH ran
+# naked ~2h. Close detection has had the failed-venue guard since
+# 2026-08-18; the purge path never did.
+
+def test_venue_guard_skips_purge_when_venue_poll_failed():
+    assert _immune_purge_venue_guard(
+        "sodex", frozenset({"sodex"}), enabled=True) is True
+
+
+def test_venue_guard_off_when_venue_healthy():
+    assert _immune_purge_venue_guard(
+        "sodex", frozenset({"aster"}), enabled=True) is False
+    assert _immune_purge_venue_guard("sodex", frozenset(), enabled=True) is False
+
+
+def test_venue_guard_kill_switch_off_is_legacy():
+    # Guard disabled → never skip, even when the venue poll failed —
+    # pre-fix behavior bit-for-bit.
+    assert _immune_purge_venue_guard(
+        "sodex", frozenset({"sodex"}), enabled=False) is False
+
+
+def test_venue_guard_cooperates_with_classifier():
+    # The guard is a call-site pre-filter: it must NOT change the
+    # classifier's own verdicts. True orphan still classifies as a purge
+    # (the guard simply prevents that verdict from being COMPUTED on
+    # degraded data).
+    assert _immune_purge_reason(
+        reduce_only=True, order_side=2, symbol_has_exchange_position=False,
+        tracked_side=None, order_id_tracked=False, age_ms=9_000_000,
+    ) == "orphan_reduce_only"
+
+
 # ── FIX 2: legacy non-RO classes preserved ───────────────────────────────────
 
 def test_stale_entry_legacy():
@@ -246,3 +291,30 @@ def test_dci_young_order_is_kept():
     assert _immune_purge_reason(
         reduce_only=False, order_side=2, symbol_has_exchange_position=True,
         tracked_side="long", order_id_tracked=True, age_ms=60_000) is None
+
+
+# ── F01 wiring pin (Gideon release-gating 2026-12-19): the guard must be
+# spliced into the reconciliation-loop purge site, not just exist as a pure
+# function (the 2026-12-06 provision_leverage NameError regression class —
+# boot-called paths need execution pins, not helper-only pins).
+
+class TestVenueGuardWiring:
+    def test_guard_called_in_purge_loop(self):
+        with open(_MAIN_SRC) as fh:
+            src = fh.read()
+        assert "_immune_purge_venue_guard(" in src
+        assert "orphan_purge_failed_venue_guard_enabled" in src
+        assert "immune_purge_degraded" in src
+
+    def test_guard_sits_before_classification(self):
+        # The guard must short-circuit BEFORE _immune_purge_reason is
+        # consulted — a degraded verdict must never be computed.
+        with open(_MAIN_SRC) as fh:
+            src = fh.read()
+        guard_at = src.index("_immune_purge_venue_guard(\n")
+        classify_at = src.index("_purge_reason = _immune_purge_reason(")
+        assert guard_at < classify_at
+
+    def test_knob_default_on(self):
+        from core.config import Settings
+        assert Settings().orphan_purge_failed_venue_guard_enabled is True
