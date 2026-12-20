@@ -152,16 +152,20 @@ def test_notional_guard_uses_config():
     cfg = Settings()
 
     # At-floor trade must PASS the strategy floor
-    assert 250.0 >= cfg.min_trade_notional_usd, (
-        f"$250 notional must pass the strategy floor (floor={cfg.min_trade_notional_usd})"
+    # Re-encoded 2026-12-19: Governor directive ("SLIGHTLY INCREASE SIZING TO
+    # ATLEAST 50USD MARGIN PER TRADE NOOT 30") raised the floor 250→400 —
+    # at the 8x standard cap 250 posted $31.25 margin (the $30 clips); 400/8
+    # = $50. Same fee-drag doctrine as the 2026-12-18 100→250 raise.
+    assert 400.0 >= cfg.min_trade_notional_usd, (
+        f"$400 notional must pass the strategy floor (floor={cfg.min_trade_notional_usd})"
     )
 
     # Trades below the floor are rejected (cost-inefficient — fees were 34.6%
     # of gross on the sub-floor cohort).
-    assert 249.0 < cfg.min_trade_notional_usd, "$249 must be below strategy floor"
+    assert 399.0 < cfg.min_trade_notional_usd, "$399 must be below strategy floor"
 
     # High-conviction must always pass
-    assert 280.0 >= cfg.min_trade_notional_usd
+    assert 450.0 >= cfg.min_trade_notional_usd
     assert 500.0 >= cfg.min_trade_notional_usd
 
 

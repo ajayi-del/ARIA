@@ -29,6 +29,7 @@ _MAIN_SRC = os.path.join(_REPO, "main.py")
 from main import (
     _immune_purge_reason,
     _immune_purge_venue_guard,
+    _native_stop_absence_verdict,
     _pyramid_scale_out_resize_plan,
     _pyramid_scale_out_resize_stop,
 )
@@ -318,3 +319,139 @@ class TestVenueGuardWiring:
     def test_knob_default_on(self):
         from core.config import Settings
         assert Settings().orphan_purge_failed_venue_guard_enabled is True
+
+
+# ── F07 native-stop absence repair (2026-12-19 naked-BCH incident, Gideon
+# spec): the purge cancels a live stop WITHOUT clearing pos.order_ids["stop"];
+# the trail loop re-places only on improvement ticks; stop-sync only ADOPTS.
+# BCH ran naked ~2h. The verdict fires ONLY on proven absence with fresh
+# data and no competing stop-plane owner.
+
+def _f07_kwargs(**over):
+    base = dict(
+        side="long", stop_price=99.9, stop_order_id="stale-1",
+        fetch_ok=True, venue_failed=False, pyramid_owned=False,
+        mark_quarantined=False, treasury_managed=False,
+        opposing_ro_count=0, now=1_000_000.0, last_repair_ts=None,
+        throttle_s=300.0, enabled=True)
+    base.update(over)
+    return base
+
+
+class TestNativeStopAbsenceVerdict:
+    def test_fires_on_proven_absence_long(self):
+        assert _native_stop_absence_verdict(**_f07_kwargs()) is True
+
+    def test_fires_on_proven_absence_short(self):
+        assert _native_stop_absence_verdict(
+            **_f07_kwargs(side="short")) is True
+
+    def test_kill_switch_off_is_legacy_noop(self):
+        assert _native_stop_absence_verdict(
+            **_f07_kwargs(enabled=False)) is False
+
+    def test_no_stop_price_no_repair(self):
+        # stop_price == 0 is the missing_stop_set_software lane, not F07.
+        assert _native_stop_absence_verdict(
+            **_f07_kwargs(stop_price=0.0)) is False
+
+    def test_no_stale_order_id_no_repair(self):
+        # Nothing was ever placed — adoption/arming paths own that birth.
+        assert _native_stop_absence_verdict(
+            **_f07_kwargs(stop_order_id=None)) is False
+        assert _native_stop_absence_verdict(
+            **_f07_kwargs(stop_order_id="")) is False
+
+    def test_unreadable_side_abstains(self):
+        for side in ("", "flat", None):
+            assert _native_stop_absence_verdict(
+                **_f07_kwargs(side=side)) is False
+
+    def test_fetch_failure_abstains(self):
+        # Absence is unreadable when the order-book fetch failed — the
+        # fail-closed doctrine of the venue guard, one layer down.
+        assert _native_stop_absence_verdict(
+            **_f07_kwargs(fetch_ok=False)) is False
+
+    def test_venue_poll_failure_abstains(self):
+        assert _native_stop_absence_verdict(
+            **_f07_kwargs(venue_failed=True)) is False
+
+    def test_pyramid_owned_abstains(self):
+        # Mid-build the pyramid owns the stop plane.
+        assert _native_stop_absence_verdict(
+            **_f07_kwargs(pyramid_owned=True)) is False
+
+    def test_mark_scale_quarantine_abstains(self):
+        assert _native_stop_absence_verdict(
+            **_f07_kwargs(mark_quarantined=True)) is False
+
+    def test_treasury_managed_abstains(self):
+        assert _native_stop_absence_verdict(
+            **_f07_kwargs(treasury_managed=True)) is False
+
+    def test_any_opposing_ro_order_is_coverage(self):
+        # A trailed profit-lock above entry is still an exit leg — dual
+        # stops are benign (issue #18), naked is catastrophic.
+        assert _native_stop_absence_verdict(
+            **_f07_kwargs(opposing_ro_count=1)) is False
+        assert _native_stop_absence_verdict(
+            **_f07_kwargs(opposing_ro_count=3)) is False
+
+    def test_throttle_window_blocks_refire(self):
+        assert _native_stop_absence_verdict(
+            **_f07_kwargs(last_repair_ts=999_900.0)) is False  # 100s ago
+
+    def test_throttle_window_expiry_allows(self):
+        assert _native_stop_absence_verdict(
+            **_f07_kwargs(last_repair_ts=999_700.0)) is True  # 300s ago
+
+    def test_custom_throttle_honored(self):
+        assert _native_stop_absence_verdict(
+            **_f07_kwargs(last_repair_ts=999_990.0,
+                          throttle_s=5.0)) is True
+
+
+class TestNativeStopAbsenceWiring:
+    """F01-class wiring pins: boot-called recon-loop splices need source-
+    string execution pins, not helper-only pins (2026-12-06
+    provision_leverage NameError regression class)."""
+
+    def test_splice_present_with_knob_and_events(self):
+        with open(_MAIN_SRC) as fh:
+            src = fh.read()
+        assert "_native_stop_absence_verdict(" in src
+        assert "native_stop_absence_repair_enabled" in src
+        assert "native_stop_absence_repaired" in src
+        assert "native_stop_absence_repair_failed" in src
+        assert "_f07_repair_ts" in src
+
+    def test_fetch_ok_flag_tracks_fetch_success(self):
+        with open(_MAIN_SRC) as fh:
+            src = fh.read()
+        assert "_oo_fetch_ok = True" in src
+        assert "_oo_fetch_ok = False" in src
+
+    def test_splice_sits_after_stop_sync_inside_symbol_loop(self):
+        # The absence verdict must be computed AFTER the stop-sync adoption
+        # (a freshly-adopted exchange stop must count as coverage) and INSIDE
+        # the per-symbol try (before position_sync_error handler).
+        with open(_MAIN_SRC) as fh:
+            src = fh.read()
+        sync_at = src.index('logger.info("stop_synced_from_exchange"')
+        f07_at = src.index("_f07_opposing = sum(")
+        err_at = src.index('logger.warning("position_sync_error"')
+        assert sync_at < f07_at < err_at
+
+    def test_verdict_call_inside_recon_closure(self):
+        with open(_MAIN_SRC) as fh:
+            src = fh.read()
+        recon_at = src.index("async def _reconciliation_loop()")
+        f07_call_at = src.index("if _native_stop_absence_verdict(")
+        assert recon_at < f07_call_at
+
+    def test_knob_defaults(self):
+        from core.config import Settings
+        s = Settings()
+        assert s.native_stop_absence_repair_enabled is True
+        assert s.native_stop_absence_repair_throttle_s == 300.0

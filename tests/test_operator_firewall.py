@@ -78,8 +78,12 @@ class TestFirewallKnob:
 
     def test_floor_knob_untouched(self):
         # W1 and W2 are independent workstreams riding one deploy.
+        # Re-encoded 2026-12-19: the floor moved 100→250 (12-18 fee-drag
+        # directive) →400 (12-19 $50-margin directive); the firewall's W2
+        # contract is that W1 moves do NOT touch firewall semantics — the
+        # pin now asserts the CURRENT floor and the enforcement switch.
         from core.config import Settings
-        assert Settings().min_trade_notional_usd == 100.0
+        assert Settings().min_trade_notional_usd == 400.0
         assert Settings().final_floor_enforcement_enabled is True
 
     def test_kant_release_covers_notional_floor(self):

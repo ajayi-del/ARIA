@@ -1877,6 +1877,55 @@ def _immune_purge_venue_guard(symbol_venue: str, failed_venues,
     return bool(enabled) and symbol_venue in failed_venues
 
 
+def _native_stop_absence_verdict(
+    *,
+    side: str,
+    stop_price: float,
+    stop_order_id,
+    fetch_ok: bool,
+    venue_failed: bool,
+    pyramid_owned: bool,
+    mark_quarantined: bool,
+    treasury_managed: bool,
+    opposing_ro_count: int,
+    now: float,
+    last_repair_ts: Optional[float],
+    throttle_s: float = 300.0,
+    enabled: bool = True,
+) -> bool:
+    """F07 (2026-12-19 naked-BCH incident, Gideon-QUANT spec): True = the
+    tracked position has NO opposing reduce-only exit resting on the venue
+    and every guard passes — the recon loop must re-place the native stop at
+    pos.stop_price (replace_stop_order is place-first, so cancelling the
+    stale order id is harmless). The defect: the immune purge cancels a live
+    stop WITHOUT clearing pos.order_ids["stop"], the trail loop re-places
+    only on improvement ticks, roe_ratchet stands down for VOLUME_MAKER, and
+    the stop-sync block only ADOPTS — so a purged stop could stay absent
+    forever (BCH ran naked ~2h on 2026-12-19).
+
+    Coverage is counted as ANY opposing-side RO order (a trailed profit-lock
+    above entry is still an exit leg) — dual stops are benign (issue #18),
+    naked is catastrophic. Fail-closed on degraded data: no order-book fetch
+    or a failed venue poll means absence is unreadable, never repairable.
+    enabled=False = legacy bit-for-bit (no repair loop at all).
+    """
+    if not enabled:
+        return False
+    if side not in ("long", "short"):
+        return False
+    if stop_price <= 0 or not stop_order_id:
+        return False
+    if not fetch_ok or venue_failed:
+        return False
+    if pyramid_owned or mark_quarantined or treasury_managed:
+        return False
+    if opposing_ro_count > 0:
+        return False
+    if last_repair_ts is not None and (now - last_repair_ts) < throttle_s:
+        return False
+    return True
+
+
 def rebase_reanchor(pos, ex_size: float, factor: float, tol: float = 0.05) -> bool:
     """Scale a tracked position through a synthetic rebase (SPCX 5.7x,
     2026-08-21). A rebase preserves notional: mark scales by `factor`, size by
@@ -19577,6 +19626,11 @@ async def main():
     # symbols was the early-harvest one layer down (ETH 07:49 clip at 4% ROE).
     _basket_managed_syms: set = set()
 
+    # F07 native-stop absence repair throttle (2026-12-19): symbol → last
+    # repair ATTEMPT ts (failures stamp too — a rejecting venue must not be
+    # hit every 5s cycle).
+    _f07_repair_ts: dict = {}
+
     # Anti-whipsaw: after closing, block opposite-direction re-entry for 15 min
     _flip_cooldown: dict[str, float] = {}
     _last_direction: dict[str, str] = {}
@@ -19817,8 +19871,10 @@ async def main():
 
                 try:
                     open_orders = await client.get_open_orders(addr)
+                    _oo_fetch_ok = True
                 except Exception:
                     open_orders = []
+                    _oo_fetch_ok = False
 
                 # ── Dust-purge blocklist maintenance ─────────────────────────
                 # When a symbol is in the blocklist AND the exchange no longer
@@ -20181,6 +20237,91 @@ async def main():
                                                     old=round(pos.stop_price, 4),
                                                     new=round(ex_stop, 4))
                                         pos.stop_price = ex_stop
+
+                        # ── F07 native-stop ABSENCE repair (2026-12-19 naked-BCH
+                        # incident, Gideon-QUANT spec, Governor "BUILD IT") ──────
+                        # The purge cancels a live stop WITHOUT clearing
+                        # pos.order_ids["stop"]; the trail loop re-places only on
+                        # improvement ticks; roe_ratchet stands down for
+                        # VOLUME_MAKER; stop-sync only ADOPTS. Net: a purged stop
+                        # could stay absent forever. Detect + re-place here.
+                        _f07_stop_id = (pos.order_ids.get("stop")
+                                        if pos.order_ids else None)
+                        _f07_opposing = sum(
+                            1 for o in sym_orders
+                            if _ord_side_int(o) != 0
+                            and ((pos.side == "long" and _ord_side_int(o) == 2)
+                                 or (pos.side == "short"
+                                     and _ord_side_int(o) == 1)))
+                        if _native_stop_absence_verdict(
+                                side=pos.side,
+                                stop_price=pos.stop_price,
+                                stop_order_id=_f07_stop_id,
+                                fetch_ok=_oo_fetch_ok,
+                                venue_failed=(venue.venue_for(sym)
+                                              in _pos_failed),
+                                pyramid_owned=_pyramid_stop_owned(sym),
+                                mark_quarantined=_mark_scale_quarantined(
+                                    sym, ps=_param_store),
+                                treasury_managed=sym in _basket_managed_syms,
+                                opposing_ro_count=_f07_opposing,
+                                now=time.time(),
+                                last_repair_ts=_f07_repair_ts.get(sym),
+                                throttle_s=float(getattr(
+                                    config,
+                                    "native_stop_absence_repair_throttle_s",
+                                    300.0)),
+                                enabled=bool(getattr(
+                                    config,
+                                    "native_stop_absence_repair_enabled",
+                                    True))):
+                            _f07_sid = SYMBOL_IDS.get(sym, 0)
+                            # SoDEX replaces key on the numeric symbol id
+                            # (trail-loop _native_ok idiom); other venues key
+                            # on the symbol name.
+                            if _f07_sid or venue.venue_for(sym) != "sodex":
+                                _f07_repair_ts[sym] = time.time()
+                                try:
+                                    _f07_mark = (
+                                        mark_price_stores[sym].mark_price
+                                        if sym in mark_price_stores else 0.0)
+                                    _f07_repl = await venue.executor_for(
+                                        sym).replace_stop_order(
+                                            symbol=sym,
+                                            symbol_id=_f07_sid,
+                                            account_id=NUMERIC_ACCOUNT_ID,
+                                            new_stop_price=pos.stop_price,
+                                            old_stop_order_id=_f07_stop_id,
+                                            side=pos.side,
+                                            size=pos.size,
+                                            mark_price=(_f07_mark
+                                                        or pos.entry_price),
+                                            entry_price=pos.entry_price,
+                                        )
+                                    if _f07_repl.success:
+                                        pos.order_ids["stop"] = (
+                                            _f07_repl.order_id)
+                                        logger.warning(
+                                            "native_stop_absence_repaired",
+                                            symbol=sym,
+                                            old_order_id=_f07_stop_id,
+                                            new_order_id=_f07_repl.order_id,
+                                            stop=round(pos.stop_price, 4),
+                                            venue=venue.venue_for(sym))
+                                    else:
+                                        logger.warning(
+                                            "native_stop_absence_repair_failed",
+                                            symbol=sym,
+                                            error=str(getattr(
+                                                _f07_repl, "error", "")),
+                                            note="software stop guardian "
+                                                 "still covers the position")
+                                except Exception as _f07_e:
+                                    logger.warning(
+                                        "native_stop_absence_repair_failed",
+                                        symbol=sym, error=str(_f07_e),
+                                        note="software stop guardian still "
+                                             "covers the position")
                     except Exception as _sym_e:
                         logger.warning("position_sync_error", symbol=sym, error=str(_sym_e))
 

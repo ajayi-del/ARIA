@@ -2078,7 +2078,10 @@ class Settings(BaseSettings):
     # fee drag. Ships with the min_notional shadow gate re-scored at the new
     # level + 7-day expectancy review (Gideon F02). The 2026-09-26 comment below
     # documents the prior 250→100 cut.
-    min_trade_notional_usd: float = 250.0  # Governor 2026-09-26 ("reduce trade size to 100 usd so
+    # Governor 2026-12-19 ("SLIGHTLY INCREASE SIZING TO ATLEAST 50USD MARGIN
+    # PER TRADE NOOT 30"): 250→400. At the 8x standard cap, 250 notional posts
+    # $31.25 margin — the $30 clips he flagged. 400/8 = $50 margin per trade.
+    min_trade_notional_usd: float = 400.0  # Governor 2026-09-26 ("reduce trade size to 100 usd so
     # more trades can fire"): 250→100. The 2026-09-26 dust-fill audit showed the 250 raise-to
     # floor died two ways — uncrowded book: affordability kill (signal_rejected_dust_notional);
     # crowded book: kelly_correlation ×0.2 × vol-stop ×0.75 crushed the raised $250 back to
@@ -2101,7 +2104,9 @@ class Settings(BaseSettings):
     # build down to $100 notional before nietzsche_min_notional_fail binds.
     # Governor 2026-12-18: re-raised 100→250 with min_trade_notional_usd (same
     # fee-drag evidence; the post-crush _final_notional_floor_gate stays the last word).
-    sodex_min_notional_usd: float = 250.0
+    # Governor 2026-12-19: 250→400 with min_trade_notional_usd (the $50-margin
+    # directive — the SoDEX gate floor and the sizing floor move together).
+    sodex_min_notional_usd: float = 400.0
     # Governor 2026-09-26 (dust-fill audit): post-crush admission gate at the 3
     # venue-equity-clamp bracket sites. The raise-to floor (above) runs BEFORE the
     # kelly_correlation/vol-stop crushers, so the FINAL notional can land under the
@@ -2681,6 +2686,20 @@ class Settings(BaseSettings):
     # venue poll failed this cycle (fail-closed — a failed poll can prove
     # neither orphanhood nor debris). False = pre-fix behavior bit-for-bit.
     orphan_purge_failed_venue_guard_enabled: bool = True
+    # F07 (2026-12-19 naked-BCH incident, Gideon-QUANT spec, Governor "BUILD
+    # IT"): the immune purge cancels a live stop WITHOUT clearing
+    # pos.order_ids["stop"], the trail loop re-places only on improvement
+    # ticks, roe_ratchet stands down for VOLUME_MAKER, and the recon stop-sync
+    # only ADOPTS tighter stops — so a purged stop stayed absent ~2h on BCH.
+    # native_stop_absence_repair_enabled: in the recon loop, when the tracked
+    # position has stop_price > 0, a stale stop order id, a SUCCEEDED
+    # open-orders fetch, a healthy venue poll, no pyramid/mark-scale/treasury
+    # ownership, and ZERO opposing-side reduce-only orders resting — re-place
+    # the native stop at pos.stop_price (replace is place-first; the stale-ID
+    # cancel is harmless). Throttled per symbol. False = pre-fix bit-for-bit
+    # (no repair loop at all).
+    native_stop_absence_repair_enabled: bool = True
+    native_stop_absence_repair_throttle_s: float = 300.0
     # 2026-09-19 stuck-BUILDING incident: XMR/HYPE pyramid tracks sat in the
     # BUILDING phase all night, so owns_stop paused the roe_ratchet on both —
     # ~$1+ of locked profit forgone while ladder targets went unratcheted.
