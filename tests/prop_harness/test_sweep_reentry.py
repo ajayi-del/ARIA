@@ -78,6 +78,50 @@ def test_arm_verdict_short_side_mirrored():
     assert v is not None and v["side"] == "sell" and v["w"] == 2.0
 
 
+def test_arm_verdict_abort_scratch_never_recycles():
+    # The 2026-12-20 hyro churn class: flattened at birth by the rebase
+    # cap breach — 51s hold, same-price close, only fee drag (−0.11R).
+    scratch = _closed_bracket(opened_ts=NOW - 61.0, closed_ts=NOW - 10.0,
+                              realized_pnl_final=-1.1)  # hold 51s, −0.11R
+    assert swe.arm_verdict(scratch, now=NOW) is None
+    # Deep-enough loss inside the hold window IS a real invalidation.
+    deep = _closed_bracket(opened_ts=NOW - 61.0, closed_ts=NOW - 10.0,
+                           realized_pnl_final=-5.0)  # hold 51s, −0.5R
+    assert swe.arm_verdict(deep, now=NOW) is not None
+    # Kill switch off = legacy (the scratch arms again).
+    assert swe.arm_verdict(scratch, now=NOW,
+                           scratch_guard_enabled=False) is not None
+
+
+def test_arm_verdict_scratch_boundaries():
+    # Hold exactly AT the floor is not a scratch (guard is strict <).
+    edge = _closed_bracket(opened_ts=NOW - 130.0, closed_ts=NOW - 10.0,
+                           realized_pnl_final=-1.1)  # hold 120s
+    assert swe.arm_verdict(edge, now=NOW) is not None
+    # Loss exactly AT −0.20R is the floor, not a scratch (strict >).
+    at_floor = _closed_bracket(opened_ts=NOW - 61.0, closed_ts=NOW - 10.0,
+                               realized_pnl_final=-2.0)
+    assert swe.arm_verdict(at_floor, now=NOW) is not None
+    just_shy = _closed_bracket(opened_ts=NOW - 61.0, closed_ts=NOW - 10.0,
+                               realized_pnl_final=-1.99)
+    assert swe.arm_verdict(just_shy, now=NOW) is None
+
+
+def test_arm_verdict_freshness_window():
+    # 2026-12-20 live finding: 16-day-old closes re-armed every 3×TTL.
+    ancient = _closed_bracket(opened_ts=NOW - 1_400_000.0 - 300.0,
+                              closed_ts=NOW - 1_400_000.0)  # hold 300s
+    assert swe.arm_verdict(ancient, now=NOW) is None
+    # Just inside the window arms.
+    recent = _closed_bracket(opened_ts=NOW - 7000.0, closed_ts=NOW - 6700.0)
+    assert swe.arm_verdict(recent, now=NOW) is not None
+    # None / ≤0 = legacy (no window).
+    assert swe.arm_verdict(ancient, now=NOW,
+                           max_close_age_s=None) is not None
+    assert swe.arm_verdict(ancient, now=NOW,
+                           max_close_age_s=0.0) is not None
+
+
 def test_reclaim_verdict():
     assert swe.reclaim_verdict("buy", 100.0, 100.0) is True
     assert swe.reclaim_verdict("buy", 100.01, 100.0) is True
@@ -176,6 +220,47 @@ def test_tick_ignores_non_qualifying(tmp_path):
     ex = _make_exec(tmp_path, _FakeClient(mark_px=101.0))
     ex.sweep_reentry_tick([_closed_bracket(realized_pnl_final=2.0)], now=NOW)
     assert ex._sweep_watchers().get("watchers", {}) == {}
+
+
+def test_tick_skips_abort_scratch_close(tmp_path):
+    # Wiring: the abort-scratch guard flows from config into the arm scan.
+    ex = _make_exec(tmp_path, _FakeClient(mark_px=99.0))
+    scratch = _closed_bracket(opened_ts=NOW - 61.0, closed_ts=NOW - 10.0,
+                              realized_pnl_final=-1.1)  # hold 51s, −0.11R
+    ex.sweep_reentry_tick([scratch], now=NOW)
+    assert ex._sweep_watchers().get("watchers", {}) == {}
+    types = [e["type"] for e in _events(tmp_path)]
+    assert "sweep_reentry_armed" not in types
+
+
+def test_tick_abort_guard_kill_switch_off_arms_legacy(tmp_path):
+    ex = _make_exec(tmp_path, _FakeClient(mark_px=99.0),
+                    sweep_reentry_abort_guard_enabled=False)
+    scratch = _closed_bracket(opened_ts=NOW - 61.0, closed_ts=NOW - 10.0,
+                              realized_pnl_final=-1.1)
+    ex.sweep_reentry_tick([scratch], now=NOW)
+    rows = ex._sweep_watchers().get("watchers", {})
+    assert "sid-parent-1" in rows
+
+
+def test_tick_skips_ancient_close(tmp_path):
+    ex = _make_exec(tmp_path, _FakeClient(mark_px=99.0))
+    ancient = _closed_bracket(opened_ts=NOW - 1_400_000.0 - 300.0,
+                              closed_ts=NOW - 1_400_000.0)
+    ex.sweep_reentry_tick([ancient], now=NOW)
+    assert ex._sweep_watchers().get("watchers", {}) == {}
+    types = [e["type"] for e in _events(tmp_path)]
+    assert "sweep_reentry_armed" not in types
+
+
+def test_tick_freshness_kill_switch_off_arms_legacy(tmp_path):
+    ex = _make_exec(tmp_path, _FakeClient(mark_px=99.0),
+                    sweep_reentry_freshness_s=0.0)
+    ancient = _closed_bracket(opened_ts=NOW - 1_400_000.0 - 300.0,
+                              closed_ts=NOW - 1_400_000.0)
+    ex.sweep_reentry_tick([ancient], now=NOW)
+    rows = ex._sweep_watchers().get("watchers", {})
+    assert "sid-parent-1" in rows
 
 
 def test_reclaim_seeds_conveyor_and_arms_without_fresh_signal(tmp_path):

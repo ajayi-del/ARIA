@@ -1651,20 +1651,38 @@ class ProprExecutor:
             "mult_at_rebase": _mult,
         })
         cap = None
+        _over_budget = False
         if self.drawdown.state is not None:
+            _remaining = self.budget.remaining
+            if bool(getattr(
+                    self.config, "rebase_cap_own_commit_fix_enabled", True)):
+                # F3 (2026-12-20 hyro phantom): the delta commit above
+                # already moved this bracket's OWN risk into committed,
+                # so remaining excluded it — new_risk > remaining was
+                # then guaranteed once the day budget sat mostly in this
+                # bracket itself (12 same-price aborts, cap $1-5).
+                # Compare against placement-time semantics (own risk not
+                # yet committed) and keep a genuine overrun
+                # (committed > budget) as a real breach.
+                _remaining = _remaining + new_risk
+                _st = self.budget.state
+                _over_budget = bool(
+                    _st is not None
+                    and float(_st.committed) > float(_st.budget))
             cap = ep.risk_ceiling(
-                self.config.profile, self.budget.remaining,
+                self.config.profile, _remaining,
                 self.drawdown.state.headroom,
                 self.config.hard_zero_headroom_usd,
                 self.config.eval_trend_budget_usd)
             if cap is None:
                 cap = self.budget.risk_cap(self.drawdown.mult)
-        if cap is not None and new_risk > cap:
+        if _over_budget or (cap is not None and new_risk > cap):
             append_event(self.journal, {
                 "type": "rebase_risk_cap_breach",
                 "semantic_id": sid, "asset": bracket.get("asset"),
                 "new_risk": round(new_risk, 4),
                 "cap": round(float(cap), 4),
+                "over_budget": _over_budget,
                 "mult_at_rebase": _mult,
             })
             try:
@@ -2847,6 +2865,14 @@ class ProprExecutor:
         ttl = float(getattr(self.config, "sweep_reentry_ttl_s", 7200.0))
         kappa = float(getattr(self.config, "sweep_reentry_kappa", 0.30))
         risk_frac = float(getattr(self.config, "sweep_reentry_risk_frac", 0.50))
+        scratch_on = bool(getattr(
+            self.config, "sweep_reentry_abort_guard_enabled", True))
+        scratch_hold = float(getattr(
+            self.config, "sweep_reentry_scratch_hold_s", 120.0))
+        scratch_frac = float(getattr(
+            self.config, "sweep_reentry_scratch_r_frac", 0.20))
+        max_close_age = float(getattr(
+            self.config, "sweep_reentry_freshness_s", 7200.0))
         watchers = self._sweep_watchers()
         rows = watchers.setdefault("watchers", {})
         changed = False
@@ -2884,7 +2910,11 @@ class ProprExecutor:
             sid = str(b.get("semantic_id") or "")
             if not sid or sid in rows or sid in seeded_sids:
                 continue
-            verdict = swe.arm_verdict(b, now=now, tau_inval_s=tau)
+            verdict = swe.arm_verdict(b, now=now, tau_inval_s=tau,
+                                      scratch_guard_enabled=scratch_on,
+                                      scratch_hold_s=scratch_hold,
+                                      scratch_r_frac=scratch_frac,
+                                      max_close_age_s=max_close_age)
             if verdict is None:
                 continue
             rows[sid] = {**verdict, "parent_sid": sid, "armed_ts": now,

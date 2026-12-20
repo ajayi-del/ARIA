@@ -36,6 +36,26 @@ DEFAULT_KAPPA = 0.30           # fraction of birth width behind the entry
 DEFAULT_RISK_FRAC = 0.50       # re-entry risk = frac × parent birth risk
 DEFAULT_TTL_S = 7200.0         # reclaim watch lifetime
 
+# Abort-at-birth scratch guard (2026-12-20 hyro churn class): a bracket
+# flattened by the rebase risk-cap breach closes at ~entry in <120s with
+# only fee drag lost (~0.07-0.15R). arm_verdict's hold+loss classifier
+# admitted those as "quick invalidation" and the reclaim triggered
+# instantly (mark == entry_ref at birth) → abort → recycle → fee bleed.
+# A real sweep moves price against the position — the loss is a material
+# fraction of birth risk. Scratches never recycle.
+DEFAULT_SCRATCH_HOLD_S = 120.0
+DEFAULT_SCRATCH_R_FRAC = 0.20
+
+# Close-age freshness (2026-12-20 live finding, hyro_core + MFP seats):
+# the arm scan runs over the WHOLE registry with no closed_ts window, so
+# a 16-day-old quick-invalidation close re-arms a watcher every time its
+# 3×TTL tombstone expires (observed batches arming dozens of ancient
+# parents at once, e.g. NEAR parent closed Dec 4 re-armed Dec 20). A
+# level swept days ago is a dead thesis — the reclaim watch lifetime is
+# 7200s, so arming on a close older than the watch itself is absurd.
+# Arm only on closes within max_close_age_s; None/≤0 = legacy (no window).
+DEFAULT_MAX_CLOSE_AGE_S = 7200.0
+
 _CLOSED = ("closed", "closed_external")
 _SIDES = ("buy", "sell", "long", "short")
 
@@ -58,7 +78,11 @@ def _norm_side(side: Any) -> Optional[str]:
 
 
 def arm_verdict(bracket: dict, *, now: float,
-                tau_inval_s: float = DEFAULT_TAU_INVAL_S
+                tau_inval_s: float = DEFAULT_TAU_INVAL_S,
+                scratch_guard_enabled: bool = True,
+                scratch_hold_s: float = DEFAULT_SCRATCH_HOLD_S,
+                scratch_r_frac: float = DEFAULT_SCRATCH_R_FRAC,
+                max_close_age_s: Optional[float] = DEFAULT_MAX_CLOSE_AGE_S
                 ) -> Optional[dict]:
     """Is this registry row a qualifying quick-invalidation LOSS close?
 
@@ -91,11 +115,17 @@ def arm_verdict(bracket: dict, *, now: float,
         return None
     if pnl >= 0:
         return None
+    if (max_close_age_s is not None and float(max_close_age_s) > 0
+            and (float(now) - closed) > float(max_close_age_s)):
+        return None  # ancient close: the sweep thesis is long dead
     w = (entry - stop) if side == "buy" else (stop - entry)
     if w <= 0:
         return None
     if risk <= 0:
         return None
+    if (scratch_guard_enabled and hold_s < float(scratch_hold_s)
+            and pnl > -float(scratch_r_frac) * risk):
+        return None  # abort-at-birth scratch: fee drag, not invalidation
     asset = bracket.get("asset")
     if not asset:
         return None

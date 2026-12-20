@@ -347,3 +347,45 @@ class TestRebaseRiskWrapper:
         assert breach[0]["cap"] < 1050.0
         assert ex.client.cancelled_all == ["BTC"]
         assert ex.client.closed == ["BTC"]
+
+    def test_phantom_own_commit_double_count_fixed(self, tmp_path):
+        # The 2026-12-20 hyro phantom: bracket's own risk dominates the
+        # day budget. budget=40; bracket risk 30 committed at placement.
+        # Rebase grows risk to 35 (delta +5 → committed 35, remaining 5).
+        # Legacy read new_risk 35 > cap(remaining=5) and flattened a
+        # healthy bracket at birth. Fixed: own risk added back (35 ≤ 40).
+        ex = _exec(tmp_path)
+        ex.budget.commit(30.0)
+        b = self._bracket(risk_usd=30.0)  # qty 1, stop 95
+        assert ex.rebase_entry_from_venue(b, {"entryPrice": "130"}) is True
+        assert b["risk_usd"] == 35.0  # 1 × |130 − 95|
+        evs = _events(ex.journal)
+        assert not [e for e in evs if e["type"] == "rebase_risk_cap_breach"]
+        assert ex.client.closed == []
+
+    def test_genuine_over_budget_still_breaches(self, tmp_path):
+        # Fix must not whitewash a REAL overrun: delta pushes committed
+        # past the day budget → breach + flatten, over_budget=true.
+        ex = _exec(tmp_path)
+        ex.budget.commit(30.0)
+        b = self._bracket(quantity="2.0", risk_usd=30.0)
+        assert ex.rebase_entry_from_venue(b, {"entryPrice": "200"}) is True
+        assert b["risk_usd"] == 210.0  # 2 × |200 − 95|
+        evs = _events(ex.journal)
+        breach = [e for e in evs if e["type"] == "rebase_risk_cap_breach"]
+        assert len(breach) == 1
+        assert breach[0]["over_budget"] is True
+        assert ex.client.cancelled_all == ["BTC"]
+        assert ex.client.closed == ["BTC"]
+
+    def test_phantom_kill_switch_off_restores_legacy(self, tmp_path):
+        # Kill switch off = bit-for-bit legacy phantom (breach fires).
+        ex = _exec(tmp_path, rebase_cap_own_commit_fix_enabled=False)
+        ex.budget.commit(30.0)
+        b = self._bracket(risk_usd=30.0)
+        assert ex.rebase_entry_from_venue(b, {"entryPrice": "130"}) is True
+        evs = _events(ex.journal)
+        breach = [e for e in evs if e["type"] == "rebase_risk_cap_breach"]
+        assert len(breach) == 1
+        assert breach[0]["over_budget"] is False
+        assert ex.client.closed == ["BTC"]

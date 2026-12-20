@@ -897,6 +897,30 @@ class PropConfig:
     sweep_reentry_kappa: float = 0.30          # behind-entry fraction of width
     sweep_reentry_risk_frac: float = 0.50      # × parent birth risk
     sweep_reentry_ttl_s: float = 7200.0        # reclaim watch lifetime
+    # Abort-scratch guard (2026-12-20 hyro churn class, Gideon F1): a
+    # bracket flattened at birth by the rebase cap closes at ~entry in
+    # <120s with only fee drag lost (~0.07-0.15R) — that is an abort, not
+    # a sweep, and the reclaim is born true (mark == entry_ref) so the
+    # recycler fired instantly and burned the day budget in fees. Closes
+    # faster than scratch_hold_s with a loss shallower than
+    # scratch_r_frac × birth risk never arm a watcher. OFF = legacy.
+    sweep_reentry_abort_guard_enabled: bool = True
+    sweep_reentry_scratch_hold_s: float = 120.0
+    sweep_reentry_scratch_r_frac: float = 0.20
+    # Freshness window (2026-12-20 live finding): the arm scan spans the
+    # whole registry — 16-day-old closes re-armed watchers every time
+    # their 3×TTL tombstone expired (hyro_core + MFP seats, batched
+    # re-arms). Arm only on closes ≤ this many seconds old. ≤0 = legacy
+    # (no window).
+    sweep_reentry_freshness_s: float = 7200.0
+    # F3 phantom fix (2026-12-20): the rebase path committed the risk
+    # delta BEFORE the cap read, so remaining excluded the bracket's own
+    # risk and new_risk > remaining fired by construction once the day
+    # budget sat mostly in that bracket (12 same-price aborts). ON =
+    # compare against placement-time semantics (own risk added back) and
+    # keep genuine overruns (committed > budget) as real breaches.
+    # OFF = legacy phantom bit-for-bit.
+    rebase_cap_own_commit_fix_enabled: bool = True
 
     # W3 MAE-conditional de-risk (Governor 2026-12-06): a bracket that
     # traded ≤ mae_arm_r birth-R (deep underwater) and then recovered to
@@ -1628,6 +1652,15 @@ class PropConfig:
             sweep_reentry_kappa=f("SWEEP_REENTRY_KAPPA", 0.30),
             sweep_reentry_risk_frac=f("SWEEP_REENTRY_RISK_FRAC", 0.50),
             sweep_reentry_ttl_s=f("SWEEP_REENTRY_TTL_S", 7200.0),
+            sweep_reentry_abort_guard_enabled=b(
+                "SWEEP_REENTRY_ABORT_GUARD_ENABLED", True),
+            sweep_reentry_scratch_hold_s=f(
+                "SWEEP_REENTRY_SCRATCH_HOLD_S", 120.0),
+            sweep_reentry_scratch_r_frac=f(
+                "SWEEP_REENTRY_SCRATCH_R_FRAC", 0.20),
+            sweep_reentry_freshness_s=f("SWEEP_REENTRY_FRESHNESS_S", 7200.0),
+            rebase_cap_own_commit_fix_enabled=b(
+                "REBASE_CAP_OWN_COMMIT_FIX_ENABLED", True),
             mae_derisk_enabled=b("MAE_DERISK_ENABLED", True),
             mae_derisk_arm_r=f("MAE_DERISK_ARM_R", -0.6),
             mae_derisk_halfway_frac=f("MAE_DERISK_HALFWAY_FRAC", 0.5),
