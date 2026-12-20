@@ -922,6 +922,17 @@ class PropConfig:
     # OFF = legacy phantom bit-for-bit.
     rebase_cap_own_commit_fix_enabled: bool = True
 
+    # MFP 409-storm fix (2026-12-20): a lineage "armed" in the ledger whose
+    # venue order is not working (filled / externally cancelled / never
+    # placed — MFP answers 409 not_resting) had its cancel retried every
+    # tick forever (2,470/2,181/1,450 of the last 4,000 events on the
+    # locked-band seats). ON = the not-working class reconciles the ledger
+    # (cancel goal state already holds); a suspected fill forces the
+    # lineage terminal so the adoption path owns the position. Unknown
+    # errors keep retrying (the order may still be resting). OFF = legacy
+    # retry storm bit-for-bit.
+    rebuild_cancel_absent_fix_enabled: bool = True
+
     # W3 MAE-conditional de-risk (Governor 2026-12-06): a bracket that
     # traded ≤ mae_arm_r birth-R (deep underwater) and then recovered to
     # halfway to TP1 banks reduce_frac of the venue qty and pulls the stop
@@ -1661,6 +1672,8 @@ class PropConfig:
             sweep_reentry_freshness_s=f("SWEEP_REENTRY_FRESHNESS_S", 7200.0),
             rebase_cap_own_commit_fix_enabled=b(
                 "REBASE_CAP_OWN_COMMIT_FIX_ENABLED", True),
+            rebuild_cancel_absent_fix_enabled=b(
+                "REBUILD_CANCEL_ABSENT_FIX_ENABLED", True),
             mae_derisk_enabled=b("MAE_DERISK_ENABLED", True),
             mae_derisk_arm_r=f("MAE_DERISK_ARM_R", -0.6),
             mae_derisk_halfway_frac=f("MAE_DERISK_HALFWAY_FRAC", 0.5),

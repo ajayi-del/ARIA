@@ -394,3 +394,96 @@ def test_live_lineage_blocks_seed(tmp_path):
     assert len(ex._lineages()["lineages"]) == 1
     types = [e["type"] for e in _events(tmp_path)]
     assert "sweep_reentry_seed_skipped" in types
+
+
+# ---- MFP 409-storm: venue-absent cancel reconciles the ledger ---------
+
+class _Cancel409Client(_FakeClient):
+    def cancel_order(self, oid):
+        raise ProprAPIError(409, "not_resting",
+                            "Only a working order can be canceled.")
+
+
+class _Cancel500Client(_FakeClient):
+    def cancel_order(self, oid):
+        raise ProprAPIError(500, "boom", "gateway timeout")
+
+
+def _seed_armed(ex, **over):
+    row = {"lineage_id": "BTC:buy:99", "asset": "BTC", "side": "buy",
+           "status": "armed", "level": 99.0, "birth_stop": 98.0,
+           "birth_risk_usd": 5.0, "scratches": [], "rebuilds_used": 0,
+           "order_id": "oX", "armed_ts": NOW}
+    row.update(over)
+    data = ex._lineages()
+    data.setdefault("lineages", []).append(row)
+    ex._save_lineages(data)
+    return row
+
+
+def test_409_absent_stale_cancel_terminal_no_storm(tmp_path):
+    # The 2026-12-20 MFP storm: lineage armed in the ledger, venue says
+    # not_resting → legacy retried the cancel every tick forever. Fixed:
+    # the 409 class reconciles — terminal cancelled, absent event, and a
+    # second tick is a no-op (lineage no longer armed).
+    client = _Cancel409Client(mark_px=101.5)  # >1.5% from level 99 → stale
+    ex = _make_exec(tmp_path, client)
+    _seed_armed(ex)
+    ex.tick_rebuilds(now=NOW + 60.0)
+    ln = ex._lineages()["lineages"][0]
+    assert ln["status"] == "cancelled"
+    assert "_absent_terminal" not in ln
+    evs = _events(tmp_path)
+    absent = [e for e in evs if e["type"] == "rebuild_cancel_absent"]
+    assert len(absent) == 1 and absent[0]["filled"] is False
+    assert not [e for e in evs if e["type"] == "rebuild_cancel_failed"]
+    # Second tick: nothing more happens (storm dead).
+    ex.tick_rebuilds(now=NOW + 120.0)
+    evs2 = _events(tmp_path)
+    assert len([e for e in evs2
+                if e["type"] == "rebuild_cancel_absent"]) == 1
+
+
+def test_409_absent_filled_forces_terminal_non_sweep(tmp_path):
+    # Non-sweep lineage would normally re-cooloff on a stale cancel, but
+    # a suspected fill forces terminal — the adoption path owns the
+    # position, never a double-entry re-arm.
+    client = _Cancel409Client(mark_px=101.5)
+    client.positions = [{"asset": "BTC", "side": "buy", "size": "1"}]
+    ex = _make_exec(tmp_path, client)
+    _seed_armed(ex)  # no source= → plain scratch lineage (re-cooloff class)
+    ex.tick_rebuilds(now=NOW + 60.0)
+    ln = ex._lineages()["lineages"][0]
+    assert ln["status"] == "cancelled"
+    assert "cooloff_until" not in ln
+    evs = _events(tmp_path)
+    absent = [e for e in evs if e["type"] == "rebuild_cancel_absent"]
+    assert len(absent) == 1 and absent[0]["filled"] is True
+    canc = [e for e in evs if e["type"] == "rebuild_cancelled"
+            and e.get("reason") == "stale"]
+    assert canc and canc[-1]["terminal"] is True
+
+
+def test_409_kill_switch_off_restores_retry_storm(tmp_path):
+    ex = _make_exec(tmp_path, _Cancel409Client(mark_px=101.5),
+                    rebuild_cancel_absent_fix_enabled=False)
+    _seed_armed(ex)
+    ex.tick_rebuilds(now=NOW + 60.0)
+    ln = ex._lineages()["lineages"][0]
+    assert ln["status"] == "armed"  # legacy: never transitions
+    evs = _events(tmp_path)
+    assert [e for e in evs if e["type"] == "rebuild_cancel_failed"]
+    assert not [e for e in evs if e["type"] == "rebuild_cancel_absent"]
+
+
+def test_unknown_cancel_error_keeps_retrying(tmp_path):
+    # A transient 500 is NOT the absent class — the order may still be
+    # resting; legacy retry semantics hold.
+    ex = _make_exec(tmp_path, _Cancel500Client(mark_px=101.5))
+    _seed_armed(ex)
+    ex.tick_rebuilds(now=NOW + 60.0)
+    ln = ex._lineages()["lineages"][0]
+    assert ln["status"] == "armed"
+    evs = _events(tmp_path)
+    assert [e for e in evs if e["type"] == "rebuild_cancel_failed"]
+    assert not [e for e in evs if e["type"] == "rebuild_cancel_absent"]

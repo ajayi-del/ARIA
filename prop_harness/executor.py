@@ -2680,6 +2680,31 @@ class ProprExecutor:
             try:
                 self.client.cancel_order(oid)
             except Exception as exc:
+                # Venue says the order is not working (filled, externally
+                # cancelled, or never placed). Retrying can never succeed —
+                # the cancel's goal state already holds. Reconcile the
+                # ledger instead of storming (2026-12-20 MFP 409-storm:
+                # locked-band seats retried not_resting cancels ~2/sec
+                # forever). A suspected fill forces the lineage terminal
+                # so the reconcile adoption path owns the position.
+                if self._cancel_absent_verdict(exc):
+                    filled = False
+                    try:
+                        filled = bool(self.client.get_positions(
+                            status="open", base=ln.get("asset")))
+                    except Exception:
+                        filled = False
+                    # Absent is terminal either way (mirrors the
+                    # order_gone path): filled → the adoption path owns
+                    # the position; unfilled → the order died externally,
+                    # never re-arm a ghost on a venue that dropped it.
+                    ln["_absent_terminal"] = True
+                    append_event(self.journal, {
+                        "type": "rebuild_cancel_absent",
+                        "lineage_id": ln.get("lineage_id"),
+                        "asset": ln.get("asset"), "reason": reason,
+                        "error": str(exc), "filled": filled})
+                    return True
                 append_event(self.journal, {
                     "type": "rebuild_cancel_failed",
                     "lineage_id": ln.get("lineage_id"),
@@ -2687,6 +2712,18 @@ class ProprExecutor:
                     "error": str(exc)})
                 return False
         return True
+
+    def _cancel_absent_verdict(self, exc: Exception) -> bool:
+        """Is this error the venue's 'order is not working' class (a
+        deterministic state, not a transient failure)? Unknown errors
+        keep the legacy retry — the order may still be resting."""
+        if not bool(getattr(self.config,
+                            "rebuild_cancel_absent_fix_enabled", True)):
+            return False
+        if int(getattr(exc, "status_code", 0) or 0) == 409:
+            return True
+        msg = str(exc).lower()
+        return "not_resting" in msg or "not working" in msg
 
     def _tick_armed(self, ln: dict, now: float) -> bool:
         """Watch loop for a resting order: staleness → cancel + re-cooloff;
@@ -2702,6 +2739,7 @@ class ProprExecutor:
             # is disproven. Cancel; do NOT re-cooloff (no re-arm at a
             # broken level without a fresh scratch proving a new one).
             if self._cancel_lineage_order(ln, "level_crossed"):
+                ln.pop("_absent_terminal", None)
                 ln["status"] = "cancelled"
                 append_event(self.journal, {
                     "type": "rebuild_cancelled",
@@ -2717,28 +2755,32 @@ class ProprExecutor:
                 # time; a stale cancel is terminal, never a re-cooloff
                 # churn loop at a level the market has left behind.
                 _sweep = str(ln.get("source") or "") == "sweep_reentry"
-                ln["status"] = "cancelled" if _sweep else "cooloff"
-                if not _sweep:
+                _term = bool(ln.pop("_absent_terminal", False))
+                ln["status"] = "cancelled" if (_sweep or _term
+                                               ) else "cooloff"
+                if not (_sweep or _term):
                     ln["cooloff_until"] = now + base
                 append_event(self.journal, {
                     "type": "rebuild_cancelled",
                     "lineage_id": ln.get("lineage_id"), "asset": asset,
                     "side": ln.get("side"), "reason": "stale",
                     "mark": mark, "level": ln.get("level"),
-                    "terminal": bool(_sweep)})
+                    "terminal": bool(_sweep or _term)})
             return True
         if now - float(ln.get("armed_ts") or now) > float(
                 getattr(self.config, "rebuild_ttl_s", 14400.0)):
             if self._cancel_lineage_order(ln, "ttl"):
                 _sweep = str(ln.get("source") or "") == "sweep_reentry"
-                ln["status"] = "cancelled" if _sweep else "cooloff"
-                if not _sweep:
+                _term = bool(ln.pop("_absent_terminal", False))
+                ln["status"] = "cancelled" if (_sweep or _term
+                                               ) else "cooloff"
+                if not (_sweep or _term):
                     ln["cooloff_until"] = now + base
                 append_event(self.journal, {
                     "type": "rebuild_cancelled",
                     "lineage_id": ln.get("lineage_id"), "asset": asset,
                     "side": ln.get("side"), "reason": "ttl",
-                    "terminal": bool(_sweep)})
+                    "terminal": bool(_sweep or _term)})
             return True
         try:
             orders = self.client.get_open_orders(base=asset)
@@ -2774,6 +2816,7 @@ class ProprExecutor:
             if not enabled:
                 if status == "armed":
                     if self._cancel_lineage_order(ln, "kill_switch"):
+                        ln.pop("_absent_terminal", None)
                         ln["status"] = "cancelled"
                         append_event(self.journal, {
                             "type": "rebuild_cancelled",
