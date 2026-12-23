@@ -253,6 +253,8 @@ def plan_fleet(
     now_ts: float,
     open_fleet: Optional[Sequence[Dict[str, Any]]] = None,
     size_mult: float = 1.0,
+    coh_long: Optional[float] = None,
+    coh_short: Optional[float] = None,
 ) -> Tuple[List[OrderSpec], List[SkipReason]]:
     """Plan a fleet of resting-limit order specs from predicted levels.
 
@@ -268,6 +270,15 @@ def plan_fleet(
     "scale as balance increases or reduced"). 1.0 = legacy bit-for-bit;
     the dust floor still applies AFTER scaling (a scaled-down rung that
     lands sub-floor dies unplaced — fail-safe).
+
+    coh_long / coh_short (2026-12-23, F-A coherence gate): the caller's
+    direction-conditional MEASURED coherence per side (None = blind).
+    When anticipator_coherence_gate_enabled: a level whose opposite side
+    measures ≥ the counter floor while its own side is blind/sub-floor
+    is suppressed ("coherence_counter_side") — the coherence-blind
+    both-sides fleet was the book's dominant bleed (fills adversely in
+    trending markets). Aligned-side margins scale up, blind sides scale
+    down. Gate off = both params ignored, legacy bit-for-bit.
     """
     specs: List[OrderSpec] = []
     skips: List[SkipReason] = []
@@ -346,6 +357,33 @@ def plan_fleet(
         struct_dir = None
     two_sided = bool(structure.get("two_sided"))
 
+    # F-A coherence gate knobs (2026-12-23). Gate off = coherence params
+    # ignored everywhere below, legacy bit-for-bit.
+    coh_on = bool(_knob(cfg, "anticipator_coherence_gate_enabled", True))
+    coh_floor = float(_knob(cfg, "anticipator_coherence_counter_floor", 4.0))
+    coh_al_min = float(_knob(cfg, "anticipator_coherence_aligned_min", 4.0))
+    coh_al_boost = float(_knob(cfg, "anticipator_coherence_aligned_boost", 1.25))
+    coh_blind_mult = float(_knob(cfg, "anticipator_coherence_blind_mult", 0.75))
+
+    def _coh_f(v: Any) -> Optional[float]:
+        try:
+            f = float(v)
+            return f if f == f else None
+        except (TypeError, ValueError):
+            return None
+
+    _coh_by_side = {"long": _coh_f(coh_long), "short": _coh_f(coh_short)}
+
+    def _coh_margin_mult(side: str) -> float:
+        """Blind sides shrink (fail-safe), aligned sides grow, measured
+        sub-floor sides are untouched. Never called with the gate off."""
+        c = _coh_by_side.get(side)
+        if c is None:
+            return coh_blind_mult
+        if c >= coh_al_min:
+            return coh_al_boost
+        return 1.0
+
     # Index levels by side for the opposite-cluster TP snap.
     parsed: List[Tuple[float, str, float]] = []
     for lv in (levels or []):
@@ -387,6 +425,18 @@ def plan_fleet(
         if struct_dir and side != struct_dir and not two_sided:
             skips.append(SkipReason(price, side, "counter_side_suppressed"))
             continue
+        # F-A coherence counter-side suppression: the OPPOSITE side measures
+        # at/above the floor while THIS side is blind or sub-floor → the
+        # level rests unplaced. Both-sides-strong (a genuinely two-sided
+        # measured tape) never suppresses; both-blind never suppresses
+        # (blindness is priced by the margin haircut, not suppression).
+        if coh_on:
+            _opp = _coh_by_side.get("short" if side == "long" else "long")
+            _own = _coh_by_side.get(side)
+            if (_opp is not None and _opp >= coh_floor
+                    and (_own is None or _own < coh_floor)):
+                skips.append(SkipReason(price, side, "coherence_counter_side"))
+                continue
         candidates.append((price, side, strength))
 
     # Strongest first; caps trimmed below.
@@ -574,7 +624,8 @@ def plan_fleet(
 
         margin = round(margin_ladder.get(symbol, base_margin)
                        * (0.5 + 0.5 * strength)
-                       * max(0.0, float(size_mult)), 2)
+                       * max(0.0, float(size_mult))
+                       * (_coh_margin_mult(side) if coh_on else 1.0), 2)
         if margin < min_margin:  # dust floor: the spec dies, never clamped up
             continue
 

@@ -68,6 +68,12 @@ def cfg(**over):
         anticipator_inplace_upgrade_enabled=False,  # 2026-09-28 conveyor kill
         anticipator_drift_evict_enabled=True,   # 2026-09-28 geometry repair
         anticipator_funding_clock_gate_enabled=True,  # 2026-09-28 hourly gate
+        # 2026-12-23 (F-A): the coherence gate defaults ON in production but
+        # every pre-existing pin in this file calls plan_fleet WITHOUT coh
+        # params — blind reads would haircut all margins ×0.75. Pin the gate
+        # OFF in the base cfg (legacy bit-for-bit); the gate's own pins are
+        # TestCoherenceGate below with the gate explicitly ON.
+        anticipator_coherence_gate_enabled=False,
     )
     base.update(over)
     return SimpleNamespace(**base)
@@ -665,3 +671,103 @@ class TestClOrdIDCollisionCap:
             # ant-USTECH100-USD-long-{ms} — no trailing "-N" segment
             assert s.tag.split("-")[-1].isdigit(), s.tag
             assert len(s.tag) == 36, s.tag
+
+
+# ── F-A: coherence gate (2026-12-23, Governor "wire coherence into the
+# campaign logic for better efficiency") ─────────────────────────────────
+# The fleet was coherence-blind: both-sides resting limits filled adversely
+# in trending markets (the book's dominant bleed). plan_fleet now takes the
+# direction-conditional measured coherence per side: counter-side
+# suppression when the OPPOSITE side measures ≥ floor while the own side is
+# blind/sub-floor; aligned-side margin boost; blind-side margin haircut
+# (fail-safe: smaller, never bigger). Gate off = legacy bit-for-bit.
+
+def _plan_coh(c, levels, coh_long=None, coh_short=None):
+    return plan_fleet(c, symbol="S", mark_price=100.0, atr=1.0,
+                      levels=levels, structure=None, now_ts=NOW,
+                      open_fleet=[], coh_long=coh_long, coh_short=coh_short)
+
+
+_TWO_SIDED = [(103.0, "short_stops", 0.8), (97.0, "long_stops", 0.8)]
+
+
+class TestCoherenceGate:
+    def test_counter_side_suppressed_when_opposite_strong(self):
+        # Long coherence 5.0 ≥ floor, short blind → the short level rests
+        # unplaced; the long level plans (and earns the aligned boost).
+        specs, skips = _plan_coh(
+            cfg(anticipator_coherence_gate_enabled=True,
+                anticipator_margin_usd=100.0),
+            _TWO_SIDED, coh_long=5.0, coh_short=None)
+        assert [s.side for s in specs] == ["long"]
+        assert "coherence_counter_side" in _reasons(skips)
+        # 100 × (0.5+0.5×0.8) × 1.25 boost = 112.5
+        assert specs[0].qty_margin_usd == 112.5
+
+    def test_both_sides_strong_never_suppresses(self):
+        specs, skips = _plan_coh(
+            cfg(anticipator_coherence_gate_enabled=True),
+            _TWO_SIDED, coh_long=5.0, coh_short=4.5)
+        assert sorted(s.side for s in specs) == ["long", "short"]
+        assert "coherence_counter_side" not in _reasons(skips)
+
+    def test_both_blind_never_suppresses(self):
+        specs, skips = _plan_coh(
+            cfg(anticipator_coherence_gate_enabled=True,
+                anticipator_margin_usd=100.0),
+            _TWO_SIDED, coh_long=None, coh_short=None)
+        assert sorted(s.side for s in specs) == ["long", "short"]
+        # Blind haircut: 100 × 0.9 × 0.75 = 67.5 on both.
+        assert all(s.qty_margin_usd == 67.5 for s in specs)
+
+    def test_sub_floor_opposite_does_not_suppress(self):
+        # Opposite measured but BELOW the floor (3.9 < 4.0) → no suppression.
+        specs, skips = _plan_coh(
+            cfg(anticipator_coherence_gate_enabled=True),
+            _TWO_SIDED, coh_long=3.9, coh_short=None)
+        assert sorted(s.side for s in specs) == ["long", "short"]
+
+    def test_measured_sub_floor_side_unscaled(self):
+        # Own side measured but below aligned_min → no boost, no haircut.
+        specs, _ = _plan_coh(
+            cfg(anticipator_coherence_gate_enabled=True,
+                anticipator_margin_usd=100.0),
+            [(103.0, "short_stops", 1.0)], coh_long=None, coh_short=2.0)
+        assert specs[0].qty_margin_usd == 100.0
+
+    def test_blind_haircut_can_kill_at_dust_floor(self):
+        # 12 × (0.5+0.5×1.0) × 0.75 blind = 9.0 < the 10.0 floor → dies.
+        specs, _ = _plan_coh(
+            cfg(anticipator_coherence_gate_enabled=True,
+                anticipator_margin_usd=12.0),
+            [(103.0, "short_stops", 1.0)], coh_long=None, coh_short=None)
+        assert specs == []
+
+    def test_kill_switch_off_is_legacy_bit_for_bit(self):
+        # Gate off: coherence params ignored entirely — both sides plan at
+        # unscaled margins even with a dominant opposite read.
+        specs, skips = _plan_coh(
+            cfg(anticipator_coherence_gate_enabled=False,
+                anticipator_margin_usd=100.0),
+            _TWO_SIDED, coh_long=9.0, coh_short=None)
+        assert sorted(s.side for s in specs) == ["long", "short"]
+        assert all(s.qty_margin_usd == 90.0 for s in specs)
+        assert "coherence_counter_side" not in _reasons(skips)
+
+    def test_nan_coherence_reads_as_blind(self):
+        specs, skips = _plan_coh(
+            cfg(anticipator_coherence_gate_enabled=True,
+                anticipator_margin_usd=100.0),
+            _TWO_SIDED, coh_long=float("nan"), coh_short=None)
+        assert sorted(s.side for s in specs) == ["long", "short"]
+        assert all(s.qty_margin_usd == 67.5 for s in specs)
+
+    def test_call_site_wiring_source_pin(self):
+        src = _main_src()
+        assert "coh_long=_coh_l" in src and "coh_short=_coh_s" in src
+        assert '_fp_measured_coherence(_sym, "long")' in src
+        assert "structure=_struct_plan" in src
+        # The knob is declared in core/config.py and read by the brain.
+        import os as _os
+        _cfg_src = open(_os.path.join(_REPO, "core", "config.py")).read()
+        assert "anticipator_coherence_gate_enabled" in _cfg_src

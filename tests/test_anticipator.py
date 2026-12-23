@@ -47,6 +47,11 @@ def cfg(**over):
         # pinned in test_anticipator_resilience.py; here it stays OFF so
         # the legacy pins hold bit-for-bit.
         anticipator_funding_clock_gate_enabled=False,
+        # 2026-12-23 (F-A): the coherence gate defaults ON in production;
+        # this file pins the LEGACY planning layer bit-for-bit, so the gate
+        # is pinned OFF here. The gate's own pins live in
+        # tests/test_anticipator_resilience.py TestCoherenceGate.
+        anticipator_coherence_gate_enabled=False,
     )
     base.update(over)
     return SimpleNamespace(**base)

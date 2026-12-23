@@ -3477,6 +3477,27 @@ class Settings(BaseSettings):
     # False = legacy bit-for-bit.
     anticipator_funding_clock_gate_enabled: bool = True
 
+    # ── Coherence gate (2026-12-23, F-A — Governor "wire coherence into the
+    # campaign logic for better efficiency") ─────────────────────────────
+    # The fleet was coherence-blind: both-sides resting limits at cluster
+    # levels filled adversely in trending markets (lifetime n=1313, WR 16%,
+    # net −$91.66 = the book's dominant bleed). plan_fleet now takes the
+    # direction-conditional measured coherence per side (the SCH-3
+    # _fp_measured_coherence source):
+    #   counter-side suppression — the OPPOSITE side measures ≥ floor while
+    #     this side is blind/sub-floor → the level rests unplaced
+    #     (SkipReason "coherence_counter_side"); both-sides-strong never
+    #     suppresses (a two-sided measured market keeps both).
+    #   margin scaling — aligned side (coh ≥ aligned_min) ×aligned_boost;
+    #     blind side (unmeasurable) ×blind_mult (fail-safe: smaller, never
+    #     bigger); measured sub-floor side unscaled.
+    # False = legacy coherence-blind fleet bit-for-bit.
+    anticipator_coherence_gate_enabled: bool = True
+    anticipator_coherence_counter_floor: float = 4.0
+    anticipator_coherence_aligned_min: float = 4.0
+    anticipator_coherence_aligned_boost: float = 1.25
+    anticipator_coherence_blind_mult: float = 0.75
+
     # ── Late-fill orphan repair (2026-09-28, L1+L2) ──────────────────────
     # The eviction conveyor's confirmed cancel can still race a fill: the
     # fleet row + OrderSpec geometry are destroyed, the intent is stamped
@@ -3491,6 +3512,32 @@ class Settings(BaseSettings):
     latefill_provenance_repair_enabled: bool = True   # L1 master
     latefill_stop_synth_enabled: bool = True          # L2 master
     latefill_eviction_ttl_s: float = 900.0            # provenance recency window
+
+    # ── E3 VWAP mean-reversion loop (2026-12-23, F-B — Governor "we should
+    # have mean reversion"; doctrine brain intelligence/vwap_reversion.py,
+    # data plane data/session_vwap.py) ────────────────────────────────────
+    # The equity-perp fade: price stretched >= trigger from the 13:30-20:00
+    # UTC session VWAP → LIMIT entry at touch, fixed adverse stop, reversion
+    # TP, hard 3600s time stop, vwap-cross early exit (900s min-hold guard).
+    # v1 scope: SoDEX-routed eligible symbols only (AMD live; NVDA/COIN/
+    # MSTR/HOOD Arcus-migrated 2026-11-01 — the Arcus venue contract is a
+    # separate build). Own margin sizing — FastCycleEngine.entry_verdict is
+    # REJECTED for this loop (cage_min 3.0 momentum doctrine kills MR
+    # geometry at ~0.6 cage). False = pre-module bit-for-bit.
+    vwap_mr_enabled: bool = True
+    vwap_mr_symbols: str = "AMD-USD"          # SoDEX-routed slice of ELIGIBLE
+    vwap_mr_margin_usd: float = 20.0          # margin per fade entry (lev 5)
+    vwap_mr_margin_budget_usd: float = 60.0   # resting-fleet margin ceiling
+    vwap_mr_entry_ttl_s: float = 120.0        # resting LIMIT cancel window
+    vwap_mr_tick_s: float = 30.0              # loop cadence
+    vwap_mr_min_bars: int = 15                # VWAP must see 15 bars min
+    vwap_mr_max_deviation_pct: float = 8.0    # |dev| beyond = plane mismatch
+    vwap_mr_reject_cooloff_s: float = 300.0   # per-symbol after a rejection
+    # SoDEX equity perps are quote-driven micro-turnover planes ($2-9K/day):
+    # real volume is often 0 on 1m bars and vwap_accumulate ignores v<=0 —
+    # a strict volume feed leaves the VWAP dark forever. True feeds
+    # volume=max(v,1.0) (time-weighted anchor; real volume used when >0).
+    vwap_mr_unit_volume_bars: bool = True
     # Native protective stop at EVERY mid-session untracked adoption not
     # already covered by the latefill repair (boot-parity — the software
     # guardian alone left the book naked exchange-side on a dead process:

@@ -29970,11 +29970,33 @@ async def main():
                             recent_liquidations=None)
                         _levels = [(_c.price, _c.side, _c.strength)
                                    for _c in (_clusters or [])]
+                        # F-A (2026-12-23): the fleet was coherence-blind —
+                        # both-sides resting limits filled adversely in
+                        # trending markets (the book's dominant bleed).
+                        # Inject the compass side bias at PLAN time (the
+                        # counter side stops consuming capacity room and
+                        # stops evicting incumbents; the M2 post-filter
+                        # below stays as the redundant safety) plus the
+                        # SCH-3 direction-conditional measured coherence
+                        # per side. Absent compass verdict → structure=None
+                        # (legacy); blind coherence → plan_fleet haircuts.
+                        _cvd_plan = _cmp_map.get(_sym)
+                        _struct_plan = None
+                        if _cvd_plan is not None:
+                            _cbp = _cvd_plan.get("side_bias")
+                            if _cbp in ("long", "short"):
+                                _struct_plan = {"direction": _cbp}
+                        try:
+                            _coh_l = _fp_measured_coherence(_sym, "long")
+                            _coh_s = _fp_measured_coherence(_sym, "short")
+                        except Exception:
+                            _coh_l = _coh_s = None
                         _specs, _skips = _anticipator.plan_fleet(
                             config, symbol=_sym, mark_price=_mark,
-                            atr=_atr, levels=_levels, structure=None,
+                            atr=_atr, levels=_levels, structure=_struct_plan,
                             now_ts=_now,
                             size_mult=_fc_size_mult,
+                            coh_long=_coh_l, coh_short=_coh_s,
                             open_fleet=[
                                 {"tag": _t, "symbol": _r["symbol"],
                                  "side": _r["side"],
@@ -30501,6 +30523,513 @@ async def main():
             except Exception as _loop_err:
                 _alog.error("anticipator_loop_error", error=repr(_loop_err))
             await asyncio.sleep(60.0)
+
+    # ── E3 VWAP mean-reversion loop (2026-12-23, F-B — Governor "we should
+    # have mean reversion") ───────────────────────────────────────────────
+    # The equity-perp fade: price stretched >= trigger from the 13:30-20:00
+    # UTC session VWAP (data/session_vwap.py persistent accumulator) enters
+    # a LIMIT fade at touch per intelligence/vwap_reversion.py doctrine
+    # (fixed adverse stop, reversion TP, 3600s time stop, vwap-cross early
+    # exit guarded by a 900s min-hold). v1 scope: SoDEX-routed eligible
+    # symbols only (AMD live; NVDA/COIN/MSTR/HOOD Arcus-migrated — stand
+    # down with telemetry until the Arcus venue contract lands). Own margin
+    # sizing — FastCycleEngine.entry_verdict is momentum-cage doctrine
+    # (cage_min 3.0) and stands down every MR geometry (~0.6 cage).
+    # Placement uses the anticipator's direct _build_order_item idiom with
+    # "vwap-" clOrdIDs; journal intent strategy_tag="vwap_reversion" +
+    # _latefill_evictions provenance give the reconciliation adoption the
+    # ownership + bracket geometry on fills. Kill switch
+    # vwap_mr_enabled=False (plus SESSION_VWAP_ENABLED for the data plane)
+    # = pre-module bit-for-bit.
+    _session_vwap_holder: list = [None]   # [0] = SessionVwapStore once built
+
+    async def _session_vwap_loop() -> None:
+        from data.session_vwap import (SessionVwapStore,
+                                       session_vwap_enabled)
+        _sv_log = structlog.get_logger("session_vwap")
+        if not bool(getattr(config, "vwap_mr_enabled", False)):
+            _sv_log.info("session_vwap_disabled", reason="vwap_mr_enabled False")
+            return
+        _sv_syms = [s.strip() for s in str(
+            getattr(config, "vwap_mr_symbols", "")).split(",") if s.strip()]
+        if not _sv_syms:
+            _sv_log.info("session_vwap_disabled", reason="no symbols")
+            return
+        try:
+            _sv_store = SessionVwapStore(
+                _sv_syms, log_dir=str(journal.log_dir))
+            _sv_restored = _sv_store.load()
+        except Exception as _init_e:
+            _sv_log.warning("session_vwap_init_failed",
+                            error=str(_init_e)[:120])
+            return
+        _session_vwap_holder[0] = _sv_store
+        _sv_log.info("session_vwap_started", symbols=_sv_syms,
+                     restored=_sv_restored)
+        _sv_last_fed: dict = {}     # sym -> newest fed bar open_time (ms)
+        _sv_unit = bool(getattr(config, "vwap_mr_unit_volume_bars", True))
+        _sv_unit_logged: set = set()
+        while True:
+            try:
+                if not session_vwap_enabled():
+                    await asyncio.sleep(60.0)
+                    continue
+                _now_ms = exchange_clock.now_ms()
+                for _sym in _sv_syms:
+                    try:
+                        _buf = candle_buffers.get(_sym, {}).get("1m")
+                        if _buf is None:
+                            continue
+                        # Full-buffer scan: first pass backfills the seeded
+                        # history so the VWAP has session depth immediately;
+                        # last_fed dedup makes steady-state a ~1-bar walk.
+                        for _c in (_buf.latest(200) or []):
+                            try:
+                                _ot = int(getattr(_c, "open_time", 0) or 0)
+                            except (TypeError, ValueError):
+                                continue
+                            if _ot <= 0 or _ot + 60_000 > _now_ms:
+                                continue   # forming/invalid bar — closed only
+                            if _sv_last_fed.get(_sym, 0) >= _ot:
+                                continue   # already fed
+                            try:
+                                _h = float(_c.high)
+                                _l = float(_c.low)
+                                _cl = float(_c.close)
+                                _v = float(getattr(_c, "volume", 0.0) or 0.0)
+                            except (TypeError, ValueError):
+                                continue
+                            if _sv_unit and _v <= 0:
+                                # Quote-driven micro-turnover plane: real 1m
+                                # volume is often 0 and vwap_accumulate
+                                # ignores v<=0 — feed unit volume so the
+                                # anchor is time-weighted instead of dark.
+                                _v = 1.0
+                                if _sym not in _sv_unit_logged:
+                                    _sv_unit_logged.add(_sym)
+                                    _sv_log.info("session_vwap_unit_volume",
+                                                 symbol=_sym)
+                            if _sv_store.update(
+                                    _sym, _ot / 1000.0, _h, _l, _cl, _v):
+                                _sv_last_fed[_sym] = _ot
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as _sym_e:
+                        _sv_log.warning("session_vwap_symbol_error",
+                                        symbol=_sym,
+                                        error=str(_sym_e)[:120])
+            except asyncio.CancelledError:
+                raise
+            except Exception as _loop_e:
+                _sv_log.error("session_vwap_loop_error",
+                              error=repr(_loop_e))
+            await asyncio.sleep(30.0)
+
+    async def _vwap_mr_loop() -> None:
+        from types import SimpleNamespace as _NS
+        from intelligence.vwap_reversion import (
+            core_hours_active, exit_verdict, fade_signal)
+        _vlog = structlog.get_logger("vwap_mr")
+        if not bool(getattr(config, "vwap_mr_enabled", False)):
+            _vlog.info("vwap_mr_disabled", reason="vwap_mr_enabled False")
+            return
+        _v_syms = [s.strip() for s in str(
+            getattr(config, "vwap_mr_symbols", "")).split(",") if s.strip()]
+        if not _v_syms:
+            _vlog.info("vwap_mr_disabled", reason="no symbols")
+            return
+        _v_margin = float(getattr(config, "vwap_mr_margin_usd", 20.0))
+        _v_budget = float(getattr(
+            config, "vwap_mr_margin_budget_usd", 60.0))
+        _v_ttl = float(getattr(config, "vwap_mr_entry_ttl_s", 120.0))
+        _v_tick = float(getattr(config, "vwap_mr_tick_s", 30.0))
+        _v_min_bars = int(getattr(config, "vwap_mr_min_bars", 15))
+        _v_max_dev = float(getattr(config, "vwap_mr_max_deviation_pct", 8.0))
+        _v_cooloff = float(getattr(config, "vwap_mr_reject_cooloff_s", 300.0))
+        _v_fleet: dict = {}           # clOrdID -> registry row
+        _v_cooloffs: dict = {}        # sym -> ts until entries resume
+        _v_daily = {"day": None, "count": 0}
+        _v_throttle: dict = {}        # f"{sym}:{reason}" -> last log ts
+        _vlog.info("vwap_mr_started", symbols=_v_syms,
+                   margin_usd=_v_margin, budget_usd=_v_budget)
+
+        def _v_throttled(key: str, window_s: float = 300.0) -> bool:
+            _lt = float(_v_throttle.get(key, 0.0) or 0.0)
+            if time.time() - _lt < window_s:
+                return False
+            _v_throttle[key] = time.time()
+            return True
+
+        def _v_round_passive(price: float, tick: float, side: str) -> float:
+            """LIMIT at touch on the PASSIVE side of mark (maker-only by
+            construction — the anticipator doctrine): long one tick below,
+            short one tick above, grid-rounded."""
+            if tick <= 0:
+                return price
+            if side == "long":
+                return math.floor((price - tick) / tick) * tick
+            return math.ceil((price + tick) / tick) * tick
+
+        while True:
+            try:
+                _now = time.time()
+                _now_ms = exchange_clock.now_ms()
+                _store = _session_vwap_holder[0]
+                _day = datetime.fromtimestamp(
+                    _now, timezone.utc).date().isoformat()
+                if _v_daily["day"] != _day:
+                    _v_daily["day"] = _day
+                    _v_daily["count"] = 0
+
+                for _sym in _v_syms:
+                    try:
+                        _sid = SYMBOL_IDS.get(_sym, 0)
+                        _positions = []
+                        try:
+                            _positions = position_manager.get(_sym) or []
+                        except Exception:
+                            _positions = []
+
+                        # ── existing fleet rows: fills, exits, TTL ──
+                        for _tag, _row in list(_v_fleet.items()):
+                            if _row.get("symbol") != _sym:
+                                continue
+                            if _row.get("state") == "resting":
+                                # fill adoption: PM position matching side
+                                # and entry ≈ limit (0.5%) owns the row.
+                                for _p in _positions:
+                                    try:
+                                        if (str(_p.side) != _row["side"]
+                                                or float(_p.entry_price) <= 0):
+                                            continue
+                                        if abs(float(_p.entry_price)
+                                               / float(_row["limit_price"])
+                                               - 1.0) <= 0.005:
+                                            _row["state"] = "working"
+                                            _row["opened_ts"] = _now
+                                            _vlog.info(
+                                                "vwap_mr_fill_adopted",
+                                                symbol=_sym, tag=_tag,
+                                                side=_row["side"],
+                                                entry=float(_p.entry_price))
+                                            break
+                                    except (TypeError, ValueError,
+                                            ZeroDivisionError):
+                                        continue
+                                if _row.get("state") == "working":
+                                    continue
+                                # TTL cancel on the unfilled resting LIMIT.
+                                if _now - float(_row.get("created_ts", 0)
+                                                or 0) <= _v_ttl:
+                                    continue
+                                _ok = False
+                                try:
+                                    _ok = bool(await venue.executor_for(
+                                        _sym).cancel_order(
+                                        str(_row.get("order_id", "") or ""),
+                                        _sym, NUMERIC_ACCOUNT_ID,
+                                        symbol_id=_sid))
+                                except Exception:
+                                    _ok = False
+                                if not _ok:
+                                    # Cancel can race a fill — adopt instead
+                                    # of dropping the row (late-fill class).
+                                    _raced = any(
+                                        str(_p.side) == _row["side"]
+                                        for _p in _positions)
+                                    if _raced:
+                                        _row["state"] = "working"
+                                        _row["opened_ts"] = _now
+                                        continue
+                                    _vlog.warning(
+                                        "vwap_mr_ttl_cancel_failed",
+                                        symbol=_sym, tag=_tag)
+                                    continue
+                                _v_fleet.pop(_tag, None)
+                                _v_cooloffs[_sym] = _now + _v_cooloff
+                                if _row.get("entry_id"):
+                                    try:
+                                        journal.update_outcome(
+                                            entry_id=_row["entry_id"],
+                                            outcome="rejected", pnl_usd=0.0,
+                                            closed_at_ms=_now_ms,
+                                            exit_reason="vwap_ttl_cancel")
+                                    except Exception:
+                                        pass
+                                _vlog.info("vwap_mr_ttl_cancel",
+                                           symbol=_sym, tag=_tag)
+                                continue
+                            # working row: PM absence = closed elsewhere
+                            # (native stop, another exit subsystem) — drop.
+                            _p_match = None
+                            for _p in _positions:
+                                if str(_p.side) == _row["side"]:
+                                    _p_match = _p
+                                    break
+                            if _p_match is None:
+                                _v_fleet.pop(_tag, None)
+                                _vlog.info("vwap_mr_closed_external",
+                                           symbol=_sym, tag=_tag)
+                                continue
+                            if _store is None:
+                                continue
+                            _acc = _store.get(_sym)
+                            _vw = (_acc.vwap()
+                                   if _acc is not None else None)
+                            _st = mark_price_stores.get(_sym)
+                            _mark = float(getattr(
+                                _st, "mark_price", 0.0) or 0.0)
+                            if _mark <= 0:
+                                continue
+                            _age = _now - float(_row.get("opened_ts", 0) or 0)
+                            _sig_ns = _NS(
+                                direction=_row["side"],
+                                stop=float(_row.get("stop_price", 0) or 0),
+                                tp=float(_row.get("tp_price", 0) or 0),
+                                max_hold_s=float(
+                                    _row.get("max_hold_s", 3600) or 3600),
+                                min_hold_s=float(
+                                    _row.get("min_hold_s", 900) or 900))
+                            _verdict = exit_verdict(
+                                _sig_ns, _mark, _vw, _age)
+                            if _verdict is None:
+                                continue
+                            _vx, _vreason = _verdict
+                            _close_reason = f"vwap_{_vx}"
+                            _res = await _close_with_retry(
+                                _sym, _sid, str(_p_match.side),
+                                float(_p_match.size),
+                                reason=_close_reason)
+                            if _res is not None and getattr(
+                                    _res, "success", False):
+                                _pnl = (
+                                    (_mark - float(_p_match.entry_price))
+                                    * float(_p_match.size)
+                                    if str(_p_match.side) == "long"
+                                    else (float(_p_match.entry_price) - _mark)
+                                    * float(_p_match.size))
+                                _record_close(_sym, _p_match, _pnl, _mark,
+                                              _close_reason)
+                                _v_fleet.pop(_tag, None)
+                                _vlog.info("vwap_mr_exit", symbol=_sym,
+                                           verdict=_vx, reason=_vreason,
+                                           pnl=round(_pnl, 4),
+                                           age_s=round(_age, 1))
+                            elif _res is not None:
+                                _vlog.warning("vwap_mr_exit_failed",
+                                              symbol=_sym, verdict=_vx,
+                                              error=str(getattr(
+                                                  _res, "error", ""))[:120])
+
+                        # ── entry eligibility ──
+                        if any(r.get("symbol") == _sym
+                               for r in _v_fleet.values()):
+                            continue
+                        if _positions:
+                            continue      # doctrine: one at a time
+                        if _trading_halted[0]:
+                            continue      # halt gates offense only
+                        if float(_v_cooloffs.get(_sym, 0.0) or 0.0) > _now:
+                            continue
+                        if venue.venue_for(_sym) != "sodex":
+                            if _v_throttled(f"{_sym}:venue"):
+                                _vlog.info("vwap_mr_standdown", symbol=_sym,
+                                           reason="venue_not_sodex",
+                                           venue=venue.venue_for(_sym))
+                            continue
+                        if _sid <= 0:
+                            if _v_throttled(f"{_sym}:sid"):
+                                _vlog.info("vwap_mr_standdown", symbol=_sym,
+                                           reason="no_symbol_id")
+                            continue
+                        if _store is None:
+                            continue
+                        if not core_hours_active(_now):
+                            continue
+                        _acc = _store.get(_sym)
+                        if _acc is None or _acc.is_stale(_now):
+                            continue
+                        if _acc.bars_seen() < _v_min_bars:
+                            continue
+                        _st = mark_price_stores.get(_sym)
+                        if (_st is None
+                                or not getattr(_st, "mark_price", None)
+                                or float(_st.mark_price) <= 0):
+                            continue
+                        try:
+                            if (_st.age_ms() > 90_000
+                                    or _st.is_quarantined()):
+                                continue
+                        except Exception:
+                            pass
+                        _mark = float(_st.mark_price)
+                        _dev = _acc.deviation_pct(_mark)
+                        if _dev is None:
+                            continue
+                        if abs(_dev) > _v_max_dev:
+                            if _v_throttled(f"{_sym}:plane"):
+                                _vlog.warning(
+                                    "vwap_mr_plane_guard", symbol=_sym,
+                                    deviation_pct=round(_dev, 3),
+                                    max_dev=_v_max_dev,
+                                    note="|dev| beyond bound = scale "
+                                         "mismatch, never fade")
+                            continue
+                        _v_in_flight = sum(
+                            float(r.get("margin_usd", 0.0) or 0.0)
+                            for r in _v_fleet.values())
+                        if _v_in_flight + _v_margin > _v_budget:
+                            if _v_throttled(f"{_sym}:budget"):
+                                _vlog.info("vwap_mr_standdown", symbol=_sym,
+                                           reason="vwap_margin_budget",
+                                           in_flight=round(_v_in_flight, 2),
+                                           budget=_v_budget)
+                            continue
+                        _sig = fade_signal(
+                            _sym, _mark, _dev, _now, _v_daily["count"],
+                            False)
+                        if _sig is None:
+                            continue
+
+                        # ── placement ──
+                        _scfg = config.ASSET_CONFIG.get(_sym, {})
+                        _lev = max(1, min(
+                            int(getattr(_sig, "leverage", 5) or 5),
+                            int(_scfg.get("max_leverage", 5) or 5)))
+                        _px = 0.0
+                        _qty = 0.0
+                        try:
+                            _tick, _step = client.get_tick_step(_sym, _sid)
+                            _px = _v_round_passive(
+                                _mark, float(_tick or 0.0), _sig.direction)
+                            _qty = (_v_margin * _lev) / _px if _px > 0 else 0
+                            _step = float(_step or 0.0)
+                            if _step > 0:
+                                _qty = math.floor(_qty / _step) * _step
+                        except Exception as _geom_e:
+                            _vlog.warning("vwap_mr_geometry_failed",
+                                          symbol=_sym,
+                                          error=str(_geom_e)[:120])
+                            _v_cooloffs[_sym] = _now + _v_cooloff
+                            continue
+                        if _px <= 0 or _qty <= 0 or _qty * _px < 10.0:
+                            if _v_throttled(f"{_sym}:dust"):
+                                _vlog.info("vwap_mr_standdown", symbol=_sym,
+                                           reason="below_venue_floor",
+                                           qty=_qty, price=_px)
+                            _v_cooloffs[_sym] = _now + _v_cooloff
+                            continue
+                        _tag = f"vwap-{_sym.split('-')[0].lower()}-{int(_now)}"
+                        _item = client._build_order_item(
+                            cl_ord_id=_tag,
+                            side=(1 if _sig.direction == "long" else 2),
+                            order_type=1, tif=1,     # LIMIT / GTC
+                            quantity=str(_qty), price=str(_px),
+                            reduce_only=False)
+                        # Leverage set → place → restore (campaign-hedge
+                        # idiom). Restore target honors an active campaign
+                        # leverage hold on the symbol (never tear it down).
+                        _restore = int(_fc_lev_state.get(_sym, 0) or 0)
+                        if _restore <= 0:
+                            _restore = int(_scfg.get(
+                                "preferred_leverage",
+                                config.default_leverage) or 5)
+                        _placed = None
+                        try:
+                            await client.update_leverage_with_fallback(
+                                _sid, _lev, NUMERIC_ACCOUNT_ID,
+                                fallback_chain=(_lev, max(1, _lev - 2), 3))
+                            _placed = await client.place_order({
+                                "accountID": NUMERIC_ACCOUNT_ID,
+                                "symbolID": _sid,
+                                "orders": [_item]})
+                        except Exception as _pe:
+                            _vlog.warning("vwap_mr_place_failed",
+                                          symbol=_sym,
+                                          error=str(_pe)[:120])
+                            _v_cooloffs[_sym] = _now + _v_cooloff
+                            continue
+                        finally:
+                            try:
+                                await client.update_leverage_with_fallback(
+                                    _sid, _restore, NUMERIC_ACCOUNT_ID,
+                                    fallback_chain=(_restore, 8, 5))
+                            except Exception:
+                                pass
+                        if _placed is None or not getattr(
+                                _placed, "success", False):
+                            _vlog.warning(
+                                "vwap_mr_place_rejected", symbol=_sym,
+                                error=str(getattr(
+                                    _placed, "error", ""))[:120])
+                            _v_cooloffs[_sym] = _now + _v_cooloff
+                            continue
+                        # Journal INTENT (the adoption contract) + provenance
+                        # so a cancel-race fill is re-armed with geometry.
+                        _eid = None
+                        try:
+                            _st_j = _NS(
+                                symbol=_sym, coherence_score=0.0,
+                                strategy_tag="vwap_reversion",
+                                cascade_phase="none")
+                            _cand_j = _NS(
+                                side=_sig.direction, entry_price=_px,
+                                stop_price=_sig.stop, tp1_price=_sig.tp,
+                                tp2_price=0.0, tp3_price=0.0, size=_qty,
+                                initial_margin=_v_margin, leverage=_lev)
+                            _eid = journal.log_decision(
+                                state=_st_j, candidate=_cand_j,
+                                approved=True, reason=None,
+                                personality="CAMPAIGN")
+                        except Exception as _je:
+                            _vlog.warning("vwap_mr_journal_failed",
+                                          symbol=_sym,
+                                          error=str(_je)[:120])
+                        _latefill_evictions[_sym] = {
+                            "side": _sig.direction,
+                            "entry_id": _eid,
+                            "tag": _tag,
+                            "reason": "vwap_mr",
+                            "stop_price": float(_sig.stop),
+                            "tp_price": float(_sig.tp),
+                            "limit_price": float(_px),
+                            "margin_usd": float(_v_margin),
+                            "ts": time.time(),
+                        }
+                        _v_fleet[_tag] = {
+                            "symbol": _sym, "side": _sig.direction,
+                            "limit_price": _px,
+                            "stop_price": float(_sig.stop),
+                            "tp_price": float(_sig.tp),
+                            "margin_usd": _v_margin,
+                            "leverage": _lev,
+                            "created_ts": _now,
+                            "order_id": str(getattr(
+                                _placed, "order_id", "") or ""),
+                            "entry_id": _eid,
+                            "state": "resting",
+                            "max_hold_s": float(_sig.max_hold_s),
+                            "min_hold_s": float(_sig.min_hold_s),
+                            "deviation_pct": float(_sig.deviation_pct),
+                            "opened_ts": 0.0,
+                        }
+                        _v_daily["count"] += 1
+                        _vlog.info("vwap_mr_order_placed", symbol=_sym,
+                                   tag=_tag, side=_sig.direction,
+                                   limit=_px, stop=_sig.stop, tp=_sig.tp,
+                                   deviation_pct=round(_dev, 3),
+                                   leverage=_lev,
+                                   daily_count=_v_daily["count"])
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as _sym_err:
+                        _vlog.warning("vwap_mr_symbol_error", symbol=_sym,
+                                      error=str(_sym_err)[:120])
+            except asyncio.CancelledError:
+                raise
+            except Exception as _loop_err:
+                _vlog.error("vwap_mr_loop_error", error=repr(_loop_err))
+            await asyncio.sleep(_v_tick)
 
     # ── Campaign family-hedge loop ───────────────────────────────────────────
     # Arms/harvests family hedges for campaign primaries (2026-09-24): budget
@@ -34482,6 +35011,13 @@ async def main():
         # self-gates on fast_cycle_enabled + anticipator_enabled and
         # returns immediately when off (zero state touched).
         _gather_coros.append(_supervise(_anticipator_loop, "anticipator"))
+
+        # E3 VWAP mean-reversion (F-B, 2026-12-23): always scheduled —
+        # both loops self-gate on vwap_mr_enabled and return immediately
+        # when off (zero state touched). The data plane additionally
+        # self-gates on SESSION_VWAP_ENABLED.
+        _gather_coros.append(_supervise(_session_vwap_loop, "session_vwap"))
+        _gather_coros.append(_supervise(_vwap_mr_loop, "vwap_mr"))
 
         # Router R1 refresh (2026-09-28): always scheduled — the loop
         # self-gates on router_enabled and sleeps through when off.
